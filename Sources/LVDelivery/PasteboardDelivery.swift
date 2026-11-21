@@ -1,0 +1,92 @@
+import Foundation
+import LVCore
+
+/// Production `TextDelivering`: `GuardedPaster` over the real pasteboard, AX focus inspector and
+/// Cmd+V poster. Deliveries are strictly serialized (one at a time, FIFO) even across the
+/// actor's suspension points, so two pastes can never interleave their clipboard handshakes.
+public actor PasteboardDelivery: TextDelivering {
+    private var paster: GuardedPaster
+    private var busy = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    public init(settings: AppSettings) {
+        self.paster = GuardedPaster(
+            pasteboard: SystemPasteboard(),
+            focus: AXFocusInspector(),
+            poster: CGKeystrokePoster(),
+            settings: settings
+        )
+    }
+
+    /// Dependency-injected initializer (tests, alternative platforms).
+    public init(
+        settings: AppSettings,
+        pasteboard: any PasteboardAccess,
+        focus: any FocusInspector,
+        poster: any KeystrokePoster,
+        sleep: @escaping GuardedPaster.Sleeper = { try? await Task.sleep(for: $0) }
+    ) {
+        self.paster = GuardedPaster(pasteboard: pasteboard, focus: focus, poster: poster, settings: settings, sleep: sleep)
+    }
+
+    /// Applies new settings (settle delay, restore preference) to later deliveries.
+    public func update(settings: AppSettings) {
+        paster.settings = settings
+    }
+
+    public func deliver(_ text: String, job: JobID, to target: DeliveryTarget, isCurrent: @escaping @Sendable () async -> Bool) async -> DeliveryOutcome {
+        await acquire()
+        defer { release() }
+        let paster = self.paster
+        let outcome = await paster.deliver(text, to: target, isCurrent: isCurrent)
+        LVLog.delivery.info("delivery job=\(job.description, privacy: .public) outcome=\(Self.describe(outcome), privacy: .public)")
+        return outcome
+    }
+
+    public func copyForRecovery(_ text: String) async {
+        await acquire()
+        defer { release() }
+        let pasteboard = paster.pasteboard
+        _ = await pasteboard.writePlain(text)
+        LVLog.delivery.info("copied for recovery")
+    }
+
+    public func pasteLast(_ text: String) async -> DeliveryOutcome {
+        await acquire()
+        defer { release() }
+        let paster = self.paster
+        let focus = paster.focus
+        guard let front = await focus.frontmost() else { return .held(.focusChanged) }
+        let target = DeliveryTarget(pid: front.pid, bundleID: front.bundleID, launchDate: front.launchDate)
+        let outcome = await paster.deliver(text, to: target, isCurrent: { true })
+        LVLog.delivery.info("paste last outcome=\(Self.describe(outcome), privacy: .public)")
+        return outcome
+    }
+
+    // MARK: Serialization
+
+    private func acquire() async {
+        if !busy {
+            busy = true
+            return
+        }
+        await withCheckedContinuation { waiters.append($0) }
+        // Ownership was handed over by `release()`; `busy` is still true.
+    }
+
+    private func release() {
+        if waiters.isEmpty {
+            busy = false
+        } else {
+            waiters.removeFirst().resume()
+        }
+    }
+
+    private static func describe(_ outcome: DeliveryOutcome) -> String {
+        switch outcome {
+        case .pasted: return "pasted"
+        case .cancelled: return "cancelled"
+        case .held(let reason): return "held.\(reason.rawValue)"
+        }
+    }
+}

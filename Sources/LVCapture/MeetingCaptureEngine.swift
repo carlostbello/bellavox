@@ -1,0 +1,210 @@
+import AVFAudio
+import Foundation
+import LVCore
+
+/// Meeting capture: microphone (its own `AVAudioEngine`) and system audio (Core Audio process
+/// tap) as independent sources on one host-time timeline, each resampled to canonical 16 kHz
+/// mono and emitted as `SourcedCaptureEvent`s.
+///
+/// A source that fails to start yields `.failed(...)` for that source; the other continues
+/// (e.g. mic-only when the tap cannot be created). Meetings have no mute in this build.
+public actor MeetingCaptureEngine: MeetingCapturing {
+    private let clock: any HostClock
+    private var continuation: AsyncStream<SourcedCaptureEvent>.Continuation?
+    private var micHost: MicrophoneEngineHost?
+    private var micPipeline: MeetingSourcePipeline?
+    private var micObserver: (any NSObjectProtocol)?
+    private var systemTap: SystemAudioTap?
+    private var systemPipeline: MeetingSourcePipeline?
+
+    public init() {
+        self.clock = SystemHostClock()
+    }
+
+    public init(clock: any HostClock) {
+        self.clock = clock
+    }
+
+    public func start(sources: Set<CaptureSourceID>) async throws -> AsyncStream<SourcedCaptureEvent> {
+        await stop()
+        let (stream, continuation) = AsyncStream<SourcedCaptureEvent>.makeStream(bufferingPolicy: .unbounded)
+        self.continuation = continuation
+        if sources.contains(.microphone) {
+            await startMicrophone(continuation)
+        }
+        if sources.contains(.systemAudio) {
+            await startSystemAudio(continuation)
+        }
+        return stream
+    }
+
+    public func stop() async {
+        if let micObserver { NotificationCenter.default.removeObserver(micObserver) }
+        micObserver = nil
+        micHost?.stop()
+        micHost = nil
+        systemTap?.stop()
+        systemTap = nil
+        // Producers are stopped; drain and flush what is left, then finish the stream.
+        if let micPipeline { await micPipeline.stop() }
+        if let systemPipeline { await systemPipeline.stop() }
+        micPipeline = nil
+        systemPipeline = nil
+        continuation?.finish()
+        continuation = nil
+    }
+
+    // MARK: Microphone
+
+    private func startMicrophone(_ continuation: AsyncStream<SourcedCaptureEvent>.Continuation) async {
+        do {
+            try await MicrophoneEngineHost.ensureMicrophonePermission()
+            let host = MicrophoneEngineHost()
+            let ring = try host.start()
+            let pipeline = MeetingSourcePipeline(source: .microphone, continuation: continuation, clock: clock)
+            await pipeline.attach(ring)
+            micHost = host
+            micPipeline = pipeline
+            observeMicConfiguration(host)
+            LVLog.capture.info("meeting microphone started")
+        } catch {
+            let captureError = (error as? CaptureError) ?? .engineStartFailed(status: -1)
+            continuation.yield(SourcedCaptureEvent(source: .microphone, event: .failed(captureError)))
+            LVLog.capture.error("meeting microphone failed: \(String(describing: captureError), privacy: .public)")
+        }
+    }
+
+    private func observeMicConfiguration(_ host: MicrophoneEngineHost) {
+        micObserver = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange,
+            object: host.engine,
+            queue: nil
+        ) { [weak self] _ in
+            guard let self else { return }
+            Task { await self.restartMicrophone() }
+        }
+    }
+
+    private func restartMicrophone() async {
+        guard let pipeline = micPipeline, micHost != nil else { return }
+        LVLog.capture.info("meeting microphone configuration changed; restarting")
+        if let micObserver { NotificationCenter.default.removeObserver(micObserver) }
+        micObserver = nil
+        micHost?.stop()
+        micHost = nil
+        pipeline.emit(.deviceChanged)
+        do {
+            let host = MicrophoneEngineHost()
+            let ring = try host.start()
+            await pipeline.attach(ring) // the assembler records the host-time gap
+            micHost = host
+            observeMicConfiguration(host)
+        } catch {
+            let captureError = (error as? CaptureError) ?? .engineStartFailed(status: -1)
+            pipeline.emit(.failed(captureError))
+        }
+    }
+
+    // MARK: System audio
+
+    private func startSystemAudio(_ continuation: AsyncStream<SourcedCaptureEvent>.Continuation) async {
+        let tap = SystemAudioTap()
+        do {
+            let ring = try tap.start()
+            let pipeline = MeetingSourcePipeline(source: .systemAudio, continuation: continuation, clock: clock)
+            await pipeline.attach(ring)
+            systemTap = tap
+            systemPipeline = pipeline
+        } catch {
+            tap.stop()
+            let captureError = (error as? CaptureError) ?? .tapCreationFailed(status: -1)
+            continuation.yield(SourcedCaptureEvent(source: .systemAudio, event: .failed(captureError)))
+            LVLog.capture.error("system audio tap failed: \(String(describing: captureError), privacy: .public)")
+        }
+    }
+}
+
+/// Consumer for one meeting source: drains its ring every 10 ms on a private queue, resamples,
+/// and yields events. Mutable state is confined to `queue`.
+final class MeetingSourcePipeline: @unchecked Sendable {
+    let source: CaptureSourceID
+    private let queue: DispatchQueue
+    private let continuation: AsyncStream<SourcedCaptureEvent>.Continuation
+    private let clock: any HostClock
+    private let assembler = CanonicalStreamAssembler()
+    private var ring: StampedSampleRing?
+    private var timer: (any DispatchSourceTimer)?
+
+    init(source: CaptureSourceID, continuation: AsyncStream<SourcedCaptureEvent>.Continuation, clock: any HostClock) {
+        self.source = source
+        self.continuation = continuation
+        self.clock = clock
+        self.queue = DispatchQueue(label: "app.localvoice.capture.meeting.\(source.rawValue)", qos: .userInitiated)
+    }
+
+    deinit {
+        timer?.cancel()
+    }
+
+    func emit(_ event: CaptureEvent) {
+        continuation.yield(SourcedCaptureEvent(source: source, event: event))
+    }
+
+    /// Switches to a new producer ring (after draining the old one) and starts draining.
+    func attach(_ newRing: StampedSampleRing) async {
+        await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
+            queue.async {
+                self.drainOnQueue()
+                self.ring = newRing
+                if self.timer == nil {
+                    let t = DispatchSource.makeTimerSource(queue: self.queue)
+                    t.schedule(deadline: .now() + .milliseconds(10), repeating: .milliseconds(10), leeway: .milliseconds(4))
+                    t.setEventHandler { [weak self] in self?.drainOnQueue() }
+                    t.resume()
+                    self.timer = t
+                }
+                done.resume()
+            }
+        }
+    }
+
+    /// Final drain + converter flush; stops the timer. Call after the producer is stopped.
+    func stop() async {
+        await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
+            queue.async {
+                self.drainOnQueue()
+                do {
+                    self.forward(try self.assembler.flush())
+                } catch {
+                    LVLog.capture.error("meeting resampler flush failed")
+                }
+                self.timer?.cancel()
+                self.timer = nil
+                self.ring = nil
+                done.resume()
+            }
+        }
+    }
+
+    private func drainOnQueue() {
+        guard let ring else { return }
+        do {
+            forward(try assembler.drain(ring, now: clock.now()))
+        } catch {
+            LVLog.capture.error("meeting resampler failed; resetting converter")
+            assembler.reset()
+            emit(.failed(.converterFailed))
+        }
+    }
+
+    private func forward(_ events: [CanonicalStreamEvent]) {
+        for event in events {
+            switch event {
+            case .samples(let samples, let start, _):
+                emit(.audio(PCMChunk(samples: samples, start: start)))
+            case .gap(let gap):
+                emit(.gap(gap))
+            }
+        }
+    }
+}

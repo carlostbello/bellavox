@@ -1,0 +1,156 @@
+import LVCore
+import LVTestSupport
+import Testing
+@testable import LVCapture
+
+/// Drives the dictation buffer the way the consumer queue does: 10 ms canonical chunks on a
+/// host-time timeline. Marker values make leaks of muted audio detectable bit-for-bit.
+@Suite struct DictationTimelineTests {
+    static let speech: Float = 0.25
+    static let secret: Float = 0.75 // audio spoken while muted: must never appear
+
+    let origin = HostTime(nanos: 100_000_000_000)
+    let chunk = 160 // 10 ms at 16 kHz
+
+    func at(_ seconds: Double) -> HostTime { origin.adding(seconds: seconds) }
+
+    /// Feeds `[from, to)` seconds of audio; samples inside `secretWindows` get the secret marker.
+    func feed(_ timeline: inout DictationTimeline, from: Double, to: Double, secretWindows: [(Double, Double)] = [], startsSegment: Bool = false) {
+        var index = Int((from * 16_000).rounded())
+        let end = Int((to * 16_000).rounded())
+        var first = true
+        while index < end {
+            let n = min(chunk, end - index)
+            let start = SampleClock.time(ofIndex: index, origin: origin)
+            let samples: [Float] = (0..<n).map { k in
+                let s = Double(index + k) / 16_000
+                return secretWindows.contains { s >= $0.0 && s < $0.1 } ? Self.secret : Self.speech
+            }
+            timeline.append(samples, start: start, startsSegment: startsSegment && first)
+            first = false
+            index += n
+        }
+    }
+
+    @Test func idlePreRollIsBounded() {
+        var tl = DictationTimeline(config: CaptureConfig(preRollSeconds: 0.4))
+        feed(&tl, from: 0, to: 5)
+        let buffered = Double(tl.bufferedSampleCount) / 16_000
+        #expect(buffered <= 0.41)
+        #expect(buffered >= 0.39)
+    }
+
+    @Test func finishSlicesPreRollThroughTail() throws {
+        var tl = DictationTimeline(config: CaptureConfig(preRollSeconds: 0.4, releaseTailSeconds: 0.2))
+        let job = JobID()
+        feed(&tl, from: 0, to: 2)
+        tl.begin(job, pressedAt: at(2))
+        feed(&tl, from: 2, to: 4.5)
+        let span = try tl.finish(job, end: at(4.2)) // release at 4.0 + 0.2 tail
+        #expect(span.samples.count == Int(((4.2 - 1.6) * 16_000).rounded()))
+        #expect(span.start == SampleClock.time(ofIndex: Int(1.6 * 16_000), origin: origin))
+        #expect(span.muteRanges.isEmpty)
+        #expect(tl.activeJob == nil)
+    }
+
+    @Test func mutedAudioNeverReachesTheSpan() throws {
+        var tl = DictationTimeline(config: CaptureConfig())
+        let job = JobID()
+        feed(&tl, from: 0, to: 1)
+        tl.begin(job, pressedAt: at(1))
+        feed(&tl, from: 1, to: 2)
+        #expect(tl.setMuted(true, at: at(2), job: job))
+        feed(&tl, from: 2, to: 3, secretWindows: [(2, 3)])
+        #expect(tl.setMuted(false, at: at(3), job: job))
+        feed(&tl, from: 3, to: 4)
+        let span = try tl.finish(job, end: at(4))
+        #expect(!span.samples.contains(Self.secret))
+        #expect(span.samples.count == Int(((4 - 0.6 - 1.0) * 16_000).rounded()))
+        #expect(span.muteRanges == [MuteRange(start: at(2), end: at(3))])
+    }
+
+    @Test func openMuteAtFinishIsClosedAndExcised() throws {
+        var tl = DictationTimeline(config: CaptureConfig())
+        let job = JobID()
+        tl.begin(job, pressedAt: at(0.5))
+        feed(&tl, from: 0, to: 1.5)
+        tl.setMuted(true, at: at(1.0), job: job)
+        feed(&tl, from: 1.5, to: 2.0, secretWindows: [(1.5, 2.0)])
+        let span = try tl.finish(job, end: at(2.0))
+        #expect(!span.samples.contains(Self.secret))
+        #expect(span.muteRanges.count == 1)
+        #expect(span.muteRanges.first?.end == at(2.0))
+    }
+
+    @Test func mutedAudioDoesNotLeakIntoNextJobPreRoll() throws {
+        var tl = DictationTimeline(config: CaptureConfig(preRollSeconds: 0.4))
+        let first = JobID()
+        tl.begin(first, pressedAt: at(0))
+        feed(&tl, from: 0, to: 1)
+        tl.setMuted(true, at: at(1), job: first)
+        feed(&tl, from: 1, to: 2, secretWindows: [(1, 2)])
+        _ = try tl.finish(first, end: at(2))
+        // Rapid repeat: the next press comes 0.1 s later, so its pre-roll window overlaps the
+        // first job's muted tail.
+        let second = JobID()
+        tl.begin(second, pressedAt: at(2.1))
+        feed(&tl, from: 2, to: 3)
+        let span = try tl.finish(second, end: at(3))
+        #expect(!span.samples.contains(Self.secret))
+    }
+
+    @Test func meterReportsZeroWhileMuted() {
+        var tl = DictationTimeline(config: CaptureConfig())
+        let job = JobID()
+        tl.begin(job, pressedAt: at(0))
+        tl.setMuted(true, at: at(0), job: job)
+        let level = tl.append([Float](repeating: Self.secret, count: 160), start: at(0.01), startsSegment: false)
+        #expect(level == 0)
+        tl.setMuted(false, at: at(0.02), job: job)
+        let unmuted = tl.append([Float](repeating: Self.speech, count: 160), start: at(0.02), startsSegment: false)
+        #expect(unmuted > 0)
+    }
+
+    @Test func cancelDiscardsEverything() {
+        var tl = DictationTimeline(config: CaptureConfig())
+        let job = JobID()
+        feed(&tl, from: 0, to: 1)
+        tl.begin(job, pressedAt: at(1))
+        feed(&tl, from: 1, to: 2)
+        #expect(tl.cancel(job))
+        #expect(tl.bufferedSampleCount == 0)
+        #expect(throws: CaptureError.jobMismatch) { try tl.finish(job, end: at(2)) }
+    }
+
+    @Test func wrongJobIsRejected() {
+        var tl = DictationTimeline(config: CaptureConfig())
+        let job = JobID()
+        tl.begin(job, pressedAt: at(0))
+        #expect(!tl.setMuted(true, at: at(0.1), job: JobID()))
+        #expect(!tl.cancel(JobID()))
+        #expect(throws: CaptureError.jobMismatch) { try tl.finish(JobID(), end: at(1)) }
+    }
+
+    @Test func maxDurationClipsAudio() throws {
+        var tl = DictationTimeline(config: CaptureConfig(preRollSeconds: 0, releaseTailSeconds: 0, maxDictationSeconds: 1))
+        let job = JobID()
+        tl.begin(job, pressedAt: at(0))
+        feed(&tl, from: 0, to: 3)
+        #expect(tl.reachedMaximum)
+        let span = try tl.finish(job, end: at(3))
+        #expect(span.samples.count == 16_000)
+    }
+
+    @Test func gapsSplitSegmentsAndAreReported() throws {
+        var tl = DictationTimeline(config: CaptureConfig(preRollSeconds: 0))
+        let job = JobID()
+        tl.begin(job, pressedAt: at(0))
+        feed(&tl, from: 0, to: 1)
+        tl.recordGap(TimelineGap(start: at(1), end: at(1.5), reason: .deviceChanged))
+        feed(&tl, from: 1.5, to: 2, startsSegment: true)
+        #expect(tl.segments.count == 2)
+        let span = try tl.finish(job, end: at(2))
+        #expect(span.samples.count == 24_000) // the gap is not stretched or zero-filled
+        #expect(span.gaps == [TimelineGap(start: at(1), end: at(1.5), reason: .deviceChanged)])
+    }
+}

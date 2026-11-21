@@ -1,0 +1,233 @@
+import AudioToolbox
+import CoreAudio
+import Foundation
+import LVCore
+
+/// `kAudioObjectUnknown` as an `AudioObjectID`.
+let unknownAudioObject = AudioObjectID(kAudioObjectUnknown)
+
+/// System audio via a Core Audio process tap (macOS 14.2+): a private, unmuted, stereo global
+/// tap that excludes this process, wrapped in a private aggregate device whose IOProc block
+/// copies into a `StampedSampleRing`.
+///
+/// Teardown (IOProc, aggregate device, tap) happens in `stop()` and again in `deinit`, so a
+/// private HAL device is never orphaned. Owned by one actor; not thread-safe.
+///
+/// COMPILER/RUNTIME CONFIRMATION NEEDED (no build was run):
+/// - `CATapDescription(stereoGlobalTapButExcludeProcesses:)` is assumed to take `[AudioObjectID]`
+///   in Swift (as the public AudioCap sample uses for `stereoMixdownOfProcesses:`).
+/// - The IOProc buffer list is assumed to be in `kAudioTapPropertyFormat` (Float32); both
+///   interleaved and one-buffer-per-channel layouts are handled.
+/// - When System Audio Recording is denied, the HAL may deliver silence rather than an error;
+///   there is no public preflight API, and private TCC SPI is deliberately not used.
+final class SystemAudioTap {
+    private var tapID = unknownAudioObject
+    private var aggregateID = unknownAudioObject
+    private var procID: AudioDeviceIOProcID?
+    private var running = false
+
+    init() {}
+
+    deinit {
+        teardown()
+    }
+
+    /// Creates the tap, aggregate device and IOProc, starts IO, and returns the ring.
+    /// Throws `CaptureError.tapCreationFailed(status:)` (or `.converterFailed` for an
+    /// unsupported tap format). Partial setup is torn down before throwing.
+    func start() throws -> StampedSampleRing {
+        teardown()
+        do {
+            return try setUp()
+        } catch {
+            teardown()
+            throw error
+        }
+    }
+
+    func stop() {
+        teardown()
+    }
+
+    private func setUp() throws -> StampedSampleRing {
+        let excluded: [AudioObjectID] = Self.ownProcessObject().map { [$0] } ?? []
+        let description = CATapDescription(stereoGlobalTapButExcludeProcesses: excluded)
+        description.uuid = UUID()
+        description.name = "Local Voice System Audio"
+        description.isPrivate = true
+        description.isExclusive = true // the process list is an exclusion list
+        description.muteBehavior = .unmuted
+
+        var newTap = unknownAudioObject
+        var status = AudioHardwareCreateProcessTap(description, &newTap)
+        guard status == noErr, newTap != unknownAudioObject else {
+            throw CaptureError.tapCreationFailed(status: status)
+        }
+        tapID = newTap
+
+        let format = try Self.tapFormat(newTap)
+        let isFloat = (format.mFormatFlags & AudioFormatFlags(kAudioFormatFlagIsFloat)) != 0
+        guard format.mFormatID == AudioFormatID(kAudioFormatLinearPCM), isFloat, format.mBitsPerChannel == 32,
+              format.mSampleRate > 0, format.mChannelsPerFrame > 0
+        else { throw CaptureError.converterFailed }
+
+        var aggregate: [String: Any] = [
+            kAudioAggregateDeviceNameKey: "Local Voice Tap",
+            kAudioAggregateDeviceUIDKey: "app.localvoice.tap." + UUID().uuidString,
+            kAudioAggregateDeviceIsPrivateKey: true,
+            kAudioAggregateDeviceIsStackedKey: false,
+            kAudioAggregateDeviceTapAutoStartKey: true,
+            kAudioAggregateDeviceTapListKey: [
+                [
+                    kAudioSubTapDriftCompensationKey: true,
+                    kAudioSubTapUIDKey: description.uuid.uuidString,
+                ] as [String: Any],
+            ],
+        ]
+        // Clock the aggregate from the default output device, as Apple's tap sample does.
+        if let outputUID = Self.defaultOutputDeviceUID() {
+            aggregate[kAudioAggregateDeviceMainSubDeviceKey] = outputUID
+            aggregate[kAudioAggregateDeviceSubDeviceListKey] = [[kAudioSubDeviceUIDKey: outputUID] as [String: Any]]
+        }
+        var newAggregate = unknownAudioObject
+        status = AudioHardwareCreateAggregateDevice(aggregate as CFDictionary, &newAggregate)
+        guard status == noErr, newAggregate != unknownAudioObject else {
+            throw CaptureError.tapCreationFailed(status: status)
+        }
+        aggregateID = newAggregate
+
+        let ring = StampedSampleRing.sized(sampleRate: format.mSampleRate, channels: Int(format.mChannelsPerFrame), seconds: 4)
+        let block = SystemTapIOBlockFactory.makeIOBlock(ring: ring, sampleRate: format.mSampleRate)
+        var newProc: AudioDeviceIOProcID?
+        status = AudioDeviceCreateIOProcIDWithBlock(&newProc, newAggregate, nil, block)
+        guard status == noErr, let newProc else {
+            throw CaptureError.tapCreationFailed(status: status)
+        }
+        procID = newProc
+
+        status = AudioDeviceStart(newAggregate, newProc)
+        guard status == noErr else { throw CaptureError.tapCreationFailed(status: status) }
+        running = true
+        LVLog.capture.info("system audio tap started rate=\(format.mSampleRate, privacy: .public) channels=\(format.mChannelsPerFrame, privacy: .public)")
+        return ring
+    }
+
+    private func teardown() {
+        if let procID, aggregateID != unknownAudioObject {
+            if running { _ = AudioDeviceStop(aggregateID, procID) }
+            _ = AudioDeviceDestroyIOProcID(aggregateID, procID)
+        }
+        procID = nil
+        running = false
+        if aggregateID != unknownAudioObject {
+            _ = AudioHardwareDestroyAggregateDevice(aggregateID)
+            aggregateID = unknownAudioObject
+        }
+        if tapID != unknownAudioObject {
+            _ = AudioHardwareDestroyProcessTap(tapID)
+            tapID = unknownAudioObject
+        }
+    }
+
+    // MARK: Property helpers
+
+    private static func globalAddress(_ selector: AudioObjectPropertySelector) -> AudioObjectPropertyAddress {
+        AudioObjectPropertyAddress(mSelector: selector, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+    }
+
+    /// This process's Core Audio process object, if it has one (it may not until it plays audio).
+    static func ownProcessObject() -> AudioObjectID? {
+        var address = globalAddress(kAudioHardwarePropertyTranslatePIDToProcessObject)
+        var pid = getpid()
+        var object = unknownAudioObject
+        var size = UInt32(MemoryLayout<AudioObjectID>.size)
+        let status = withUnsafeMutablePointer(to: &pid) { pidPtr in
+            withUnsafeMutablePointer(to: &object) { objPtr in
+                AudioObjectGetPropertyData(
+                    AudioObjectID(kAudioObjectSystemObject), &address,
+                    UInt32(MemoryLayout<pid_t>.size), UnsafeRawPointer(pidPtr),
+                    &size, UnsafeMutableRawPointer(objPtr)
+                )
+            }
+        }
+        guard status == noErr, object != unknownAudioObject else { return nil }
+        return object
+    }
+
+    static func tapFormat(_ tap: AudioObjectID) throws -> AudioStreamBasicDescription {
+        var address = globalAddress(kAudioTapPropertyFormat)
+        var format = AudioStreamBasicDescription()
+        var size = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
+        let status = withUnsafeMutablePointer(to: &format) { ptr in
+            AudioObjectGetPropertyData(tap, &address, 0, nil, &size, UnsafeMutableRawPointer(ptr))
+        }
+        guard status == noErr else { throw CaptureError.tapCreationFailed(status: status) }
+        return format
+    }
+
+    static func defaultOutputDeviceUID() -> String? {
+        var address = globalAddress(kAudioHardwarePropertyDefaultSystemOutputDevice)
+        var device = unknownAudioObject
+        var size = UInt32(MemoryLayout<AudioObjectID>.size)
+        var status = withUnsafeMutablePointer(to: &device) { ptr in
+            AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &size, UnsafeMutableRawPointer(ptr))
+        }
+        guard status == noErr, device != unknownAudioObject else { return nil }
+
+        address = globalAddress(kAudioDevicePropertyDeviceUID)
+        var uid: Unmanaged<CFString>?
+        size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+        status = withUnsafeMutablePointer(to: &uid) { ptr in
+            AudioObjectGetPropertyData(device, &address, 0, nil, &size, UnsafeMutableRawPointer(ptr))
+        }
+        guard status == noErr, let uid else { return nil }
+        // Core Audio returns CF properties retained (+1).
+        return uid.takeRetainedValue() as String
+    }
+}
+
+/// Builds the IOProc block in a nonisolated context (see `MicrophoneTapFactory`).
+enum SystemTapIOBlockFactory {
+    /// Real-time HAL thread: copy into the preallocated ring, stamp host time, nothing else.
+    static func makeIOBlock(ring: StampedSampleRing, sampleRate: Double) -> AudioDeviceIOBlock {
+        return { _, inputData, inputTime, _, _ in
+            let buffers = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: inputData))
+            let bufferCount = buffers.count
+            guard bufferCount > 0 else { return }
+            let first = buffers[0]
+            let firstChannels = Int(first.mNumberChannels)
+            guard firstChannels > 0, let firstData = first.mData else { return }
+            let frames = Int(first.mDataByteSize) / (MemoryLayout<Float>.size * firstChannels)
+            guard frames > 0 else { return }
+
+            let interleaved = firstChannels > 1
+            let channels = interleaved ? firstChannels : bufferCount
+            if interleaved && bufferCount != 1 { return } // unsupported mixed layout
+            let total = frames * channels
+            guard channels <= Int(UInt16.max), ring.canAccept(sampleCount: total) else {
+                ring.dropBlock(sampleCount: total)
+                return
+            }
+            if interleaved {
+                ring.samples.stage(firstData.assumingMemoryBound(to: Float.self), count: total, offset: 0)
+            } else {
+                for c in 0..<channels {
+                    let b = buffers[c]
+                    guard let p = b.mData, b.mNumberChannels == 1,
+                          Int(b.mDataByteSize) >= frames * MemoryLayout<Float>.size
+                    else { return } // nothing published; staged bytes are simply overwritten later
+                    ring.samples.stage(p.assumingMemoryBound(to: Float.self), count: frames, offset: c * frames)
+                }
+            }
+            let time = inputTime.pointee
+            let ticks = time.mFlags.contains(.hostTimeValid) ? time.mHostTime : 0
+            ring.commit(sampleCount: total, stamp: BlockStamp(
+                hostTicks: ticks,
+                sampleRate: sampleRate,
+                frameCount: UInt32(truncatingIfNeeded: frames),
+                channelCount: UInt16(truncatingIfNeeded: channels),
+                flags: interleaved ? BlockStamp.interleavedFlag : 0
+            ))
+        }
+    }
+}
