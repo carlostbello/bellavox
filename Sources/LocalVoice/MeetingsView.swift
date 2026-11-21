@@ -5,8 +5,8 @@ import SwiftUI
 
 struct MeetingsView: View {
     let model: AppModel
-    @State private var headers: [MeetingHeader] = []
-    @State private var selection: MeetingID?
+    @ViewState private var headers: [MeetingHeader] = []
+    @ViewState private var selection: MeetingID?
 
     var body: some View {
         NavigationSplitView {
@@ -49,12 +49,12 @@ struct MeetingEditorView: View {
     let model: AppModel
     let meetingID: MeetingID
 
-    @State private var document: MeetingDocumentModel?
-    @State private var loadFailed = false
-    @State private var drafts: [String: String] = [:]
-    @State private var nameDrafts: [SpeakerKey: String] = [:]
-    @State private var player = SegmentPlayer()
-    @State private var message: String?
+    @ViewState private var document: MeetingDocumentModel?
+    @ViewState private var loadFailed = false
+    @ViewState private var drafts: [String: String] = [:]
+    @ViewState private var nameDrafts: [SpeakerKey: String] = [:]
+    @ViewState private var player = SegmentPlayer()
+    @ViewState private var message: String?
     @FocusState private var focusedRow: String?
 
     var body: some View {

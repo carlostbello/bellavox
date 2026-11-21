@@ -47,11 +47,11 @@ public final class CGKeystrokePoster: KeystrokePoster {
         var chars = [UniChar](repeating: 0, count: 4)
         for code in UInt16(0)..<UInt16(128) {
             var deadKeyState: UInt32 = 0
-            var length: UniCharCount = 0
+            var length = 0
             let status = UCKeyTranslate(
                 layout, code, UInt16(kUCKeyActionDown), commandState, keyboardType,
                 OptionBits(1 << kUCKeyTranslateNoDeadKeysBit), &deadKeyState,
-                UniCharCount(chars.count), &length, &chars
+                chars.count, &length, &chars
             )
             if status == noErr, length == 1, chars[0] == target { return code }
         }

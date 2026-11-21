@@ -83,7 +83,12 @@ public final class EventTapHotkeyMonitor: HotkeyMonitoring, @unchecked Sendable 
         let box = TapThreadBox(port: port)
         let thread = Thread { [weak self] in
             let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, box.port, 0)
-            let loop = CFRunLoopGetCurrent()
+            // Optional in the macOS 27 SDK overlay; a thread always has a current run loop.
+            guard let loop = CFRunLoopGetCurrent() else {
+                ready.signal()
+                exited.signal()
+                return
+            }
             CFRunLoopAddSource(loop, source, .commonModes)
             CGEvent.tapEnable(tap: box.port, enable: true)
             self?.setRunLoop(loop)

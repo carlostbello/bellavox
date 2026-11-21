@@ -4,7 +4,7 @@ import SwiftUI
 
 struct SettingsView: View {
     @Bindable var model: AppModel
-    @State private var confirmPurge = false
+    @ViewState private var confirmPurge = false
 
     var body: some View {
         Form {

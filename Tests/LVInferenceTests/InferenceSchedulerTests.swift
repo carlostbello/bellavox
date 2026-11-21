@@ -338,9 +338,11 @@ final class SlowDiarizer: Diarizer, @unchecked Sendable {
         try await eventually { diarizer.started.load(ordering: .acquiring) }
         let result = try await scheduler.transcribe(span(16_000), job: JobID(), priority: .dictation, options: ASROptions())
         #expect(result.text == "test")
-        #expect(diarizer.finished.load(ordering: .acquiring) == false)
+        let finishedEarly = diarizer.finished.load(ordering: .acquiring)
+        #expect(finishedEarly == false)
         _ = try await meeting.value
-        #expect(diarizer.finished.load(ordering: .acquiring))
+        let finishedLate = diarizer.finished.load(ordering: .acquiring)
+        #expect(finishedLate)
         await scheduler.shutdown()
     }
 }

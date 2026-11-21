@@ -9,7 +9,7 @@ import Testing
 
     // Event builders (device-side bits as real keyboards send them).
     func rightOptionDown(_ s: Double, extra: KeyModifiers = []) -> HotkeyEvent {
-        HotkeyEvent(kind: .flagsChanged, keyCode: KeyCode.rightOption, modifiers: [.option, .rightOption].union(extra), time: at(s))
+        HotkeyEvent(kind: .flagsChanged, keyCode: KeyCode.rightOption, modifiers: KeyModifiers([.option, .rightOption]).union(extra), time: at(s))
     }
     func rightOptionUp(_ s: Double, extra: KeyModifiers = []) -> HotkeyEvent {
         HotkeyEvent(kind: .flagsChanged, keyCode: KeyCode.rightOption, modifiers: extra, time: at(s))

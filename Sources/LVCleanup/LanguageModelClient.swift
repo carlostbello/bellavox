@@ -19,7 +19,7 @@ protocol LanguageModelClient: Sendable {
 /// - `LanguageModelSession(instructions: String)` (String overload of `instructions:`).
 /// - `session.respond(to: String, options: GenerationOptions)` returns `Response<String>`
 ///   whose `.content` is the text.
-/// - `GenerationOptions(sampling: .greedy, maximumResponseTokens:)` (temperature defaulted).
+/// - `GenerationOptions(samplingMode: .greedy, maximumResponseTokens:)` (temperature defaulted).
 struct SystemLanguageModelClient: LanguageModelClient {
     func availability() async -> CleanupAvailability {
         let availability = SystemLanguageModel.default.availability
@@ -34,7 +34,7 @@ struct SystemLanguageModelClient: LanguageModelClient {
     func respond(prompt: String, instructions: String, maximumResponseTokens: Int) async throws -> String {
         // Fresh session per request: no transcript or context carries between dictations.
         let session = LanguageModelSession(instructions: instructions)
-        let options = GenerationOptions(sampling: .greedy, maximumResponseTokens: maximumResponseTokens)
+        let options = GenerationOptions(samplingMode: .greedy, maximumResponseTokens: maximumResponseTokens)
         let response = try await session.respond(to: prompt, options: options)
         return response.content
     }

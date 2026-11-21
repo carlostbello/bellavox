@@ -249,7 +249,7 @@ final class MeetingSourcePipeline: @unchecked Sendable {
     /// Switches to a new producer ring (after draining the old one) and starts draining.
     func attach(_ newRing: StampedSampleRing) async {
         await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
-            queue.async {
+            queue.async { [self] in
                 self.drainOnQueue()
                 self.ring = newRing
                 if self.timer == nil {
