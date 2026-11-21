@@ -39,7 +39,7 @@ let package = Package(
         .target(name: "LVText", dependencies: ["LVCore"], swiftSettings: strict),
         .target(name: "LVCleanup", dependencies: ["LVCore", "LVText"], swiftSettings: strict),
         .target(name: "LVDictation", dependencies: ["LVCore", "LVText"], swiftSettings: strict),
-        .target(name: "LVMeetings", dependencies: ["LVCore", "LVText"], swiftSettings: strict),
+        .target(name: "LVMeetings", dependencies: ["LVCore", "LVText", "LVDiarization"], swiftSettings: strict),
         .executableTarget(
             name: "LocalVoice",
             dependencies: [
@@ -55,7 +55,7 @@ let package = Package(
             name: "lvtool",
             dependencies: [
                 "LVCore", "LVModelAssets", "LVDSP", "LVInference", "LVParakeet", "LVDiarization",
-                "LVText",
+                "LVText", "LVCapture",
             ],
             swiftSettings: strict
         ),

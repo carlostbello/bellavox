@@ -13,10 +13,6 @@ xcuserdata/
 *.mlpackage/
 *.safetensors
 
-.build/
-build/
-*.mlmodelc/
-*.mlpackage/
 Models/
 Fixtures/audio/
 .swiftpm/

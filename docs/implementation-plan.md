@@ -54,7 +54,7 @@ Fixtures/ FIXTURES.md (provenance); audio is provisioned like models, not commit
 
 Layering rule: everything depends on `LVCore`. `LVDictation` and `LVMeetings` depend only on `LVCore`, `LVText` and `LVStorage`. Only `LocalVoice` and `lvtool` import concrete adapters. No SwiftPM `resources:` (`Bundle.module` breaks the code seal of a script-assembled app).
 
-Agents A–D (Opus) own disjoint directories. `Package.swift` and `LVCore` have one owner (the lead); changes go through the lead. `lvtool/Commands/` holds one file per owner.
+Agents A, B1, B2, C and D (Opus) own disjoint paths; agent B in the table above is split into B1 (ASR: `LVInference`, `LVParakeet`, `LVDSP/Silence.swift`) and B2 (diarization: `LVDiarization`, `LVDSP/LogMel.swift`). `Package.swift` and `LVCore` have one owner (the lead); changes go through the lead. `lvtool/Commands/` holds one file per owner.
 
 ## 3. Interfaces
 
@@ -65,6 +65,37 @@ The frozen contract is the code in [`Sources/LVCore/`](../Sources/LVCore/). It f
 3. **Scheduler fairness.** Meeting work is submitted in units of at most one model window and checks cancellation between windows and decode steps, so dictation waits at most one unit.
 4. **Delivery guard order:** job fence, then re-probe the frontmost pid, then `IsSecureEventInputEnabled()` and a check that the focused AX element is not secure or disabled. Then snapshot the pasteboard (25 MB cap), write it with `.currentHostOnly` plus transient markers and record `changeCount`, post Cmd+V, settle, and restore only if `changeCount` is unchanged. Any failed check returns `.held(reason)`; the text stays available for Paste Last.
 5. **Storage.** Publishing derived output never touches `tracks/` or `edits.json`. A cancelled finalize leaves the previous `current` derived run intact.
+
+### 3.1 Concrete types (reconciled before parallel implementation)
+
+Owners implement exactly these public names so the composition root (`LocalVoice`, `lvtool`) can wire them without negotiation. Extra public API is allowed; renames are not.
+
+| Owner | Type | Conforms to / role |
+| --- | --- | --- |
+| A | `ModelAssetStore(manifest:searchRoots:)`, `ModelAssetStore.loadManifest(from:)`, `ModelAssetStore.bundledManifestURL()`, `ModelAssetStore.defaultSearchRoots()` | `ModelAssetProviding`. Roots: `$LV_MODELS_DIR`, then `~/Library/Application Support/LocalVoice/Models`. A component lives in `<root>/<component.directory>/` |
+| A | `ModelImporter.importFolder(_:component:into:)` | Explicit local import: copy to staging, verify, atomically publish |
+| A | `AppPaths(root:)`, `AppPaths.default` | Application Support layout, `0700` |
+| A | `AtomicFile.write(_:to:)` / `AtomicFile.readJSON(_:from:)` | temp file + `F_FULLFSYNC` + rename + `0600` |
+| A | `JSONSettingsStore(paths:)`, `JSONHistoryStore(paths:)`, `FileMeetingStore(paths:)`, `RetentionManager(paths:)` | `SettingsStoring`, `HistoryStoring`, `MeetingStoring` |
+| B1 | `InferenceScheduler(factory:)` | `InferenceScheduling` (actor front end + one dedicated `Thread` that owns engines) |
+| B1 | `ParakeetEngine(component: VerifiedComponent)` | `ASREngine` |
+| B1 | `TDTGreedyDecoder`, `ParakeetVocabulary`, `WindowPlanner`, `SeamMerger` | pure, unit-tested |
+| B1 | `SilenceGate`, `PauseFinder` in `LVDSP/Silence.swift` | pure DSP |
+| B2 | `SortformerMelFrontend` in `LVDSP/LogMel.swift` | Accelerate log-mel |
+| B2 | `SortformerDiarizer(component: VerifiedComponent)` | `Diarizer` |
+| B2 | `SortformerStreamingState`, `TurnBuilder`, `SpeakerAligner.attribute(words:diarization:source:)` | pure, unit-tested. `LVMeetings` uses the aligner |
+| C | `MicrophoneRecorder(config:clock:)` | `DictationRecording` |
+| C | `MeetingCaptureEngine()` | `MeetingCapturing` (AVAudioEngine mic + Core Audio process tap) |
+| C | `SPSCRing`, `MuteExcisor`, `CanonicalResampler`, `AudioFileLoader.loadCanonical(_:)` | pure or offline-testable |
+| C | `HotkeyStateMachine` (pure), `EventTapHotkeyMonitor()` | `HotkeyMonitoring` |
+| C | `FrontmostTargetProbe()`, `PasteboardDelivery(settings:)`, `SystemPermissions()` | `DeliveryTargetProbing`, `TextDelivering`, `PermissionChecking` |
+| D | `DeterministicRules()`, `CleanupValidator` | `TextRuleApplying` |
+| D | `FoundationModelsCleaner(isEnabled:)` | `TextCleaning` |
+| D | `DictationCoordinator` | the state machine over all dictation protocols |
+| D | `MeetingSession`, `MeetingFinalizer`, `TranscriptExporter`, `MeetingDocumentView model` | meetings |
+| D | `LocalVoice` app: `CoreMLEngineFactory`, menu bar, HUD panel, onboarding, settings, history, meeting list/editor | composition root |
+
+`lvtool`: A owns `Sources/lvtool/main.swift` and `Commands/AssetsCommand.swift`; B1 owns `Commands/TranscribeCommand.swift`, `Commands/BenchCommand.swift` and `Commands/CoreMLEngineFactory.swift`; B2 owns `Commands/DiarizeCommand.swift`. Each command is `enum XCommand { static func run(_ args: [String]) async -> Int32 }`, and `main.swift` dispatches on the first argument.
 
 ## 4. Inference algorithms (Astra §§ Parakeet/Long audio/Sortformer/Alignment)
 
