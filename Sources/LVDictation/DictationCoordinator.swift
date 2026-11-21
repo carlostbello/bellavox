@@ -1,0 +1,517 @@
+import Foundation
+import LVCore
+
+/// The dictation state machine over every dictation protocol.
+///
+/// Invariants (implementation-plan §3):
+/// - Job identity: every async step re-checks that its `JobID` is still current. Only the current
+///   job may reach cleanup or delivery; delivery re-checks through `isCurrent` right before the
+///   paste keystroke.
+/// - Cancel writes a tombstone *before* awaiting anything. A tombstoned job never pastes and is
+///   not kept for Paste Last.
+/// - Rapid repeat: a new `.start` makes any in-flight job non-current. Its transcript is still
+///   finished (deterministic rules only, no cleanup) and kept for Paste Last and history, but it
+///   is never pasted.
+/// - Silence never pastes. Errors never paste.
+///
+/// Logs carry state names, error codes and job prefixes only.
+public actor DictationCoordinator {
+    public typealias TargetProbe = @MainActor @Sendable () -> DeliveryTarget?
+
+    public struct Configuration: Sendable {
+        /// Deadline handed to the optional cleaner (plan: 3.0 s).
+        public var cleanupTimeout: Duration
+        /// How long `noSpeech` / `failed` / `modelMissing` stay visible before returning to idle.
+        public var transientStateDuration: Duration
+        /// How long `held` stays visible (Paste Last remains available afterwards).
+        public var heldStateDuration: Duration
+        /// Release the input device after this long with no dictation activity.
+        public var recorderIdleDelay: Duration
+
+        public init(cleanupTimeout: Duration = .seconds(3), transientStateDuration: Duration = .seconds(2), heldStateDuration: Duration = .seconds(6), recorderIdleDelay: Duration = .seconds(30)) {
+            self.cleanupTimeout = cleanupTimeout
+            self.transientStateDuration = transientStateDuration
+            self.heldStateDuration = heldStateDuration
+            self.recorderIdleDelay = recorderIdleDelay
+        }
+    }
+
+    private struct ActiveRecording {
+        let job: JobID
+        let sequence: Int
+        var mode: DictationMode
+        var muted: Bool
+        let target: DeliveryTarget?
+    }
+
+    // Dependencies
+    private let recorder: any DictationRecording
+    private let scheduler: any InferenceScheduling
+    private let rules: any TextRuleApplying
+    private let cleaner: any TextCleaning
+    private let delivery: any TextDelivering
+    private let history: any HistoryStoring
+    private let targetProbe: TargetProbe
+    private let settings: @Sendable () async -> AppSettings
+    private let dictionary: @Sendable () async -> [DictionaryEntry]
+    private let clock: any HostClock
+    private let modelAvailable: @Sendable () async -> Bool
+    private let onSessionEnded: @Sendable () -> Void
+    private let configuration: Configuration
+
+    // Job state
+    private var recording: ActiveRecording?
+    private var currentJob: JobID?
+    private var tombstones: Set<JobID> = []
+    private var tombstoneOrder: [JobID] = []
+    private var pipelines: [JobID: Task<Void, Never>] = [:]
+    private var nextSequence = 0
+    private var lastResultSequence = -1
+
+    /// Latest completed (non-cancelled) dictation, for Paste Last / Copy Last.
+    public private(set) var lastResult: DictationResultRecord?
+    public private(set) var state: DictationState = .idle
+
+    // State publishing
+    private var observers: [UUID: AsyncStream<DictationState>.Continuation] = [:]
+    private var stateGeneration = 0
+    private var idleTask: Task<Void, Never>?
+
+    public init(
+        recorder: any DictationRecording,
+        scheduler: any InferenceScheduling,
+        rules: any TextRuleApplying,
+        cleaner: any TextCleaning,
+        delivery: any TextDelivering,
+        history: any HistoryStoring,
+        targetProbe: @escaping TargetProbe,
+        settings: @escaping @Sendable () async -> AppSettings,
+        dictionary: @escaping @Sendable () async -> [DictionaryEntry],
+        clock: any HostClock = SystemHostClock(),
+        modelAvailable: @escaping @Sendable () async -> Bool = { true },
+        onSessionEnded: @escaping @Sendable () -> Void = {},
+        configuration: Configuration = Configuration()
+    ) {
+        self.recorder = recorder
+        self.scheduler = scheduler
+        self.rules = rules
+        self.cleaner = cleaner
+        self.delivery = delivery
+        self.history = history
+        self.targetProbe = targetProbe
+        self.settings = settings
+        self.dictionary = dictionary
+        self.clock = clock
+        self.modelAvailable = modelAvailable
+        self.onSessionEnded = onSessionEnded
+        self.configuration = configuration
+    }
+
+    // MARK: - Public API
+
+    /// Consumes hotkey intents until the stream ends.
+    public func run(_ intents: AsyncStream<DictationIntent>) async {
+        for await intent in intents {
+            await handle(intent)
+        }
+    }
+
+    /// Handles one intent. Long work (transcription, cleanup, delivery) runs in a pipeline task so
+    /// a later `.cancel` or `.start` is handled immediately.
+    public func handle(_ intent: DictationIntent) async {
+        switch intent {
+        case .start(let at):
+            await start(at: at)
+        case .continueHandsFree:
+            continueHandsFree()
+        case .stop(let at):
+            await stop(at: at)
+        case .cancel(let at, let discard):
+            await cancel(at: at, discard: discard)
+        case .mute(let muted, let at):
+            await mute(muted, at: at)
+        }
+    }
+
+    /// Menu-driven start/stop. A manual start records in hands-free mode until stopped.
+    public func toggleManual() async {
+        if recording == nil {
+            await start(at: clock.now())
+            continueHandsFree()
+        } else {
+            await stop(at: clock.now())
+        }
+    }
+
+    /// Re-delivers the latest result into the current frontmost app after the same safety gates.
+    @discardableResult
+    public func pasteLast() async -> DeliveryOutcome? {
+        guard let text = await recoverableText() else { return nil }
+        let outcome = await delivery.pasteLast(text)
+        if case .held(let reason) = outcome, recording == nil, !state.isBusy {
+            setState(.held(reason), transient: configuration.heldStateDuration)
+        }
+        return outcome
+    }
+
+    /// Copies the latest result to the clipboard (explicit user action, no transient markers).
+    @discardableResult
+    public func copyLast() async -> Bool {
+        guard let text = await recoverableText() else { return false }
+        await delivery.copyForRecovery(text)
+        return true
+    }
+
+    public func hasRecoverableResult() async -> Bool {
+        if lastResult != nil { return true }
+        return (try? await history.last()) != nil
+    }
+
+    /// Dismisses a transient/held state.
+    public func dismiss() {
+        switch state {
+        case .held, .noSpeech, .failed, .modelMissing: setState(.idle)
+        default: break
+        }
+    }
+
+    /// A new stream that yields the current state immediately and every change afterwards.
+    public func stateUpdates() -> AsyncStream<DictationState> {
+        let (stream, continuation) = AsyncStream<DictationState>.makeStream(bufferingPolicy: .bufferingNewest(32))
+        let id = UUID()
+        observers[id] = continuation
+        continuation.yield(state)
+        continuation.onTermination = { [weak self] _ in
+            guard let self else { return }
+            Task { await self.removeObserver(id) }
+        }
+        return stream
+    }
+
+    /// Waits until every in-flight pipeline has finished (tests and orderly shutdown).
+    public func awaitPendingWork() async {
+        while let entry = pipelines.first {
+            await entry.value.value
+            pipelines.removeValue(forKey: entry.key)
+        }
+    }
+
+    // MARK: - Intents
+
+    private func start(at: HostTime) async {
+        guard recording == nil else {
+            LVLog.app.debug("dictation start ignored: already recording")
+            return
+        }
+        guard await modelAvailable() else {
+            setState(.modelMissing, transient: configuration.heldStateDuration)
+            onSessionEnded()
+            return
+        }
+        guard recording == nil else { return }
+        idleTask?.cancel()
+        idleTask = nil
+
+        let job = JobID()
+        let sequence = nextSequence
+        nextSequence += 1
+        // Any in-flight job becomes non-current right now (rapid repeat).
+        currentJob = job
+
+        let target = await targetProbe()
+        guard currentJob == job, recording == nil, !tombstones.contains(job) else { return }
+        recording = ActiveRecording(job: job, sequence: sequence, mode: .pushToTalk, muted: false, target: target)
+        setState(.recording(mode: .pushToTalk, muted: false))
+        LVLog.app.info("dictation start job=\(job.description, privacy: .public)")
+
+        do {
+            try await recorder.begin(job, pressedAt: at)
+            if tombstones.contains(job) {
+                // Cancelled while the device was starting: make sure nothing is kept.
+                await recorder.cancel(job)
+            }
+        } catch {
+            guard recording?.job == job else { return }
+            recording = nil
+            if currentJob == job { currentJob = nil }
+            let code = Self.code(for: error)
+            LVLog.app.error("dictation begin failed code=\(code, privacy: .public)")
+            setState(.failed(code), transient: configuration.transientStateDuration)
+            onSessionEnded()
+            scheduleRecorderIdle()
+        }
+    }
+
+    private func continueHandsFree() {
+        guard var active = recording else { return }
+        active.mode = .handsFree
+        recording = active
+        setState(.recording(mode: .handsFree, muted: active.muted))
+    }
+
+    private func mute(_ muted: Bool, at: HostTime) async {
+        guard var active = recording else { return }
+        active.muted = muted
+        recording = active
+        setState(.recording(mode: active.mode, muted: muted))
+        await recorder.setMuted(muted, at: at, job: active.job)
+    }
+
+    private func stop(at: HostTime) async {
+        guard let active = recording else { return }
+        recording = nil
+        setState(.transcribing)
+
+        let span: AudioSpan
+        do {
+            span = try await recorder.finish(active.job, releasedAt: at)
+        } catch {
+            if tombstones.contains(active.job) { return }
+            if isCurrent(active.job) {
+                let code = Self.code(for: error)
+                LVLog.app.error("dictation finish failed code=\(code, privacy: .public)")
+                setState(.failed(code), transient: configuration.transientStateDuration)
+            }
+            onSessionEnded()
+            scheduleRecorderIdle()
+            return
+        }
+        if tombstones.contains(active.job) { return }
+
+        let job = active.job
+        let sequence = active.sequence
+        let target = active.target
+        let task = Task {
+            await self.process(job: job, sequence: sequence, span: span, target: target)
+        }
+        pipelines[job] = task
+    }
+
+    private func cancel(at: HostTime, discard: Bool) async {
+        var jobs: [JobID] = []
+        if let active = recording {
+            jobs.append(active.job)
+            recording = nil
+        }
+        if let current = currentJob, !jobs.contains(current) {
+            jobs.append(current)
+        }
+        guard !jobs.isEmpty else {
+            dismiss()
+            return
+        }
+        // Tombstone first, before any await.
+        for job in jobs {
+            addTombstone(job)
+            pipelines[job]?.cancel()
+        }
+        currentJob = nil
+        setState(.idle)
+        LVLog.app.info("dictation cancel jobs=\(jobs.count, privacy: .public) discard=\(discard, privacy: .public)")
+        for job in jobs {
+            await recorder.cancel(job)
+            await scheduler.cancel(job)
+        }
+        scheduleRecorderIdle()
+    }
+
+    // MARK: - Pipeline
+
+    private func process(job: JobID, sequence: Int, span: AudioSpan, target: DeliveryTarget?) async {
+        defer {
+            pipelines[job] = nil
+            scheduleRecorderIdle()
+        }
+
+        // 1. Transcribe.
+        let result: ASRResult
+        do {
+            result = try await scheduler.transcribe(span, job: job, priority: .dictation, options: ASROptions(allowLongForm: true))
+        } catch {
+            guard !tombstones.contains(job), isCurrent(job) else { return }
+            if Self.isCancellation(error) {
+                setState(.idle)
+            } else if let modelError = error as? ModelError, Self.isMissingModel(modelError) {
+                LVLog.app.error("dictation model missing")
+                setState(.modelMissing, transient: configuration.heldStateDuration)
+            } else {
+                let code = Self.code(for: error)
+                LVLog.app.error("dictation transcribe failed code=\(code, privacy: .public)")
+                setState(.failed(code), transient: configuration.transientStateDuration)
+            }
+            return
+        }
+        guard !tombstones.contains(job) else { return }
+
+        // 2. Silence never pastes.
+        if result.rejectedAsSilence || result.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            if isCurrent(job) { setState(.noSpeech, transient: configuration.transientStateDuration) }
+            return
+        }
+
+        // 3. Deterministic rules (pure).
+        let ruleContext = RuleContext(dictionary: await dictionary(), targetBundleID: target?.bundleID)
+        guard !tombstones.contains(job) else { return }
+        let deterministic = rules.apply(result.text, context: ruleContext)
+        if deterministic.isEmpty {
+            if isCurrent(job) { setState(.noSpeech, transient: configuration.transientStateDuration) }
+            return
+        }
+
+        let duration = span.duration
+        guard isCurrent(job) else {
+            await record(job: job, sequence: sequence, raw: result.text, finalText: deterministic, cleanupApplied: false, outcome: DictationOutcomeCode.superseded, duration: duration)
+            return
+        }
+
+        // 4. Optional cleanup; any non-cleaned outcome keeps the deterministic text.
+        var finalText = deterministic
+        var cleanupApplied = false
+        if await settings().appleIntelligenceCleanup, isCurrent(job) {
+            setState(.cleaning)
+            let deadline = ContinuousClock.now.advanced(by: configuration.cleanupTimeout)
+            let outcome = await cleaner.clean(deterministic, context: ruleContext, deadline: deadline)
+            if case .cleaned(let cleaned) = outcome, !cleaned.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                finalText = cleaned
+                cleanupApplied = true
+            }
+        }
+        guard !tombstones.contains(job) else { return }
+        guard isCurrent(job) else {
+            await record(job: job, sequence: sequence, raw: result.text, finalText: finalText, cleanupApplied: cleanupApplied, outcome: DictationOutcomeCode.superseded, duration: duration)
+            return
+        }
+
+        // 5. Guarded delivery.
+        guard let target else {
+            await record(job: job, sequence: sequence, raw: result.text, finalText: finalText, cleanupApplied: cleanupApplied, outcome: DictationOutcomeCode.held(.targetGone), duration: duration)
+            if isCurrent(job) { setState(.held(.targetGone), transient: configuration.heldStateDuration) }
+            return
+        }
+        setState(.delivering)
+        let outcome = await delivery.deliver(finalText, job: job, to: target, isCurrent: { [weak self] in
+            guard let self else { return false }
+            return await self.isCurrent(job)
+        })
+
+        switch outcome {
+        case .pasted:
+            await record(job: job, sequence: sequence, raw: result.text, finalText: finalText, cleanupApplied: cleanupApplied, outcome: DictationOutcomeCode.pasted, duration: duration)
+            if isCurrent(job) { setState(.idle) }
+        case .held(let reason):
+            await record(job: job, sequence: sequence, raw: result.text, finalText: finalText, cleanupApplied: cleanupApplied, outcome: DictationOutcomeCode.held(reason), duration: duration)
+            if isCurrent(job) { setState(.held(reason), transient: configuration.heldStateDuration) }
+        case .cancelled:
+            if tombstones.contains(job) { return }
+            // Superseded between the fence checks: keep for Paste Last, never paste.
+            await record(job: job, sequence: sequence, raw: result.text, finalText: finalText, cleanupApplied: cleanupApplied, outcome: DictationOutcomeCode.superseded, duration: duration)
+        }
+        LVLog.app.info("dictation done job=\(job.description, privacy: .public)")
+    }
+
+    private func record(job: JobID, sequence: Int, raw: String, finalText: String, cleanupApplied: Bool, outcome: String, duration: Double) async {
+        // Only the newest job's result is offered by Paste Last.
+        if sequence > lastResultSequence {
+            lastResultSequence = sequence
+            lastResult = DictationResultRecord(job: job, rawText: raw, finalText: finalText, cleanupApplied: cleanupApplied, outcome: outcome)
+        }
+        let entry = DictationEntry(rawText: raw, finalText: finalText, cleanupApplied: cleanupApplied, outcome: outcome, durationSeconds: duration)
+        do {
+            try await history.append(entry)
+        } catch {
+            LVLog.storage.error("history append failed code=\(Self.code(for: error), privacy: .public)")
+        }
+    }
+
+    // MARK: - Helpers
+
+    private func isCurrent(_ job: JobID) -> Bool {
+        currentJob == job && !tombstones.contains(job)
+    }
+
+    private func addTombstone(_ job: JobID) {
+        guard tombstones.insert(job).inserted else { return }
+        tombstoneOrder.append(job)
+        // Bounded. Pruning an old tombstone is safe: a pruned job is never current again
+        // (currentJob only ever takes fresh JobIDs), so it still cannot paste.
+        if tombstoneOrder.count > 256 {
+            let old = tombstoneOrder.removeFirst()
+            if pipelines[old] == nil { tombstones.remove(old) }
+        }
+    }
+
+    private func recoverableText() async -> String? {
+        if let lastResult { return lastResult.finalText }
+        if let entry = try? await history.last() { return entry.finalText }
+        return nil
+    }
+
+    private func setState(_ newState: DictationState, transient: Duration? = nil) {
+        state = newState
+        stateGeneration &+= 1
+        for continuation in observers.values { continuation.yield(newState) }
+        if let transient {
+            let generation = stateGeneration
+            Task { [weak self] in
+                try? await Task.sleep(for: transient)
+                await self?.expireTransient(generation)
+            }
+        }
+    }
+
+    private func expireTransient(_ generation: Int) {
+        if generation == stateGeneration { setState(.idle) }
+    }
+
+    private func removeObserver(_ id: UUID) {
+        observers[id] = nil
+    }
+
+    private func scheduleRecorderIdle() {
+        guard recording == nil, pipelines.isEmpty else { return }
+        idleTask?.cancel()
+        let delay = configuration.recorderIdleDelay
+        idleTask = Task { [weak self] in
+            try? await Task.sleep(for: delay)
+            guard !Task.isCancelled else { return }
+            await self?.releaseRecorderIfIdle()
+        }
+    }
+
+    private func releaseRecorderIfIdle() async {
+        guard recording == nil, pipelines.isEmpty else { return }
+        await recorder.idle()
+    }
+
+    static func isCancellation(_ error: any Error) -> Bool {
+        if error is CancellationError { return true }
+        if let inference = error as? InferenceError, inference == .cancelled { return true }
+        return false
+    }
+
+    static func isMissingModel(_ error: ModelError) -> Bool {
+        switch error {
+        case .notProvisioned, .missingFile, .sizeMismatch, .hashMismatch, .unexpectedFile, .unsafePath:
+            return true
+        case .manifestInvalid, .loadFailed, .contractViolation, .unavailable:
+            return false
+        }
+    }
+
+    /// Non-sensitive error code: domain + enum case name, never associated values.
+    static func code(for error: any Error) -> String {
+        switch error {
+        case let e as CaptureError: return "capture.\(caseName(e))"
+        case let e as ModelError: return "model.\(caseName(e))"
+        case let e as InferenceError: return "inference.\(caseName(e))"
+        case let e as StorageError: return "storage.\(caseName(e))"
+        case is CancellationError: return "cancelled"
+        default: return "unknown"
+        }
+    }
+
+    static func caseName(_ value: Any) -> String {
+        let description = String(describing: value)
+        return description.split(separator: "(", maxSplits: 1).first.map(String.init) ?? description
+    }
+}

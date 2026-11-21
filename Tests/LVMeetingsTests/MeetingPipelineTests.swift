@@ -1,0 +1,184 @@
+import Foundation
+import LVCore
+import LVTestSupport
+import Testing
+@testable import LVMeetings
+
+@Suite struct SegmentBuilderTests {
+    let mic = CaptureSourceID.microphone
+
+    @Test func splitsAtSentenceEndsPausesAndAttribution() {
+        let words = [
+            MeetingFixtures.word("so", 0.0, 0.2), MeetingFixtures.word("we", 0.3, 0.5),
+            MeetingFixtures.word("agreed", 0.6, 0.9), // attribution change follows
+            MeetingFixtures.word("yes", 1.0, 1.2), MeetingFixtures.word("indeed.", 1.3, 1.6),
+            MeetingFixtures.word("next", 1.7, 1.9), // sentence end before
+            MeetingFixtures.word("item", 4.0, 4.3), // pause > 1.5 s before
+        ]
+        let a = Attribution.speaker(SpeakerKey(source: mic, slot: 0))
+        let b = Attribution.speaker(SpeakerKey(source: mic, slot: 1))
+        let segments = SegmentBuilder.build(words: words, attributions: [a, a, a, b, b, b, b], source: mic)
+        #expect(segments.map(\.text) == ["so we agreed", "yes indeed.", "next", "item"])
+        #expect(segments.map(\.id) == ["microphone-0", "microphone-1000", "microphone-1700", "microphone-4000"])
+        #expect(segments[1].attribution == b)
+        #expect(segments[0].end == 0.9)
+    }
+
+    @Test func splitsAtCaptureGap() {
+        let words = [MeetingFixtures.word("before", 0.0, 0.5), MeetingFixtures.word("after", 1.0, 1.4)]
+        let segments = SegmentBuilder.build(words: words, attributions: [], source: mic, gaps: [TimeRange(start: 0.6, end: 0.9)])
+        #expect(segments.count == 2)
+        #expect(segments.allSatisfy { $0.attribution == .unknown(.microphone) })
+    }
+
+    @Test func dropsEmptyAndNonFiniteWordsAndDeduplicatesIDs() {
+        let words = [
+            MeetingFixtures.word("one.", 1.0, 1.0), MeetingFixtures.word("two", 1.0, 1.2),
+            MeetingFixtures.word("  ", 2.0, 2.1), MeetingFixtures.word("bad", .nan, 3.0),
+        ]
+        let segments = SegmentBuilder.build(words: words, attributions: [], source: mic)
+        #expect(segments.map(\.id) == ["microphone-1000", "microphone-1000~1"])
+    }
+
+    @Test func mergeOrdersByStartThenSource() {
+        let sys = SegmentBuilder.build(words: [MeetingFixtures.word("hi", 1.0, 1.2)], attributions: [], source: .systemAudio)
+        let micSegs = SegmentBuilder.build(words: [MeetingFixtures.word("hey", 1.0, 1.1), MeetingFixtures.word("later", 5, 5.2)], attributions: [], source: mic)
+        #expect(SegmentBuilder.merge(sys + micSegs).map(\.id) == ["microphone-1000", "systemAudio-1000", "microphone-5000"])
+    }
+}
+
+@Suite struct MeetingFinalizerTests {
+    @Test func finalizesSingleTrackAndPublishes() async throws {
+        let store = MemoryMeetingStore()
+        let header = MeetingFixtures.header(sources: [.microphone])
+        await store.seed(header: header, tracks: [.microphone: Signals.sine(frequency: 220, seconds: 5)])
+        let scheduler = FakeScheduler(asrResult: ASRResult(text: "", words: MeetingFixtures.words, meanConfidence: 0.9))
+        let finalizer = MeetingFinalizer(scheduler: scheduler, store: store, asrModel: MeetingFixtures.asrModel, diarizerModel: MeetingFixtures.diarizerModel, attribute: MeetingFixtures.splitAttributor)
+
+        let transcript = try await finalizer.finalize(header.id)
+        #expect(transcript.segments.map(\.text) == ["Hello there.", "How are you?"])
+        #expect(transcript.segments.map(\.id) == ["microphone-0", "microphone-3000"])
+        #expect(transcript.segments[1].attribution == .speaker(SpeakerKey(source: .microphone, slot: 1)))
+        #expect(transcript.diarizerModel == MeetingFixtures.diarizerModel)
+        #expect(await store.publishCount == 1)
+        #expect(await store.derived[header.id] == transcript)
+    }
+
+    @Test func mergesTracksAndReportsSaturation() async throws {
+        let store = MemoryMeetingStore()
+        let header = MeetingFixtures.header(sources: [.microphone, .systemAudio])
+        let samples = Signals.sine(frequency: 220, seconds: 5)
+        await store.seed(header: header, tracks: [.microphone: samples, .systemAudio: samples])
+        let scheduler = FakeScheduler(
+            asrResult: ASRResult(text: "", words: MeetingFixtures.words, meanConfidence: 0.9),
+            diarizationResult: DiarizationResult(turns: [], frameProbabilities: [], framePeriod: 0.08, speakerCount: 4, saturated: true)
+        )
+        let finalizer = MeetingFinalizer(scheduler: scheduler, store: store, attribute: MeetingFixtures.splitAttributor)
+        let transcript = try await finalizer.finalize(header.id)
+        #expect(transcript.segments.map(\.id) == ["microphone-0", "systemAudio-0", "microphone-3000", "systemAudio-3000"])
+        #expect(transcript.saturatedSources == [.microphone, .systemAudio])
+    }
+
+    @Test func diarizerMissingPublishesNothing() async throws {
+        let store = MemoryMeetingStore()
+        let header = MeetingFixtures.header(sources: [.microphone])
+        let samples = Signals.sine(frequency: 220, seconds: 2)
+        await store.seed(header: header, tracks: [.microphone: samples])
+        let scheduler = MissingDiarizerScheduler()
+        let finalizer = MeetingFinalizer(scheduler: scheduler, store: store, attribute: MeetingFixtures.splitAttributor)
+
+        var thrown: ModelError?
+        do {
+            try await finalizer.finalize(header.id)
+        } catch let error as ModelError {
+            thrown = error
+        }
+        #expect(thrown == .notProvisioned(component: "sortformer-v2"))
+        #expect(await store.publishCount == 0)
+        #expect(await store.derived[header.id] == nil)
+        #expect(await scheduler.transcribeCalls == 0)
+        #expect(await store.tracks[header.id]?[.microphone]?.count == samples.count)
+    }
+
+    @Test func cancellationKeepsPreviousDerived() async throws {
+        let store = MemoryMeetingStore()
+        let header = MeetingFixtures.header(sources: [.microphone])
+        let previous = DerivedTranscript(asrModel: MeetingFixtures.asrModel, diarizerModel: MeetingFixtures.diarizerModel, segments: [], saturatedSources: [])
+        await store.seed(header: header, tracks: [.microphone: Signals.sine(frequency: 220, seconds: 2)], derived: previous)
+        let scheduler = FakeScheduler(delayNanoseconds: 2_000_000_000)
+        let finalizer = MeetingFinalizer(scheduler: scheduler, store: store, attribute: MeetingFixtures.splitAttributor)
+        let id = header.id
+        let job = JobID()
+
+        let task = Task { try await finalizer.finalize(id, job: job) }
+        try await Task.sleep(for: .milliseconds(100))
+        task.cancel()
+        await finalizer.cancel(job)
+        let result = await task.result
+        #expect(throws: (any Error).self) { try result.get() }
+        #expect(await store.publishCount == 0)
+        #expect(await store.derived[id] == previous)
+    }
+
+    @Test func noTracksIsAnError() async {
+        let store = MemoryMeetingStore()
+        let header = MeetingFixtures.header(sources: [])
+        await store.seed(header: header, tracks: [:])
+        let finalizer = MeetingFinalizer(scheduler: FakeScheduler(), store: store, attribute: MeetingFixtures.splitAttributor)
+        await #expect(throws: MeetingFinalizeError.noTracks) { try await finalizer.finalize(header.id) }
+    }
+}
+
+@Suite struct MeetingSessionTests {
+    @Test func recordsTracksGapsAndFallsBackToMicOnly() async throws {
+        let origin = MeetingFixtures.origin
+        let gap = TimelineGap(start: origin.adding(seconds: 1), end: origin.adding(seconds: 2), reason: .deviceChanged)
+        let events = [
+            SourcedCaptureEvent(source: .microphone, event: .audio(PCMChunk(samples: Signals.sine(frequency: 220, seconds: 0.5), start: origin))),
+            SourcedCaptureEvent(source: .systemAudio, event: .failed(.systemAudioPermissionDenied)),
+            SourcedCaptureEvent(source: .microphone, event: .gap(gap)),
+            SourcedCaptureEvent(source: .systemAudio, event: .audio(PCMChunk(samples: [0.1], start: origin))),
+            SourcedCaptureEvent(source: .microphone, event: .audio(PCMChunk(samples: Signals.sine(frequency: 220, seconds: 0.5), start: origin.adding(seconds: 2)))),
+        ]
+        let store = MemoryMeetingStore()
+        let capture = ScriptedMeetingCapture(events: events)
+        let session = MeetingSession(store: store, capture: capture, clock: ManualClock(start: origin))
+
+        let id = try await session.start(title: "Standup")
+        #expect(await capture.requested == [.microphone, .systemAudio])
+        let summary = try await session.stop()
+
+        #expect(summary.header.id == id)
+        #expect(summary.header.sources == [.microphone])
+        #expect(summary.header.gaps[.microphone] == [gap])
+        #expect(summary.header.endedAt != nil)
+        #expect(summary.issues == [.captureFailed(.systemAudio, .systemAudioPermissionDenied)])
+        #expect(summary.systemAudioUnavailable)
+        #expect(await store.headers[id]?.sources == [.microphone])
+
+        let mic = try #require(await store.writers[.microphone])
+        #expect(await mic.chunks.count == 2)
+        #expect(await mic.gaps == [gap])
+        #expect(await mic.closed)
+        let system = try #require(await store.writers[.systemAudio])
+        #expect(await system.chunks.isEmpty)
+        #expect(await system.closed)
+        #expect(await session.state == .idle)
+    }
+
+    @Test func doubleStartIsRejected() async throws {
+        let session = MeetingSession(store: MemoryMeetingStore(), capture: ScriptedMeetingCapture(events: []))
+        try await session.start(title: "A", sources: [.microphone])
+        await #expect(throws: MeetingSessionError.alreadyRecording) { try await session.start(title: "B") }
+        try await session.stop()
+        await #expect(throws: MeetingSessionError.notRecording) { try await session.stop() }
+    }
+
+    @Test func captureStartFailureClosesWriters() async {
+        let store = MemoryMeetingStore()
+        let session = MeetingSession(store: store, capture: ScriptedMeetingCapture(events: [], startError: .noInputDevice))
+        await #expect(throws: CaptureError.noInputDevice) { try await session.start(title: "A", sources: [.microphone]) }
+        #expect(await store.writers[.microphone]?.closed == true)
+        #expect(await session.state == .idle)
+    }
+}

@@ -1,0 +1,137 @@
+import Foundation
+import LVCore
+import LVTestSupport
+@testable import LVMeetings
+
+actor MemoryTrackWriter: TrackWriting {
+    let source: CaptureSourceID
+    private(set) var chunks: [PCMChunk] = []
+    private(set) var gaps: [TimelineGap] = []
+    private(set) var closed = false
+    init(source: CaptureSourceID) { self.source = source }
+    func append(_ chunk: PCMChunk) async throws { chunks.append(chunk) }
+    func mark(_ gap: TimelineGap) async throws { gaps.append(gap) }
+    func close() async throws -> TrackSummary {
+        closed = true
+        return TrackSummary(source: source, sampleCount: Int64(chunks.reduce(0) { $0 + $1.samples.count }), gaps: gaps)
+    }
+}
+
+/// In-memory `MeetingStoring` for meeting tests.
+actor MemoryMeetingStore: MeetingStoring {
+    private(set) var headers: [MeetingID: MeetingHeader] = [:]
+    private(set) var tracks: [MeetingID: [CaptureSourceID: [Float]]] = [:]
+    private(set) var derived: [MeetingID: DerivedTranscript] = [:]
+    private(set) var edits: [MeetingID: MeetingEdits] = [:]
+    private(set) var writers: [CaptureSourceID: MemoryTrackWriter] = [:]
+    private(set) var publishCount = 0
+    private(set) var headerUpdates = 0
+
+    func seed(header: MeetingHeader, tracks: [CaptureSourceID: [Float]], derived: DerivedTranscript? = nil) {
+        headers[header.id] = header
+        self.tracks[header.id] = tracks
+        if let derived { self.derived[header.id] = derived }
+    }
+
+    func create(_ header: MeetingHeader) async throws { headers[header.id] = header }
+    func updateHeader(_ header: MeetingHeader) async throws {
+        headers[header.id] = header
+        headerUpdates += 1
+    }
+    func trackWriter(_ id: MeetingID, source: CaptureSourceID, origin: HostTime) async throws -> any TrackWriting {
+        let writer = MemoryTrackWriter(source: source)
+        writers[source] = writer
+        return writer
+    }
+    func readTrack(_ id: MeetingID, source: CaptureSourceID) async throws -> [Float] {
+        guard let samples = tracks[id]?[source] else { throw StorageError.notFound("track") }
+        return samples
+    }
+    func publishDerived(_ transcript: DerivedTranscript, for id: MeetingID) async throws {
+        derived[id] = transcript
+        publishCount += 1
+    }
+    func loadDocument(_ id: MeetingID) async throws -> MeetingDocument {
+        guard let header = headers[id] else { throw StorageError.notFound("meeting") }
+        return MeetingDocument(header: header, derived: derived[id], edits: edits[id] ?? MeetingEdits(), trackURLs: [:])
+    }
+    func saveEdits(_ edits: MeetingEdits, for id: MeetingID) async throws { self.edits[id] = edits }
+    func list() async throws -> [MeetingHeader] { Array(headers.values) }
+    func delete(_ id: MeetingID) async throws {
+        headers[id] = nil
+        tracks[id] = nil
+        derived[id] = nil
+        edits[id] = nil
+    }
+    func purge(olderThan: Date) async throws {}
+}
+
+/// Scripted meeting capture: yields events on start, finishes the stream on stop.
+actor ScriptedMeetingCapture: MeetingCapturing {
+    let events: [SourcedCaptureEvent]
+    let startError: CaptureError?
+    private var continuation: AsyncStream<SourcedCaptureEvent>.Continuation?
+    private(set) var requested: Set<CaptureSourceID> = []
+    private(set) var stopped = false
+
+    init(events: [SourcedCaptureEvent], startError: CaptureError? = nil) {
+        self.events = events
+        self.startError = startError
+    }
+
+    func start(sources: Set<CaptureSourceID>) async throws -> AsyncStream<SourcedCaptureEvent> {
+        if let startError { throw startError }
+        requested = sources
+        let (stream, continuation) = AsyncStream<SourcedCaptureEvent>.makeStream()
+        for event in events { continuation.yield(event) }
+        self.continuation = continuation
+        return stream
+    }
+
+    func stop() async {
+        stopped = true
+        continuation?.finish()
+        continuation = nil
+    }
+}
+
+/// Scheduler whose diarizer is not provisioned.
+actor MissingDiarizerScheduler: InferenceScheduling {
+    private(set) var transcribeCalls = 0
+    func transcribe(_ audio: AudioSpan, job: JobID, priority: InferencePriority, options: ASROptions) async throws -> ASRResult {
+        transcribeCalls += 1
+        return ASRResult(text: "hello", words: [TimedWord(text: "hello", start: 0, end: 0.4, confidence: 0.9)], meanConfidence: 0.9)
+    }
+    func diarize(_ audio: AudioSpan, job: JobID, options: DiarizationOptions, progress: @escaping @Sendable (Double) -> Void) async throws -> DiarizationResult {
+        throw ModelError.missingFile(component: "sortformer-v2", path: "SortformerNvidiaHigh_v2.mlmodelc/coremldata.bin")
+    }
+    func cancel(_ job: JobID) async {}
+    func prewarm(_ kinds: Set<ModelKind>) async {}
+    nonisolated func statusUpdates() -> AsyncStream<SchedulerStatus> { AsyncStream { $0.finish() } }
+    func shutdown() async {}
+}
+
+enum MeetingFixtures {
+    static let origin = HostTime(nanos: 10_000_000_000)
+
+    static func word(_ text: String, _ start: Double, _ end: Double) -> TimedWord {
+        TimedWord(text: text, start: start, end: end, confidence: 0.9)
+    }
+
+    static let words: [TimedWord] = [
+        word("Hello", 0.0, 0.4), word("there.", 0.5, 0.9),
+        word("How", 3.0, 3.3), word("are", 3.4, 3.6), word("you?", 3.7, 4.0),
+    ]
+
+    static func header(sources: [CaptureSourceID], gaps: [CaptureSourceID: [TimelineGap]] = [:]) -> MeetingHeader {
+        MeetingHeader(title: "Weekly sync", createdAt: Date(timeIntervalSince1970: 1_700_000_000), origin: origin, sources: sources, gaps: gaps)
+    }
+
+    static let asrModel = ModelDescriptor(kind: .asr, assetSetId: "test", componentId: "parakeet", revision: "r1")
+    static let diarizerModel = ModelDescriptor(kind: .diarizer, assetSetId: "test", componentId: "sortformer", revision: "r2")
+
+    /// Words before 2.5 s -> slot 0, after -> slot 1.
+    static let splitAttributor: WordAttributor = { words, _, source in
+        words.map { .speaker(SpeakerKey(source: source, slot: $0.start < 2.5 ? 0 : 1)) }
+    }
+}

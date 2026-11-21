@@ -1,0 +1,216 @@
+import AppKit
+import LVCore
+import LVDictation
+import Observation
+import SwiftUI
+
+/// Non-activating status pill (neon.md §2): never becomes key or main, never activates the app,
+/// joins all Spaces and full-screen apps, and lets clicks pass through except while the
+/// recovery buttons are shown.
+final class HUDPanel: NSPanel {
+    override var canBecomeKey: Bool { false }
+    override var canBecomeMain: Bool { false }
+}
+
+@MainActor
+@Observable
+final class HUDViewModel {
+    var state: DictationState = .idle
+    var level: Float = 0
+}
+
+enum HUDText {
+    static func title(_ state: DictationState) -> String {
+        switch state {
+        case .idle: return ""
+        case .recording(let mode, let muted):
+            if muted { return "Muted" }
+            return mode == .handsFree ? "Hands-free · Hold Space to mute" : "Recording"
+        case .transcribing: return "Transcribing…"
+        case .cleaning: return "Cleaning up…"
+        case .delivering: return "Pasting…"
+        case .held(let reason): return "Held (\(holdReason(reason))): Paste Last available"
+        case .noSpeech: return "No speech"
+        case .failed(let code): return failure(code)
+        case .modelMissing: return "Model missing · open Setup to import"
+        }
+    }
+
+    static func holdReason(_ reason: DeliveryHoldReason) -> String {
+        switch reason {
+        case .focusChanged: return "app changed"
+        case .targetGone: return "app closed"
+        case .secureInput: return "secure field"
+        case .notEditable: return "not a text field"
+        case .noAccessibility: return "needs Accessibility"
+        case .clipboardContended: return "clipboard busy"
+        case .emptyText: return "nothing to paste"
+        }
+    }
+
+    static func failure(_ code: String) -> String {
+        if code.contains("microphonePermissionDenied") { return "Microphone access needed" }
+        if code.contains("noInputDevice") { return "No microphone found" }
+        return "Something went wrong (\(code))"
+    }
+
+    static func symbol(_ state: DictationState) -> String {
+        switch state {
+        case .recording(_, true): return "mic.slash.fill"
+        case .recording: return "mic.fill"
+        case .transcribing, .cleaning, .delivering: return "waveform"
+        case .held: return "doc.on.clipboard"
+        case .noSpeech: return "speaker.slash"
+        case .failed, .modelMissing: return "exclamationmark.triangle.fill"
+        case .idle: return "waveform"
+        }
+    }
+}
+
+@MainActor
+final class HUDController {
+    private let panel: HUDPanel
+    private let hosting: NSHostingView<HUDView>
+    private let viewModel: HUDViewModel
+    private let level: @Sendable () -> Float
+    private var levelTask: Task<Void, Never>?
+
+    init(level: @escaping @Sendable () -> Float, model: AppModel) {
+        self.level = level
+        let viewModel = HUDViewModel()
+        self.viewModel = viewModel
+        // AppModel owns this controller for the whole app session; strong captures are fine.
+        let view = HUDView(
+            viewModel: viewModel,
+            pasteLast: { Task { await model.pasteLast() } },
+            copyLast: { Task { await model.copyLast() } },
+            dismiss: { Task { await model.dismissHUD() } }
+        )
+        hosting = NSHostingView(rootView: view)
+        panel = HUDPanel(
+            contentRect: NSRect(x: 0, y: 0, width: 320, height: 48),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: true
+        )
+        panel.isFloatingPanel = true
+        panel.level = .statusBar
+        panel.hidesOnDeactivate = false
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = true
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+        panel.ignoresMouseEvents = true
+        panel.isReleasedWhenClosed = false
+        panel.contentView = hosting
+    }
+
+    func update(_ state: DictationState) {
+        viewModel.state = state
+        if case .idle = state {
+            hide()
+            return
+        }
+        // Interactive only while recovery buttons are visible.
+        if case .held = state {
+            panel.ignoresMouseEvents = false
+        } else {
+            panel.ignoresMouseEvents = true
+        }
+        if state.isRecording { startLevelPolling() } else { stopLevelPolling() }
+        show()
+    }
+
+    private func show() {
+        let size = hosting.fittingSize
+        panel.setContentSize(NSSize(width: max(size.width, 200), height: max(size.height, 40)))
+        // Bottom-centre of the screen with the menu bar focus (falls back to the first screen).
+        if let screen = NSScreen.main ?? NSScreen.screens.first {
+            let frame = screen.visibleFrame
+            let origin = NSPoint(x: frame.midX - panel.frame.width / 2, y: frame.minY + 56)
+            panel.setFrameOrigin(origin)
+        }
+        panel.orderFrontRegardless()
+    }
+
+    private func hide() {
+        stopLevelPolling()
+        panel.ignoresMouseEvents = true
+        panel.orderOut(nil)
+    }
+
+    /// 30 Hz poll of the recorder's lock-free post-excision level; never pushed from audio threads.
+    private func startLevelPolling() {
+        guard levelTask == nil else { return }
+        let level = self.level
+        levelTask = Task { [weak self] in
+            while !Task.isCancelled {
+                let value = level()
+                self?.viewModel.level = value
+                try? await Task.sleep(for: .milliseconds(33))
+            }
+        }
+    }
+
+    private func stopLevelPolling() {
+        levelTask?.cancel()
+        levelTask = nil
+        viewModel.level = 0
+    }
+}
+
+struct HUDView: View {
+    let viewModel: HUDViewModel
+    let pasteLast: () -> Void
+    let copyLast: () -> Void
+    let dismiss: () -> Void
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Image(systemName: HUDText.symbol(viewModel.state))
+                .foregroundStyle(iconColor)
+            Text(HUDText.title(viewModel.state))
+                .font(.system(size: 13, weight: .medium))
+                .lineLimit(1)
+            if case .recording(_, false) = viewModel.state {
+                LevelMeter(level: viewModel.level)
+                    .frame(width: 44, height: 10)
+            }
+            if case .held = viewModel.state {
+                Button("Paste Last", action: pasteLast)
+                Button("Copy", action: copyLast)
+                Button(action: dismiss) { Image(systemName: "xmark") }
+                    .buttonStyle(.borderless)
+                    .accessibilityLabel("Dismiss")
+            }
+        }
+        .controlSize(.small)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 9)
+        .background(.regularMaterial, in: Capsule())
+        .fixedSize()
+    }
+
+    private var iconColor: Color {
+        switch viewModel.state {
+        case .recording(_, false): return .red
+        case .failed, .modelMissing: return .orange
+        default: return .secondary
+        }
+    }
+}
+
+struct LevelMeter: View {
+    let level: Float
+
+    var body: some View {
+        GeometryReader { proxy in
+            ZStack(alignment: .leading) {
+                Capsule().fill(Color.secondary.opacity(0.25))
+                Capsule()
+                    .fill(Color.red.opacity(0.8))
+                    .frame(width: proxy.size.width * CGFloat(min(max(level * 4, 0.04), 1)))
+            }
+        }
+    }
+}

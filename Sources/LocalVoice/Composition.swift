@@ -1,0 +1,152 @@
+import Foundation
+import LVCapture
+import LVCleanup
+import LVCore
+import LVDelivery
+import LVDiarization
+import LVDictation
+import LVInference
+import LVInput
+import LVMeetings
+import LVModelAssets
+import LVParakeet
+import LVStorage
+import LVText
+
+// Every use of another agent's concrete type is confined to this file (implementation-plan §3.1),
+// so a signature mismatch found by the compile reviewer is fixed in one place.
+
+/// Builds engines on the scheduler's dedicated thread. Each engine is constructed only from a
+/// `VerifiedComponent` (full size + SHA-256 verification happens here, off the main thread).
+struct CoreMLEngineFactory: EngineFactory {
+    let assets: (any ModelAssetProviding)?
+
+    func makeASR() throws -> any ASREngine {
+        guard let assets else { throw ModelError.notProvisioned(component: "asr") }
+        return try ParakeetEngine(component: assets.verify(.asr))
+    }
+
+    func makeDiarizer() throws -> any Diarizer {
+        guard let assets else { throw ModelError.notProvisioned(component: "diarizer") }
+        return try SortformerDiarizer(component: assets.verify(.diarizer))
+    }
+}
+
+/// Composition root: every service the app uses, wired once at launch.
+@MainActor
+final class AppServices {
+    let manifest: ModelManifest?
+    let assetStore: ModelAssetStore?
+    var assets: (any ModelAssetProviding)? { assetStore }
+    let settingsStore: any SettingsStoring
+    let historyStore: any HistoryStoring
+    let meetingStore: any MeetingStoring
+    let scheduler: any InferenceScheduling
+    let recorder: any DictationRecording
+    let meetingCapture: any MeetingCapturing
+    let hotkeys: any HotkeyMonitoring
+    let delivery: any TextDelivering
+    let pasteboardDelivery: PasteboardDelivery
+    let probe: any DeliveryTargetProbing
+    let permissions: any PermissionChecking
+    let rules: any TextRuleApplying
+    let cleaner: any TextCleaning
+    let coordinator: DictationCoordinator
+    let meetingSession: MeetingSession
+    let finalizer: MeetingFinalizer
+
+    init() {
+        let paths = AppPaths.default
+        let settingsStore = JSONSettingsStore(paths: paths)
+        let historyStore = JSONHistoryStore(paths: paths)
+        let meetingStore = FileMeetingStore(paths: paths)
+        self.settingsStore = settingsStore
+        self.historyStore = historyStore
+        self.meetingStore = meetingStore
+
+        // Model assets: the signed bundle carries the manifest; weights are provisioned outside.
+        var manifest: ModelManifest?
+        var assets: ModelAssetStore?
+        if let manifestURL = ModelAssetStore.bundledManifestURL() {
+            do {
+                let loaded = try ModelAssetStore.loadManifest(from: manifestURL)
+                manifest = loaded
+                assets = ModelAssetStore(manifest: loaded, searchRoots: ModelAssetStore.defaultSearchRoots(), allowCandidate: true)
+            } catch {
+                LVLog.app.error("model manifest could not be loaded")
+            }
+        } else {
+            LVLog.app.error("model manifest missing from bundle")
+        }
+        self.manifest = manifest
+        self.assetStore = assets
+
+        let scheduler = InferenceScheduler(factory: CoreMLEngineFactory(assets: assets))
+        let recorder = MicrophoneRecorder(config: CaptureConfig())
+        let meetingCapture = MeetingCaptureEngine()
+        let hotkeys = EventTapHotkeyMonitor()
+        // Starts with defaults; `applySettings` pushes the stored settings once loaded.
+        let delivery = PasteboardDelivery(settings: AppSettings())
+        let probe = FrontmostTargetProbe()
+        let rules = DeterministicRules()
+        let cleaner = FoundationModelsCleaner(isEnabled: {
+            await settingsStore.loadSettings().appleIntelligenceCleanup
+        })
+        self.scheduler = scheduler
+        self.recorder = recorder
+        self.meetingCapture = meetingCapture
+        self.hotkeys = hotkeys
+        self.delivery = delivery
+        self.pasteboardDelivery = delivery
+        self.probe = probe
+        self.permissions = SystemPermissions()
+        self.rules = rules
+        self.cleaner = cleaner
+
+        let assetsForStatus = assets
+        self.coordinator = DictationCoordinator(
+            recorder: recorder,
+            scheduler: scheduler,
+            rules: rules,
+            cleaner: cleaner,
+            delivery: delivery,
+            history: historyStore,
+            targetProbe: { probe.currentTarget() },
+            settings: { await settingsStore.loadSettings() },
+            dictionary: { await settingsStore.loadDictionary() },
+            clock: SystemHostClock(),
+            modelAvailable: { assetsForStatus?.quickStatus(.asr) == .ready },
+            onSessionEnded: { hotkeys.sessionEnded() }
+        )
+        self.meetingSession = MeetingSession(store: meetingStore, capture: meetingCapture)
+        self.finalizer = MeetingFinalizer(
+            scheduler: scheduler,
+            store: meetingStore,
+            asrModel: Self.descriptor(.asr, manifest) ?? ModelDescriptor(kind: .asr, assetSetId: "unknown", componentId: "asr", revision: "unknown"),
+            diarizerModel: Self.descriptor(.diarizer, manifest)
+        )
+    }
+
+    func status(_ kind: ModelKind) -> ModelAssetStatus {
+        assets?.quickStatus(kind) ?? .notProvisioned
+    }
+
+    /// Pushes settings to services that hold a settings snapshot.
+    func applySettings(_ settings: AppSettings) async {
+        await pasteboardDelivery.update(settings: settings)
+        hotkeys.update(settings.hotkey)
+    }
+
+    /// Explicit, user-initiated import of a local model folder (no downloads). Copies to staging,
+    /// verifies sizes and SHA-256, then publishes atomically (LVModelAssets). Runs off the main
+    /// actor because hashing ~700 MB takes a while.
+    nonisolated static func importModel(from folder: URL, kind: ModelKind, store: ModelAssetStore) async throws {
+        try ModelImporter.importFolder(folder, component: kind, into: store)
+    }
+
+    static func descriptor(_ kind: ModelKind, _ manifest: ModelManifest?) -> ModelDescriptor? {
+        guard let manifest, let component = manifest.component(kind) else { return nil }
+        return ModelDescriptor(kind: kind, assetSetId: manifest.assetSetId, componentId: component.id, revision: component.source.revision)
+    }
+
+}

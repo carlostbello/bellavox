@@ -1,0 +1,290 @@
+import Foundation
+import LVCore
+import LVTestSupport
+import Testing
+@testable import LVDictation
+
+/// Uppercases: makes "rules ran" visible without depending on LVText.
+struct UppercaseRules: TextRuleApplying {
+    func apply(_ raw: String, context: RuleContext) -> String {
+        raw.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+    }
+}
+
+actor StubCleaner: TextCleaning {
+    let outcome: CleanupOutcome
+    private(set) var calls: [String] = []
+    init(outcome: CleanupOutcome) { self.outcome = outcome }
+    func availability() async -> CleanupAvailability { .available }
+    func clean(_ text: String, context: RuleContext, deadline: ContinuousClock.Instant) async -> CleanupOutcome {
+        calls.append(text)
+        return outcome
+    }
+}
+
+struct Harness {
+    let recorder = FakeDictationRecorder()
+    let scheduler: FakeScheduler
+    let delivery: FakeDelivery
+    let history = MemoryHistoryStore()
+    let cleaner: StubCleaner
+    let clock = ManualClock()
+    let coordinator: DictationCoordinator
+
+    static let target = DeliveryTarget(pid: 4242, bundleID: "com.example.notes", launchDate: nil)
+
+    init(
+        asr: ASRResult = ASRResult(text: "hello world", words: [], meanConfidence: 0.9),
+        delayMilliseconds: UInt64 = 0,
+        deliveryOutcome: DeliveryOutcome = .pasted,
+        cleanupEnabled: Bool = false,
+        cleanupOutcome: CleanupOutcome = .unchanged(.disabled),
+        target: DeliveryTarget? = Harness.target,
+        modelAvailable: Bool = true
+    ) {
+        scheduler = FakeScheduler(asrResult: asr, delayNanoseconds: delayMilliseconds * 1_000_000)
+        delivery = FakeDelivery(outcome: deliveryOutcome)
+        cleaner = StubCleaner(outcome: cleanupOutcome)
+        let probeTarget = target
+        coordinator = DictationCoordinator(
+            recorder: recorder,
+            scheduler: scheduler,
+            rules: UppercaseRules(),
+            cleaner: cleaner,
+            delivery: delivery,
+            history: history,
+            targetProbe: { probeTarget },
+            settings: { AppSettings(appleIntelligenceCleanup: cleanupEnabled) },
+            dictionary: { [] },
+            clock: clock,
+            modelAvailable: { modelAvailable },
+            configuration: .init(transientStateDuration: .seconds(60), heldStateDuration: .seconds(60), recorderIdleDelay: .seconds(60))
+        )
+    }
+
+    func at(_ seconds: Double) -> HostTime { HostTime(nanos: UInt64(seconds * 1e9)) }
+
+    func dictate(start: Double = 1, stop: Double = 2) async {
+        await coordinator.handle(.start(at: at(start)))
+        await coordinator.handle(.stop(at: at(stop)))
+    }
+}
+
+@Suite struct DictationCoordinatorTests {
+    @Test func happyPathPastesRulesOutputAndRecordsHistory() async throws {
+        let h = Harness()
+        await h.dictate()
+        await h.coordinator.awaitPendingWork()
+
+        let delivered = await h.delivery.delivered
+        #expect(delivered.map(\.1) == ["HELLO WORLD"])
+        let begun = await h.recorder.begun
+        #expect(delivered.first?.0 == begun.first)
+        #expect(await h.coordinator.state == .idle)
+        let entries = await h.history.entries
+        #expect(entries.count == 1)
+        #expect(entries.first?.finalText == "HELLO WORLD")
+        #expect(entries.first?.rawText == "hello world")
+        #expect(entries.first?.outcome == "pasted")
+        #expect(await h.coordinator.lastResult?.finalText == "HELLO WORLD")
+        let transcribed = await h.scheduler.transcribed
+        #expect(transcribed.count == 1)
+    }
+
+    @Test func cancelDuringTranscribeNeverPastes() async {
+        let h = Harness(delayMilliseconds: 300)
+        await h.dictate()
+        #expect(await h.coordinator.state == .transcribing)
+        await h.coordinator.handle(.cancel(at: h.at(2.1), discard: false))
+        await h.coordinator.awaitPendingWork()
+
+        #expect(await h.delivery.delivered.isEmpty)
+        #expect(await h.history.entries.isEmpty)
+        #expect(await h.coordinator.lastResult == nil)
+        let job = await h.recorder.begun.first
+        let cancelledAtScheduler = await h.scheduler.cancelled
+        #expect(job.map { cancelledAtScheduler.contains($0) } == true)
+        #expect(await h.recorder.cancelledJobs == [job].compactMap { $0 })
+        #expect(await h.coordinator.state == .idle)
+    }
+
+    @Test func cancelWhileRecordingDiscardsAudio() async {
+        let h = Harness()
+        await h.coordinator.handle(.start(at: h.at(1)))
+        await h.coordinator.handle(.cancel(at: h.at(1.1), discard: true))
+        await h.coordinator.handle(.stop(at: h.at(1.2)))
+        await h.coordinator.awaitPendingWork()
+        #expect(await h.delivery.delivered.isEmpty)
+        #expect(await h.scheduler.transcribed.isEmpty)
+        #expect(await h.recorder.cancelledJobs.count == 1)
+    }
+
+    @Test func rapidRepeatOnlyLatestPastes() async {
+        let h = Harness(delayMilliseconds: 150)
+        await h.dictate(start: 1, stop: 2)
+        await h.dictate(start: 2.1, stop: 3)
+        await h.coordinator.awaitPendingWork()
+
+        let begun = await h.recorder.begun
+        #expect(begun.count == 2)
+        let delivered = await h.delivery.delivered
+        #expect(delivered.count == 1)
+        #expect(delivered.first?.0 == begun.last)
+        let outcomes = await h.history.entries.map(\.outcome).sorted()
+        #expect(outcomes == ["pasted", "superseded"])
+        #expect(await h.coordinator.lastResult?.job == begun.last)
+    }
+
+    @Test func supersededResultIsKeptForPasteLast() async {
+        let h = Harness(delayMilliseconds: 150)
+        await h.dictate(start: 1, stop: 2)
+        await h.coordinator.handle(.start(at: h.at(2.1)))
+        await h.coordinator.handle(.cancel(at: h.at(2.2), discard: true))
+        await h.coordinator.awaitPendingWork()
+
+        #expect(await h.delivery.delivered.isEmpty)
+        let first = await h.recorder.begun.first
+        #expect(await h.coordinator.lastResult?.job == first)
+        let outcome = await h.coordinator.pasteLast()
+        #expect(outcome == .pasted)
+        #expect(await h.delivery.delivered.map(\.1) == ["HELLO WORLD"])
+    }
+
+    @Test func silenceNeverPastes() async {
+        let h = Harness(asr: .silence)
+        await h.dictate()
+        await h.coordinator.awaitPendingWork()
+        #expect(await h.delivery.delivered.isEmpty)
+        #expect(await h.history.entries.isEmpty)
+        #expect(await h.coordinator.state == .noSpeech)
+    }
+
+    @Test func whitespaceOnlyTranscriptIsNoSpeech() async {
+        let h = Harness(asr: ASRResult(text: "   ", words: [], meanConfidence: 0.2))
+        await h.dictate()
+        await h.coordinator.awaitPendingWork()
+        #expect(await h.delivery.delivered.isEmpty)
+        #expect(await h.coordinator.state == .noSpeech)
+    }
+
+    @Test func heldDeliveryKeepsPasteLastAndCopyLast() async {
+        let h = Harness(deliveryOutcome: .held(.focusChanged))
+        await h.dictate()
+        await h.coordinator.awaitPendingWork()
+
+        #expect(await h.coordinator.state == .held(.focusChanged))
+        #expect(await h.history.entries.first?.outcome == "held.focusChanged")
+        #expect(await h.coordinator.hasRecoverableResult())
+
+        await h.delivery.setOutcome(.pasted)
+        #expect(await h.coordinator.pasteLast() == .pasted)
+        #expect(await h.delivery.delivered.map(\.1) == ["HELLO WORLD", "HELLO WORLD"])
+        #expect(await h.coordinator.copyLast())
+        #expect(await h.delivery.copied == ["HELLO WORLD"])
+    }
+
+    @Test func missingTargetHoldsWithoutDelivering() async {
+        let h = Harness(target: nil)
+        await h.dictate()
+        await h.coordinator.awaitPendingWork()
+        #expect(await h.delivery.delivered.isEmpty)
+        #expect(await h.coordinator.state == .held(.targetGone))
+        #expect(await h.coordinator.lastResult?.finalText == "HELLO WORLD")
+    }
+
+    @Test func cleanupTimeoutFallsBackToDeterministicText() async {
+        let h = Harness(cleanupEnabled: true, cleanupOutcome: .unchanged(.timeout))
+        await h.dictate()
+        await h.coordinator.awaitPendingWork()
+        #expect(await h.delivery.delivered.map(\.1) == ["HELLO WORLD"])
+        #expect(await h.cleaner.calls == ["HELLO WORLD"])
+        #expect(await h.history.entries.first?.cleanupApplied == false)
+    }
+
+    @Test func cleanupResultIsDeliveredWhenCleaned() async {
+        let h = Harness(cleanupEnabled: true, cleanupOutcome: .cleaned("Hello, world."))
+        await h.dictate()
+        await h.coordinator.awaitPendingWork()
+        #expect(await h.delivery.delivered.map(\.1) == ["Hello, world."])
+        #expect(await h.history.entries.first?.cleanupApplied == true)
+        #expect(await h.history.entries.first?.rawText == "hello world")
+    }
+
+    @Test func cleanupDisabledIsNeverCalled() async {
+        let h = Harness(cleanupEnabled: false, cleanupOutcome: .cleaned("nope"))
+        await h.dictate()
+        await h.coordinator.awaitPendingWork()
+        #expect(await h.cleaner.calls.isEmpty)
+        #expect(await h.delivery.delivered.map(\.1) == ["HELLO WORLD"])
+    }
+
+    @Test func transcriptionErrorNeverPastes() async {
+        let h = Harness()
+        await h.scheduler.setFailure(InferenceError.invalidModelOutput("bad shape"))
+        await h.dictate()
+        await h.coordinator.awaitPendingWork()
+        #expect(await h.delivery.delivered.isEmpty)
+        #expect(await h.coordinator.state == .failed("inference.invalidModelOutput"))
+    }
+
+    @Test func missingModelDuringTranscribe() async {
+        let h = Harness()
+        await h.scheduler.setFailure(ModelError.notProvisioned(component: "asr"))
+        await h.dictate()
+        await h.coordinator.awaitPendingWork()
+        #expect(await h.delivery.delivered.isEmpty)
+        #expect(await h.coordinator.state == .modelMissing)
+    }
+
+    @Test func missingModelPreflightDoesNotRecord() async {
+        let h = Harness(modelAvailable: false)
+        await h.coordinator.handle(.start(at: h.at(1)))
+        #expect(await h.recorder.begun.isEmpty)
+        #expect(await h.coordinator.state == .modelMissing)
+    }
+
+    @Test func handsFreeAndMuteForwardToRecorder() async {
+        let h = Harness()
+        await h.coordinator.handle(.start(at: h.at(1)))
+        await h.coordinator.handle(.continueHandsFree)
+        #expect(await h.coordinator.state == .recording(mode: .handsFree, muted: false))
+        await h.coordinator.handle(.mute(true, at: h.at(1.5)))
+        #expect(await h.coordinator.state == .recording(mode: .handsFree, muted: true))
+        await h.coordinator.handle(.mute(false, at: h.at(1.8)))
+        let events = await h.recorder.muteEvents
+        #expect(events.map(\.0) == [true, false])
+        #expect(events.map(\.1) == [h.at(1.5), h.at(1.8)])
+        await h.coordinator.handle(.stop(at: h.at(2)))
+        await h.coordinator.awaitPendingWork()
+        #expect(await h.delivery.delivered.count == 1)
+    }
+
+    @Test func stateStreamPublishesTransitions() async {
+        let h = Harness()
+        let stream = await h.coordinator.stateUpdates()
+        var iterator = stream.makeAsyncIterator()
+        let first = await iterator.next()
+        #expect(first == .idle)
+        await h.coordinator.handle(.start(at: h.at(1)))
+        let second = await iterator.next()
+        #expect(second == .recording(mode: .pushToTalk, muted: false))
+        await h.coordinator.handle(.stop(at: h.at(2)))
+        let third = await iterator.next()
+        #expect(third == .transcribing)
+    }
+
+    @Test func manualToggleRecordsHandsFreeUntilStopped() async {
+        let h = Harness()
+        await h.coordinator.toggleManual()
+        #expect(await h.coordinator.state == .recording(mode: .handsFree, muted: false))
+        await h.coordinator.toggleManual()
+        await h.coordinator.awaitPendingWork()
+        #expect(await h.delivery.delivered.count == 1)
+    }
+
+    @Test func pasteLastWithNothingRecordedIsNil() async {
+        let h = Harness()
+        #expect(await h.coordinator.pasteLast() == nil)
+        #expect(await h.coordinator.copyLast() == false)
+    }
+}

@@ -1,0 +1,235 @@
+import Foundation
+import LVCore
+
+public enum MeetingCaptureIssue: Sendable, Equatable {
+    /// A source failed to start or stopped (e.g. system audio permission denied -> mic-only).
+    case captureFailed(CaptureSourceID, CaptureError)
+    /// Writing a track failed; that source stops being recorded.
+    case writeFailed(CaptureSourceID)
+
+    public var source: CaptureSourceID {
+        switch self {
+        case .captureFailed(let s, _), .writeFailed(let s): return s
+        }
+    }
+}
+
+public enum MeetingSessionState: Sendable, Equatable {
+    case idle
+    case recording(MeetingID, activeSources: [CaptureSourceID], issues: [MeetingCaptureIssue])
+    case stopping(MeetingID)
+
+    public var isRecording: Bool {
+        if case .recording = self { return true }
+        return false
+    }
+}
+
+public enum MeetingSessionError: Error, Sendable, Equatable {
+    case alreadyRecording
+    case notRecording
+    case noSources
+}
+
+public struct MeetingRecordingSummary: Sendable, Equatable {
+    public let header: MeetingHeader
+    public let tracks: [TrackSummary]
+    public let issues: [MeetingCaptureIssue]
+
+    /// True when system audio was requested but not recorded (mic-only meeting).
+    public var systemAudioUnavailable: Bool {
+        !header.sources.contains(.systemAudio) && issues.contains { $0.source == .systemAudio }
+    }
+}
+
+/// Explicit meeting recording: independent per-source tracks on one host-time timeline.
+///
+/// `start` creates the header, opens one `TrackWriting` per requested source, then consumes the
+/// capture stream (chunks and gaps go to the matching writer; gaps are also recorded in the
+/// header, which is persisted on each gap so a crash leaves a recoverable header). A source that
+/// fails is recorded as an issue and the others continue. `stop` closes every writer and stores
+/// the final header; a source that failed without producing audio is dropped from
+/// `header.sources` (e.g. system audio denied -> mic-only meeting).
+public actor MeetingSession {
+    private let store: any MeetingStoring
+    private let capture: any MeetingCapturing
+    private let clock: any HostClock
+    private let stopDrainTimeout: Duration
+
+    private var header: MeetingHeader?
+    private var writers: [CaptureSourceID: any TrackWriting] = [:]
+    private var issues: [MeetingCaptureIssue] = []
+    private var failedSources: Set<CaptureSourceID> = []
+    private var sourcesWithAudio: Set<CaptureSourceID> = []
+    private var consumer: Task<Void, Never>?
+    public private(set) var state: MeetingSessionState = .idle
+    private var observers: [UUID: AsyncStream<MeetingSessionState>.Continuation] = [:]
+
+    public init(store: any MeetingStoring, capture: any MeetingCapturing, clock: any HostClock = SystemHostClock(), stopDrainTimeout: Duration = .seconds(3)) {
+        self.store = store
+        self.capture = capture
+        self.clock = clock
+        self.stopDrainTimeout = stopDrainTimeout
+    }
+
+    public var currentMeeting: MeetingID? { header?.id }
+
+    public func stateUpdates() -> AsyncStream<MeetingSessionState> {
+        let (stream, continuation) = AsyncStream<MeetingSessionState>.makeStream(bufferingPolicy: .bufferingNewest(16))
+        let id = UUID()
+        observers[id] = continuation
+        continuation.yield(state)
+        continuation.onTermination = { [weak self] _ in
+            guard let self else { return }
+            Task { await self.removeObserver(id) }
+        }
+        return stream
+    }
+
+    @discardableResult
+    public func start(title: String, sources: Set<CaptureSourceID> = Set(CaptureSourceID.allCases)) async throws -> MeetingID {
+        guard header == nil, consumer == nil else { throw MeetingSessionError.alreadyRecording }
+        let ordered = CaptureSourceID.allCases.filter { sources.contains($0) }
+        guard !ordered.isEmpty else { throw MeetingSessionError.noSources }
+
+        let origin = clock.now()
+        let newHeader = MeetingHeader(title: title, origin: origin, sources: ordered)
+        try await store.create(newHeader)
+
+        var opened: [CaptureSourceID: any TrackWriting] = [:]
+        do {
+            for source in ordered {
+                opened[source] = try await store.trackWriter(newHeader.id, source: source, origin: origin)
+            }
+        } catch {
+            for writer in opened.values { _ = try? await writer.close() }
+            var ended = newHeader
+            ended.endedAt = Date()
+            try? await store.updateHeader(ended)
+            throw error
+        }
+
+        header = newHeader
+        writers = opened
+        issues = []
+        failedSources = []
+        sourcesWithAudio = []
+
+        let stream: AsyncStream<SourcedCaptureEvent>
+        do {
+            stream = try await capture.start(sources: Set(ordered))
+        } catch {
+            for writer in opened.values { _ = try? await writer.close() }
+            var ended = newHeader
+            ended.endedAt = Date()
+            try? await store.updateHeader(ended)
+            header = nil
+            writers = [:]
+            LVLog.meetings.error("meeting capture start failed")
+            throw error
+        }
+
+        consumer = Task {
+            for await event in stream {
+                await self.handle(event)
+            }
+        }
+        LVLog.meetings.info("meeting started sources=\(ordered.count, privacy: .public)")
+        publishRecordingState()
+        return newHeader.id
+    }
+
+    @discardableResult
+    public func stop() async throws -> MeetingRecordingSummary {
+        guard let started = header else { throw MeetingSessionError.notRecording }
+        setState(.stopping(started.id))
+
+        await capture.stop()
+        if let consumer {
+            // The capture stream should finish on stop; never hang if it does not.
+            let timeout = stopDrainTimeout
+            let watchdog = Task {
+                try? await Task.sleep(for: timeout)
+                guard !Task.isCancelled else { return }
+                consumer.cancel()
+            }
+            await consumer.value
+            watchdog.cancel()
+        }
+        consumer = nil
+
+        var finished = header ?? started
+        var summaries: [TrackSummary] = []
+        for source in finished.sources {
+            guard let writer = writers[source] else { continue }
+            do {
+                summaries.append(try await writer.close())
+            } catch {
+                issues.append(.writeFailed(source))
+            }
+        }
+        finished.sources = finished.sources.filter { !failedSources.contains($0) || sourcesWithAudio.contains($0) }
+        finished.endedAt = Date()
+
+        let summary = MeetingRecordingSummary(header: finished, tracks: summaries, issues: issues)
+        header = nil
+        writers = [:]
+        setState(.idle)
+        LVLog.meetings.info("meeting stopped tracks=\(summaries.count, privacy: .public) issues=\(summary.issues.count, privacy: .public)")
+        try await store.updateHeader(finished)
+        return summary
+    }
+
+    // MARK: - Events
+
+    private func handle(_ sourced: SourcedCaptureEvent) async {
+        let source = sourced.source
+        guard header != nil, let writer = writers[source], !failedSources.contains(source) else { return }
+        switch sourced.event {
+        case .audio(let chunk):
+            do {
+                try await writer.append(chunk)
+                sourcesWithAudio.insert(source)
+            } catch {
+                fail(source, issue: .writeFailed(source))
+            }
+        case .gap(let gap):
+            if var current = header {
+                current.gaps[source, default: []].append(gap)
+                header = current
+                try? await store.updateHeader(current)
+            }
+            do {
+                try await writer.mark(gap)
+            } catch {
+                fail(source, issue: .writeFailed(source))
+            }
+        case .deviceChanged:
+            LVLog.meetings.info("meeting device changed source=\(source.rawValue, privacy: .public)")
+        case .failed(let error):
+            fail(source, issue: .captureFailed(source, error))
+        }
+    }
+
+    private func fail(_ source: CaptureSourceID, issue: MeetingCaptureIssue) {
+        failedSources.insert(source)
+        issues.append(issue)
+        LVLog.meetings.error("meeting source failed source=\(source.rawValue, privacy: .public)")
+        publishRecordingState()
+    }
+
+    private func publishRecordingState() {
+        guard let current = header else { return }
+        let active = current.sources.filter { !failedSources.contains($0) }
+        setState(.recording(current.id, activeSources: active, issues: issues))
+    }
+
+    private func setState(_ newState: MeetingSessionState) {
+        state = newState
+        for continuation in observers.values { continuation.yield(newState) }
+    }
+
+    private func removeObserver(_ id: UUID) {
+        observers[id] = nil
+    }
+}
