@@ -1,0 +1,104 @@
+import Foundation
+import LVCore
+import os
+
+/// Owns the non-`Sendable` engines. Created on, and only ever touched from, the scheduler's
+/// dedicated worker thread. Engines are created lazily through the factory and loaded on first
+/// use (or prewarm). A failed load leaves the engine unloaded so the next request retries.
+final class EngineHost {
+    private let factory: any EngineFactory
+    private let status: StatusBroadcaster
+    private var asr: (any ASREngine)?
+    private var diarizer: (any Diarizer)?
+
+    /// Priority of the job currently executing; set by the worker before each job.
+    var currentPriority: InferencePriority = .dictation
+
+    init(factory: any EngineFactory, status: StatusBroadcaster) {
+        self.factory = factory
+        self.status = status
+    }
+
+    func transcribe(_ audio: AudioSpan, options: ASROptions, isCancelled: () -> Bool) throws -> ASRResult {
+        let engine = try loadedASR()
+        if isCancelled() { throw CancellationError() }
+        status.publish(.busy(.asr, currentPriority))
+        defer { status.publish(.ready) }
+        return try engine.transcribe(audio, options: options, isCancelled: isCancelled)
+    }
+
+    func diarize(_ audio: AudioSpan, options: DiarizationOptions, progress: (Double) -> Void, isCancelled: () -> Bool) throws -> DiarizationResult {
+        let engine = try loadedDiarizer()
+        if isCancelled() { throw CancellationError() }
+        status.publish(.busy(.diarizer, currentPriority))
+        defer { status.publish(.ready) }
+        return try engine.diarize(audio, options: options, progress: progress, isCancelled: isCancelled)
+    }
+
+    /// Loads the requested engines; failures are reported through status only.
+    func prewarm(_ kinds: Set<ModelKind>) {
+        if kinds.contains(.asr) { _ = try? loadedASR() }
+        if kinds.contains(.diarizer) { _ = try? loadedDiarizer() }
+    }
+
+    func unloadAll() {
+        asr?.unload()
+        diarizer?.unload()
+        asr = nil
+        diarizer = nil
+    }
+
+    // MARK: - Loading
+
+    private func loadedASR() throws -> any ASREngine {
+        if let engine = asr, engine.isLoaded { return engine }
+        status.publish(.loading(.asr))
+        do {
+            let engine: any ASREngine
+            if let existing = asr {
+                engine = existing
+            } else {
+                engine = try factory.makeASR()
+                asr = engine
+            }
+            try engine.load()
+            LVLog.inference.info("asr engine loaded")
+            status.publish(.ready)
+            return engine
+        } catch {
+            let modelError = Self.modelError(error, kind: .asr)
+            LVLog.inference.error("asr engine load failed (exit code \(modelError.exitCode, privacy: .public))")
+            status.publish(.failed(.asr, modelError))
+            throw modelError
+        }
+    }
+
+    private func loadedDiarizer() throws -> any Diarizer {
+        if let engine = diarizer, engine.isLoaded { return engine }
+        status.publish(.loading(.diarizer))
+        do {
+            let engine: any Diarizer
+            if let existing = diarizer {
+                engine = existing
+            } else {
+                engine = try factory.makeDiarizer()
+                diarizer = engine
+            }
+            try engine.load()
+            LVLog.inference.info("diarizer engine loaded")
+            status.publish(.ready)
+            return engine
+        } catch {
+            let modelError = Self.modelError(error, kind: .diarizer)
+            LVLog.inference.error("diarizer engine load failed (exit code \(modelError.exitCode, privacy: .public))")
+            status.publish(.failed(.diarizer, modelError))
+            throw modelError
+        }
+    }
+
+    /// Model errors pass through unchanged; anything else becomes a content-free `loadFailed`.
+    static func modelError(_ error: any Error, kind: ModelKind) -> ModelError {
+        if let modelError = error as? ModelError { return modelError }
+        return .loadFailed(component: kind.rawValue, reason: "engine load error \(String(describing: type(of: error)))")
+    }
+}
