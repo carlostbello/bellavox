@@ -1,9 +1,6 @@
 # Test plan
 
-Status: committed plan. **No test in this document has been run.** There is no approved
-isolated Apple Silicon runner in this environment and repository policy forbids native builds or
-tests on the host without an explicit exception (docs/implementation-plan.md §8). Every
-"evidence recorded" cell is blank until a run on an approved runner fills it.
+Status: **Tier 0 passed natively on 2026-11-21** (see [`docs/implementation-plan.md` §8](implementation-plan.md#8-verification-status)). **Tiers 1–3 have not been run yet** (no model weights provisioned, no GUI/TCC session, no bare-metal timing). Every Tier 1–3 "evidence recorded" cell remains blank until a run fills it.
 
 Sources: [Neon §8](plan-inputs/neon.md#8-test-design), [acceptance](acceptance.md),
 [implementation plan §5 and §7](implementation-plan.md).
@@ -53,15 +50,17 @@ sw_vers; uname -m; swift --version; git rev-parse HEAD
 Scripts/check-deps.sh
 swift build -c debug -Xswiftc -warnings-as-errors
 swift test --parallel
+# Command Line Tools only (no Xcode): add
+#   -Xswiftc -plugin-path -Xswiftc /Library/Developer/CommandLineTools/usr/lib/swift/host/plugins/testing
 Scripts/check-no-network.sh
 ```
 
 | Check | Pass criterion | Evidence recorded |
 | --- | --- | --- |
-| T0-1 `Scripts/check-deps.sh` | prints `OK: zero package dependencies` | |
-| T0-2 debug build with warnings as errors | exit 0 | |
-| T0-3 `swift test --parallel` | all suites pass; `Integration…` suites reported as skipped | |
-| T0-4 `Scripts/check-no-network.sh` (source gates) | `OK` | |
+| T0-1 `Scripts/check-deps.sh` | prints `OK: zero package dependencies` | 2026-11-21 (`73e357d`, macOS 27.0.1 arm64, Swift 6.4): `OK: zero package dependencies` |
+| T0-2 debug build with warnings as errors | exit 0 | 2026-11-21 (`73e357d`): exit 0 (debug and release) |
+| T0-3 `swift test --parallel` | all suites pass; `Integration…` suites reported as skipped | 2026-11-21 (`73e357d`, with CLT plugin path): 352 tests in 14 binaries pass (4/4 runs, no flakes) |
+| T0-4 `Scripts/check-no-network.sh` (source gates) | `OK` | 2026-11-21 (`73e357d`): `OK` (source and bundle gates) |
 
 ## Tier 1: real models, networking disabled
 
