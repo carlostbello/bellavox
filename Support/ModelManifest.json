@@ -172,7 +172,7 @@
         "fifoLen": 40,
         "embeddingDim": 512,
         "speakers": 4,
-        "effectiveUpdatePeriod": 340,
+        "effectiveUpdatePeriod": 300,
         "predsFrames": 609
       },
       "computeUnits": {

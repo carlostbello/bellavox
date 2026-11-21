@@ -93,7 +93,8 @@ public enum CAFFormat {
                             dataOffset: samplesStart, frameCount: bytes / Int64(bytesPerFrame), openEnded: openEnded)
             }
             guard rawSize >= 0 else { throw StorageError.corrupt("open-ended non-data chunk") }
-            let next = Int64(body) + rawSize
+            let (next, overflow) = Int64(body).addingReportingOverflow(rawSize)
+            guard !overflow else { throw StorageError.corrupt("chunk size overflow") }
             guard next <= Int64(data.count) else { break }
             offset = Int(next)
         }

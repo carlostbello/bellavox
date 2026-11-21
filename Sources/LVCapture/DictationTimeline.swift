@@ -92,6 +92,11 @@ public struct DictationTimeline: Sendable {
     /// Starts a job. Any previous job is discarded (its audio stays only as rolling pre-roll
     /// and is still subject to normal trimming).
     public mutating func begin(_ job: JobID, pressedAt: HostTime) {
+        // Replacing a job that has mute intervals: its buffered audio may contain muted samples
+        // that would otherwise survive as the new job's pre-roll. Drop it all (Neon review #14).
+        if activeJob != nil, !mutes.isEmpty {
+            segments = []
+        }
         activeJob = job
         self.pressedAt = pressedAt
         mutes = []

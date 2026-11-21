@@ -67,8 +67,11 @@ public final class SystemPasteboard: PasteboardAccess {
     }
 
     public func writePlain(_ text: String) -> Int {
-        _ = pasteboard.clearContents()
-        _ = pasteboard.setString(text, forType: .string)
+        // `.currentHostOnly` keeps transcripts off Universal Clipboard / Handoff (Neon review #10).
+        _ = pasteboard.prepareForNewContents(with: .currentHostOnly)
+        let item = NSPasteboardItem()
+        item.setString(text, forType: .string)
+        _ = pasteboard.writeObjects([item])
         return pasteboard.changeCount
     }
 

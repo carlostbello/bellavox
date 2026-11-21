@@ -72,7 +72,9 @@ final class AppServices {
             do {
                 let loaded = try ModelAssetStore.loadManifest(from: manifestURL)
                 manifest = loaded
-                assets = ModelAssetStore(manifest: loaded, searchRoots: ModelAssetStore.defaultSearchRoots(), allowCandidate: true)
+                assets = ModelAssetStore(manifest: loaded, searchRoots: ModelAssetStore.defaultSearchRoots())
+                // Approval policy comes from ModelAssetStore.defaultAllowCandidate: candidate assets
+                // load only in debug builds or with LV_ALLOW_CANDIDATE_ASSETS=1 (verification runner).
             } catch {
                 LVLog.app.error("model manifest could not be loaded")
             }

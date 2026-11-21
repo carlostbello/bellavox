@@ -45,9 +45,10 @@ struct SortformerPipelineTests {
         #expect(progress == [0.5, 1.0])
         // Chunk 0: 2720 core + 320 right; chunk 1: 8 left + 1281 core.
         #expect(inputs.map { $0.chunkLength } == [3_040, 1_289])
-        // Chunk 0's 340 core frames overflowed the FIFO and were compressed into a full cache.
+        // Chunk 0's 340 core frames overflowed the FIFO: 300 (update period) were popped and
+        // compressed into a full cache; the newest 40 stay in the FIFO as recent context.
         #expect(inputs[1].cache == config.spkcacheLen)
-        #expect(inputs[1].fifo == 0)
+        #expect(inputs[1].fifo == config.fifoLen)
         // 340 + 161 committed frames, truncated to ceil(640000 / 1280) = 500.
         #expect(probabilities.count == 500)
         #expect(probabilities[0] == [0.9, 0, 0, 0])

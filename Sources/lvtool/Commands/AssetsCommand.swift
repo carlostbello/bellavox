@@ -112,6 +112,7 @@ enum AssetsCommand {
         do {
             let verified: VerifiedComponent
             if let into = argValue(args, "--into") {
+                try store.checkApproval()
                 let component = try store.component(kind)
                 verified = try ModelImporter.importFolder(URL(fileURLWithPath: folder), component: component,
                                                           into: URL(fileURLWithPath: into), assetSetId: store.manifest.assetSetId)

@@ -50,6 +50,20 @@ final class SystemAudioTap {
         teardown()
     }
 
+    /// Installs a HAL listener for default-output-device changes. The handler runs on `queue`.
+    /// Returns a token for `removeDefaultOutputListener`.
+    static func addDefaultOutputListener(queue: DispatchQueue, handler: @escaping @Sendable () -> Void) -> AudioObjectPropertyListenerBlock? {
+        var address = globalAddress(kAudioHardwarePropertyDefaultOutputDevice)
+        let block: AudioObjectPropertyListenerBlock = { _, _ in handler() }
+        let status = AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &address, queue, block)
+        return status == noErr ? block : nil
+    }
+
+    static func removeDefaultOutputListener(_ block: AudioObjectPropertyListenerBlock, queue: DispatchQueue) {
+        var address = globalAddress(kAudioHardwarePropertyDefaultOutputDevice)
+        _ = AudioObjectRemovePropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &address, queue, block)
+    }
+
     private func setUp() throws -> StampedSampleRing {
         let excluded: [AudioObjectID] = Self.ownProcessObject().map { [$0] } ?? []
         let description = CATapDescription(stereoGlobalTapButExcludeProcesses: excluded)
@@ -85,7 +99,10 @@ final class SystemAudioTap {
                 ] as [String: Any],
             ],
         ]
-        // Clock the aggregate from the default output device, as Apple's tap sample does.
+        // Clock the aggregate from the default (main) output device, as Apple's tap sample does.
+        // If that device also has inputs (USB/Bluetooth headsets, displays, docks) its input
+        // streams come first in the IOProc buffer list; the IO block selects only the tap's
+        // trailing buffers, so a headset mic can never leak into the system track.
         if let outputUID = Self.defaultOutputDeviceUID() {
             aggregate[kAudioAggregateDeviceMainSubDeviceKey] = outputUID
             aggregate[kAudioAggregateDeviceSubDeviceListKey] = [[kAudioSubDeviceUIDKey: outputUID] as [String: Any]]
@@ -98,7 +115,13 @@ final class SystemAudioTap {
         aggregateID = newAggregate
 
         let ring = StampedSampleRing.sized(sampleRate: format.mSampleRate, channels: Int(format.mChannelsPerFrame), seconds: 4)
-        let block = SystemTapIOBlockFactory.makeIOBlock(ring: ring, sampleRate: format.mSampleRate)
+        let tapNonInterleaved = (format.mFormatFlags & AudioFormatFlags(kAudioFormatFlagIsNonInterleaved)) != 0
+        let block = SystemTapIOBlockFactory.makeIOBlock(
+            ring: ring,
+            sampleRate: format.mSampleRate,
+            tapChannels: Int(format.mChannelsPerFrame),
+            tapNonInterleaved: tapNonInterleaved
+        )
         var newProc: AudioDeviceIOProcID?
         status = AudioDeviceCreateIOProcIDWithBlock(&newProc, newAggregate, nil, block)
         guard status == noErr, let newProc else {
@@ -167,7 +190,8 @@ final class SystemAudioTap {
     }
 
     static func defaultOutputDeviceUID() -> String? {
-        var address = globalAddress(kAudioHardwarePropertyDefaultSystemOutputDevice)
+        // The main output device, not `DefaultSystemOutputDevice` (alerts / sound effects).
+        var address = globalAddress(kAudioHardwarePropertyDefaultOutputDevice)
         var device = unknownAudioObject
         var size = UInt32(MemoryLayout<AudioObjectID>.size)
         var status = withUnsafeMutablePointer(to: &device) { ptr in
@@ -190,20 +214,37 @@ final class SystemAudioTap {
 /// Builds the IOProc block in a nonisolated context (see `MicrophoneTapFactory`).
 enum SystemTapIOBlockFactory {
     /// Real-time HAL thread: copy into the preallocated ring, stamp host time, nothing else.
-    static func makeIOBlock(ring: StampedSampleRing, sampleRate: Double) -> AudioDeviceIOBlock {
+    /// Which buffers of the aggregate's input list belong to the tap. Sub-device inputs (if the
+    /// output device is duplex) come first; the tap's stream is last. Returns nil when the list
+    /// cannot contain the tap layout. Pure, so it is unit-tested with synthetic channel counts.
+    static func tapBufferRange(bufferChannelCounts: [Int], tapChannels: Int, tapNonInterleaved: Bool) -> Range<Int>? {
+        guard tapChannels > 0 else { return nil }
+        let needed = tapNonInterleaved ? tapChannels : 1
+        guard bufferChannelCounts.count >= needed else { return nil }
+        let range = (bufferChannelCounts.count - needed)..<bufferChannelCounts.count
+        for index in range {
+            let expected = tapNonInterleaved ? 1 : tapChannels
+            guard bufferChannelCounts[index] == expected else { return nil }
+        }
+        return range
+    }
+
+    static func makeIOBlock(ring: StampedSampleRing, sampleRate: Double, tapChannels: Int, tapNonInterleaved: Bool) -> AudioDeviceIOBlock {
         return { _, inputData, inputTime, _, _ in
             let buffers = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: inputData))
             let bufferCount = buffers.count
-            guard bufferCount > 0 else { return }
-            let first = buffers[0]
+            // Select the tap's trailing buffer(s) without allocating (real-time thread).
+            let needed = tapNonInterleaved ? tapChannels : 1
+            guard tapChannels > 0, bufferCount >= needed else { return }
+            let firstIndex = bufferCount - needed
+            let first = buffers[firstIndex]
             let firstChannels = Int(first.mNumberChannels)
-            guard firstChannels > 0, let firstData = first.mData else { return }
+            guard firstChannels == (tapNonInterleaved ? 1 : tapChannels), let firstData = first.mData else { return }
             let frames = Int(first.mDataByteSize) / (MemoryLayout<Float>.size * firstChannels)
             guard frames > 0 else { return }
 
-            let interleaved = firstChannels > 1
-            let channels = interleaved ? firstChannels : bufferCount
-            if interleaved && bufferCount != 1 { return } // unsupported mixed layout
+            let interleaved = !tapNonInterleaved && tapChannels > 1
+            let channels = tapChannels
             let total = frames * channels
             guard channels <= Int(UInt16.max), ring.canAccept(sampleCount: total) else {
                 ring.dropBlock(sampleCount: total)
@@ -213,7 +254,7 @@ enum SystemTapIOBlockFactory {
                 ring.samples.stage(firstData.assumingMemoryBound(to: Float.self), count: total, offset: 0)
             } else {
                 for c in 0..<channels {
-                    let b = buffers[c]
+                    let b = buffers[firstIndex + c]
                     guard let p = b.mData, b.mNumberChannels == 1,
                           Int(b.mDataByteSize) >= frames * MemoryLayout<Float>.size
                     else { return } // nothing published; staged bytes are simply overwritten later

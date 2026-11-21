@@ -71,10 +71,13 @@ public enum CleanupValidator {
         // 4. Content-word overlap, in both directions (nothing lost, nothing invented).
         let origWords = Set(contentWords(orig))
         let candWords = Set(contentWords(cand))
-        if !origWords.isEmpty {
-            let shared = Double(origWords.intersection(candWords).count)
-            let recall = shared / Double(origWords.count)
-            let precision = candWords.isEmpty ? 0 : shared / Double(candWords.count)
+        // Inputs made only of short/stop words fall back to all normalized words, so an unrelated
+        // rewrite of such an input is still rejected (Neon review #15).
+        let (a, b) = origWords.isEmpty ? (Set(words(orig)), Set(words(cand))) : (origWords, candWords)
+        if !a.isEmpty {
+            let shared = Double(a.intersection(b).count)
+            let recall = shared / Double(a.count)
+            let precision = b.isEmpty ? 0 : shared / Double(b.count)
             if min(recall, precision) < minContentOverlap { return .contentOverlap }
         }
 

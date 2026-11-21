@@ -26,6 +26,24 @@ public enum MeetingSessionState: Sendable, Equatable {
     }
 }
 
+/// Live level for one meeting source, for the recording UI. `silentSeconds` counts how long the
+/// source has delivered only digital silence: a denied System Audio Recording permission can make
+/// the process tap deliver zeros instead of failing (plan §8.1 #10), so the UI warns on it.
+public struct MeetingSourceLevel: Sendable, Equatable {
+    public let source: CaptureSourceID
+    /// Peak absolute sample value of the latest chunk, 0...1.
+    public let peak: Float
+    public let silentSeconds: Double
+    public init(source: CaptureSourceID, peak: Float, silentSeconds: Double) {
+        self.source = source
+        self.peak = peak
+        self.silentSeconds = silentSeconds
+    }
+    /// Threshold for the "no system audio is reaching Local Voice" warning.
+    public static let silenceWarningSeconds: Double = 20
+    public var looksDigitallySilent: Bool { silentSeconds >= Self.silenceWarningSeconds }
+}
+
 public enum MeetingSessionError: Error, Sendable, Equatable {
     case alreadyRecording
     case notRecording
@@ -62,6 +80,9 @@ public actor MeetingSession {
     private var issues: [MeetingCaptureIssue] = []
     private var failedSources: Set<CaptureSourceID> = []
     private var sourcesWithAudio: Set<CaptureSourceID> = []
+    private var peaks: [CaptureSourceID: Float] = [:]
+    private var lastSignal: [CaptureSourceID: HostTime] = [:]
+    private var levelOrigin: HostTime?
     private var consumer: Task<Void, Never>?
     public private(set) var state: MeetingSessionState = .idle
     private var observers: [UUID: AsyncStream<MeetingSessionState>.Continuation] = [:]
@@ -115,6 +136,9 @@ public actor MeetingSession {
         issues = []
         failedSources = []
         sourcesWithAudio = []
+        peaks = [:]
+        lastSignal = [:]
+        levelOrigin = origin
 
         let stream: AsyncStream<SourcedCaptureEvent>
         do {
@@ -188,6 +212,10 @@ public actor MeetingSession {
         guard header != nil, let writer = writers[source], !failedSources.contains(source) else { return }
         switch sourced.event {
         case .audio(let chunk):
+            var peak: Float = 0
+            for sample in chunk.samples { peak = max(peak, abs(sample)) }
+            peaks[source] = min(peak, 1)
+            if peak > Self.digitalSilenceFloor { lastSignal[source] = clock.now() }
             do {
                 try await writer.append(chunk)
                 sourcesWithAudio.insert(source)
@@ -209,6 +237,20 @@ public actor MeetingSession {
             LVLog.meetings.info("meeting device changed source=\(source.rawValue, privacy: .public)")
         case .failed(let error):
             fail(source, issue: .captureFailed(source, error))
+        }
+    }
+
+    /// Below this peak a chunk counts as digital silence (≈ -100 dBFS).
+    static let digitalSilenceFloor: Float = 1e-5
+
+    /// Current per-source levels while recording (empty when idle). Poll at UI rate.
+    public func sourceLevels() -> [MeetingSourceLevel] {
+        guard let current = header, state.isRecording else { return [] }
+        let now = clock.now()
+        let origin = levelOrigin ?? current.origin
+        return current.sources.filter { !failedSources.contains($0) }.map { source in
+            let since = lastSignal[source] ?? origin
+            return MeetingSourceLevel(source: source, peak: peaks[source] ?? 0, silentSeconds: max(0, now.seconds(since: since)))
         }
     }
 

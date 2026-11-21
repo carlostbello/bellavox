@@ -1,5 +1,6 @@
 import os
 import AVFAudio
+import CoreAudio
 import Foundation
 import LVCore
 
@@ -17,6 +18,8 @@ public actor MeetingCaptureEngine: MeetingCapturing {
     private var micObserver: (any NSObjectProtocol)?
     private var systemTap: SystemAudioTap?
     private var systemPipeline: MeetingSourcePipeline?
+    private var outputListener: AudioObjectPropertyListenerBlock?
+    private let halQueue = DispatchQueue(label: "app.localvoice.capture.hal")
 
     public init() {
         self.clock = SystemHostClock()
@@ -44,6 +47,8 @@ public actor MeetingCaptureEngine: MeetingCapturing {
         micObserver = nil
         micHost?.stop()
         micHost = nil
+        if let outputListener { SystemAudioTap.removeDefaultOutputListener(outputListener, queue: halQueue) }
+        outputListener = nil
         systemTap?.stop()
         systemTap = nil
         // Producers are stopped; drain and flush what is left, then finish the stream.
@@ -116,11 +121,36 @@ public actor MeetingCaptureEngine: MeetingCapturing {
             await pipeline.attach(ring)
             systemTap = tap
             systemPipeline = pipeline
+            outputListener = SystemAudioTap.addDefaultOutputListener(queue: halQueue) { [weak self] in
+                guard let self else { return }
+                Task { await self.restartSystemAudio() }
+            }
         } catch {
             tap.stop()
             let captureError = (error as? CaptureError) ?? .tapCreationFailed(status: -1)
             continuation.yield(SourcedCaptureEvent(source: .systemAudio, event: .failed(captureError)))
             LVLog.capture.error("system audio tap failed: \(String(describing: captureError), privacy: .public)")
+        }
+    }
+}
+
+extension MeetingCaptureEngine {
+    /// The default output device changed (e.g. headphones plugged in): rebuild the tap and its
+    /// aggregate device on the new device. The assembler records the host-time gap.
+    fileprivate func restartSystemAudio() async {
+        guard let pipeline = systemPipeline, systemTap != nil else { return }
+        LVLog.capture.info("default output device changed; restarting system audio tap")
+        systemTap?.stop()
+        pipeline.emit(.deviceChanged)
+        let tap = SystemAudioTap()
+        do {
+            let ring = try tap.start()
+            await pipeline.attach(ring)
+            systemTap = tap
+        } catch {
+            tap.stop()
+            systemTap = nil
+            pipeline.emit(.failed((error as? CaptureError) ?? .tapCreationFailed(status: -1)))
         }
     }
 }

@@ -16,6 +16,9 @@ struct PendingJob: Sendable {
     let token: UInt64
     let job: JobID
     let priority: InferencePriority
+    /// The engine this job uses; nil when it may touch every engine (prewarm). Used to decide
+    /// which queued jobs can safely run at a preemption point inside another engine's call.
+    let kind: ModelKind?
     let flag: CancelFlag
     let execute: @Sendable (EngineHost, CancelFlag) -> Void
     let fail: @Sendable (any Error) -> Void
@@ -81,6 +84,7 @@ final class InferenceWorker: @unchecked Sendable {
     func submit<R: Sendable>(
         job: JobID,
         priority: InferencePriority,
+        kind: ModelKind?,
         work: @escaping @Sendable (EngineHost, () -> Bool) throws -> R
     ) async throws -> R {
         let flag = CancelFlag()
@@ -91,6 +95,7 @@ final class InferenceWorker: @unchecked Sendable {
                     token: token,
                     job: job,
                     priority: priority,
+                    kind: kind,
                     flag: flag,
                     execute: { host, runFlag in
                         do {
@@ -196,6 +201,46 @@ final class InferenceWorker: @unchecked Sendable {
     func snapshot() -> SchedulerSnapshot {
         condition.withLock {
             SchedulerSnapshot(pendingJobs: queue.count, runningJob: running?.job, isShutDown: stopping)
+        }
+    }
+
+    // MARK: - Preemption (worker thread only)
+
+    /// Called by a long meeting-priority job at a safe point between model calls (the diarizer's
+    /// per-chunk progress callback). Runs every queued higher-priority job that uses a different
+    /// engine than `busyKind`, then returns so the outer job continues. This keeps dictation
+    /// latency bounded by one diarizer chunk instead of a whole meeting track (plan §3 inv. 3).
+    func servicePreemptions(host: EngineHost, outerPriority: InferencePriority, busyKind: ModelKind) {
+        while true {
+            let next: PendingJob? = condition.withLock {
+                if stopping { return nil }
+                var best: Int?
+                for index in queue.indices {
+                    let candidate = queue[index]
+                    guard candidate.priority > outerPriority, let kind = candidate.kind, kind != busyKind else { continue }
+                    if let current = best {
+                        if candidate.priority > queue[current].priority { best = index }
+                    } else {
+                        best = index
+                    }
+                }
+                guard let index = best else { return nil }
+                return queue.remove(at: index)
+            }
+            guard let inner = next else { return }
+            let outer: (token: UInt64, job: JobID, flag: CancelFlag)? = condition.withLock {
+                let saved = running
+                running = (inner.token, inner.job, inner.flag)
+                return saved
+            }
+            if inner.flag.isSet {
+                inner.fail(CancellationError())
+            } else {
+                host.currentPriority = inner.priority
+                inner.execute(host, inner.flag)
+                host.currentPriority = outerPriority
+            }
+            condition.withLock { running = outer }
         }
     }
 

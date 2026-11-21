@@ -31,20 +31,20 @@ are named `Integration…` and self-skip unless `LV_MODELS_DIR` is set.
 
 | Test target | Owner | What it must cover |
 | --- | --- | --- |
-| `LVCoreTests` | Lead | `HostTime` tick/nanosecond conversion for timebases 1/1 and 125/3 without overflow; `seconds(since:)` sign; `ModelError.exitCode` mapping (3/4/5/6); `JSONValue` round trip |
+| `LVCoreTests` | Lead | `HostTime` tick/nanosecond round trip on the host timebase (the 1/1 and 125/3 near-`UInt64.max` cases are **not yet covered**: needs a timebase-injectable helper); `seconds(since:)` sign; `ModelError.exitCode` mapping (3/4/5/6); `JSONValue` round trip |
 | `LVModelAssetsTests` | A | Manifest validation (schema version, arm64, unsafe/absolute/`..` paths, case-folded duplicates, 64-hex SHA-256, file-vs-directory); verification: happy path, not provisioned, missing file, wrong size, wrong hash with same size, unexpected file, `.DS_Store`, unexpected directory, symlinked file, symlinked component directory, first-root authority, candidate/approved/unknown approval policy, streaming hash over >4 MiB; import: success, bad source keeps previous copy, unexpected file rejected before copy, replace, approval enforced; committed manifest decodes and totals 464,413,247 B for ASR. `Integration` suite verifies real assets |
 | `LVStorageTests` | A | Atomic write (`0600`, `0700`, no temp left, failure before rename keeps old file); versioned envelopes and `unsupportedSchema`; settings defaults and round trip; bounded, ordered history and newer-schema refusal; track placement math (contiguous, jitter, forward gap, overlap, pre-origin); CAF header, encode/decode, open-ended (`kill -9`) file, partial trailing sample, resume after crash; meeting create/update, publish switches `current`, cancelled publish keeps previous `current`, publish never touches `tracks/` or `edits.json`, invalid `current` pointer ignored, list/delete/purge, retention cutoffs |
-| `LVDSPTests` | B1/B2 | Silence gate RMS thresholds; pause finder; Sortformer log-mel against golden vectors (`Fixtures/golden/`, produced on the approved machine) |
-| `LVInferenceTests` | B1 | Scheduler with fake engines: dictation priority over meeting units, cancellation between units, engine confinement to one thread, `queueFull`, shutdown, status stream |
+| `LVDSPTests` | B1/B2 | Silence gate RMS thresholds; pause finder; Sortformer log-mel structure (frame count, silence floor, 1 kHz peak bin, filterbank normalisation). Golden-vector parity (`Fixtures/golden/`, produced on the approved machine) is **pending**, see implementation-plan §8.1 |
+| `LVInferenceTests` | B1 | Scheduler with fake engines: dictation priority over meeting units, dictation preempting a long diarization between chunks, cancellation between units, failed load rebuilds the engine, engine confinement to one thread, `queueFull`, shutdown, status stream |
 | `LVParakeetTests` | B1 | TDT greedy decode on synthetic joint outputs: blank advances `max(1,d)`, `d = 0` multi-symbol bound (10/frame), 2,048/window budget error, monotonic token times, all-blank yields empty text, `▁` detokenisation, vocabulary IDs ≥ 1024 ignored; window planner boundaries are multiples of 1,280 samples; seam merger drops only time-matched duplicates (640 ms) |
 | `LVDiarizationTests` | B2 | Streaming state (FIFO/cache sizes, compression scoring and tie order) against traces; turn builder hysteresis 0.60/0.40, gap bridging ≤ 160 ms, island removal < 160 ms; aligner `speaker`/`overlap`/`unknown` thresholds; saturation flag |
-| `LVCaptureTests` | C | SPSC ring wrap and overflow counting; resampler frame counts and 1 kHz peak for 48/44.1/24 kHz inputs; mute excision: muted samples absent (not zeroed) from the ASR span **and** the retained clip, `MuteRange` recorded; pre-roll and release tail bounds; gap events on simulated device change |
+| `LVCaptureTests` | C | SPSC ring wrap and overflow counting; resampler frame counts and 1 kHz peak for 48/44.1/24 kHz inputs; mute excision: muted samples absent (not zeroed) from the ASR span, `MuteRange` recorded, no muted audio carried into the next job's pre-roll (dictation audio retention is not implemented yet); pre-roll and release tail bounds; gap events on simulated device change |
 | `LVInputTests` | C | Hotkey state machine: hold ≥ 250 ms push-to-talk, tap toggles hands-free, Esc cancels from every state, Space swallowed only in hands-free with no modifiers and secure input off, own synthetic events ignored, tap-disabled re-enable |
 | `LVDeliveryTests` | C | Fake pasteboard/focus/event poster: guard order, `changeCount` ownership restore, focus drift → `.held(.focusChanged)`, secure input → `.held(.secureInput)` with clipboard untouched, never a Return keycode, 25 MB snapshot cap, Paste Last re-checks gates |
 | `LVTextTests` | D | Deterministic rules and dictionary (word boundaries, case), cleanup validator rejection rules (empty, length ratio, preamble, overlap, new digits/URLs/emails, fences) |
 | `LVCleanupTests` | D | Fake model: disabled, unavailable, timeout (3.0 s), generation error, invalid output all return the deterministic text; input cap 1,200 chars |
-| `LVDictationTests` | D | Coordinator with fakes: stale `JobID` dropped before rules/cleanup/delivery, cancel tombstone, rapid repeat, missing-model state, history append |
-| `LVMeetingsTests` | D | Finalize with fakes: per-track diarization namespacing, cancel keeps tracks and previous output, edits re-anchored by stable IDs after reprocess, export Markdown/SRT/JSON |
+| `LVDictationTests` | D | Coordinator with fakes: stale `JobID` never delivered (superseded result kept for Paste Last), cancel tombstone, rapid repeat, missing-model state, history append, `onSessionEnded` reported once per terminal outcome |
+| `LVMeetingsTests` | D | Finalize with fakes: per-track diarization namespacing, bounded ASR units cut at pauses, cancel keeps tracks and previous output, edits overlay by stable IDs, export Markdown/SRT/JSON. Re-anchoring edits after a reprocess is **not implemented** (orphaned edits are kept and counted) |
 
 Tier 0 commands (docs/implementation-plan.md §7):
 
@@ -77,7 +77,7 @@ swift run -c release lvtool transcribe Fixtures/audio/long-70s.wav --assert-mono
 swift run -c release lvtool diarize Fixtures/audio/ami-excerpt.wav --min-speakers 3
 swift run -c release lvtool bench --runs 5
 LV_MODELS_DIR=/nonexistent swift run -c release lvtool transcribe Fixtures/audio/silence-5s.wav  # exit 3
-LV_MODELS_DIR="$LV_MODELS_DIR" swift test --filter Integration
+LV_MODELS_DIR="$LV_MODELS_DIR" LV_FIXTURES_DIR="$PWD/Fixtures/audio" swift test --filter Integration
 ```
 
 | Check | Pass criterion | Evidence recorded |
@@ -141,13 +141,14 @@ Use a non-sensitive target app (TextEdit or Notes).
 | A3-1 | Configured global shortcut (hold Right Option) dictates into the target | 2 | text lands in the focused field; no Return pressed | |
 | A3-2 | Cancel (Esc) during recording and during transcription | 2 | nothing pasted; HUD shows cancelled | |
 | A3-3 | Focus change mid-transcription | 2 | outcome `.held(focusChanged)`; text available via Paste Last; nothing typed into the new app | |
-| A3-4 | Rapid repeat (two dictations back to back) | 2 | each result delivered once, in order, to its own target; no stale paste | |
+| A3-4 | Rapid repeat (second press while the first is still transcribing) | 2 | only the latest dictation is pasted; the superseded one is never pasted and is offered by Paste Last only if newer results do not exist; no stale paste | |
 | A3-5 | Clipboard changed mid-delivery | 2 | user's new clipboard is not overwritten by the restore | |
 | A3-6 | Secure input field (password field or Terminal Secure Keyboard Entry) | 2 | `.held(secureInput)`; clipboard untouched | |
 | A3-7 | Recovery: Paste Last and Copy Last | 2 | both work after a held outcome and re-check the gates | |
 | A3-8 | Hands-free mute boundary absent from inference input | 2 | speak a marker word while holding Space: absent from transcript | |
-| A3-9 | Hands-free mute boundary absent from retained audio | 2 | with dictation audio retention enabled, the retained clip does not contain the muted span (inspect waveform/duration against `MuteRange`) | |
+| A3-9 | Hands-free mute boundary absent from retained audio | 2 | **Blocked in this build:** dictation audio retention is not implemented (setting is inert). Until then verify via the `LVCaptureTests` excision tests and that no dictation audio file is written | |
 | A3-10 | Permission denied/revoked (Microphone, Accessibility) | 2 | clear onboarding state; no crash; re-grant recovers | |
+| A3-11 | Escape right after a dictation pasted | 2 | Esc reaches the frontmost app immediately (not swallowed by Local Voice) | |
 
 ### A4. Apple Intelligence
 

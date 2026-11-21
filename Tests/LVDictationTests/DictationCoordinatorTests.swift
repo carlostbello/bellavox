@@ -22,8 +22,17 @@ actor StubCleaner: TextCleaning {
     }
 }
 
+/// Counts `onSessionEnded` callbacks (the hotkey monitor's "back to idle" signal).
+final class SessionEndCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = 0
+    func increment() { lock.lock(); value += 1; lock.unlock() }
+    var count: Int { lock.lock(); defer { lock.unlock() }; return value }
+}
+
 struct Harness {
     let recorder = FakeDictationRecorder()
+    let sessionEnds = SessionEndCounter()
     let scheduler: FakeScheduler
     let delivery: FakeDelivery
     let history = MemoryHistoryStore()
@@ -58,6 +67,7 @@ struct Harness {
             dictionary: { [] },
             clock: clock,
             modelAvailable: { modelAvailable },
+            onSessionEnded: { [sessionEnds] in sessionEnds.increment() },
             configuration: .init(transientStateDuration: .seconds(60), heldStateDuration: .seconds(60), recorderIdleDelay: .seconds(60))
         )
     }
@@ -286,5 +296,41 @@ struct Harness {
         let h = Harness()
         #expect(await h.coordinator.pasteLast() == nil)
         #expect(await h.coordinator.copyLast() == false)
+    }
+
+    // Regression (Neon review #2): the hotkey monitor swallows Escape while finalizing until the
+    // coordinator reports the session ended. Every terminal outcome must report it exactly once.
+    @Test(arguments: [DeliveryOutcome.pasted, .held(.focusChanged)])
+    func sessionEndReportedAfterDelivery(outcome: DeliveryOutcome) async {
+        let h = Harness(deliveryOutcome: outcome)
+        await h.dictate()
+        await h.coordinator.awaitPendingWork()
+        #expect(h.sessionEnds.count == 1)
+    }
+
+    @Test func sessionEndReportedAfterSilence() async {
+        let h = Harness(asr: .silence)
+        await h.dictate()
+        await h.coordinator.awaitPendingWork()
+        #expect(h.sessionEnds.count == 1)
+    }
+
+    @Test func sessionEndReportedAfterTranscriptionError() async {
+        let h = Harness()
+        await h.scheduler.setFailure(InferenceError.invalidModelOutput("x"))
+        await h.dictate()
+        await h.coordinator.awaitPendingWork()
+        #expect(h.sessionEnds.count == 1)
+    }
+
+    @Test func supersededJobDoesNotEndTheNewSession() async {
+        let h = Harness(delayMilliseconds: 200)
+        await h.dictate(start: 1, stop: 2)
+        await h.coordinator.handle(.start(at: h.at(3)))   // rapid repeat: still recording
+        await h.coordinator.awaitPendingWork()
+        #expect(h.sessionEnds.count == 0)
+        await h.coordinator.handle(.stop(at: h.at(4)))
+        await h.coordinator.awaitPendingWork()
+        #expect(h.sessionEnds.count == 1)
     }
 }

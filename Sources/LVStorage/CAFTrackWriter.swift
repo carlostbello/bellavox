@@ -47,6 +47,11 @@ public actor CAFTrackWriter: TrackWriting {
             let info = try CAFFormat.parse(data)
             guard info.sampleRate == CanonicalAudio.sampleRate else { throw StorageError.corrupt("unexpected sample rate") }
             existingFrames = info.frameCount
+            // Only our own fixed header layout is resumable; the data size field must sit at
+            // `dataSizeOffset` (12 bytes before the samples).
+            guard info.dataOffset >= 12, UInt64(info.dataOffset - 12) == CAFFormat.dataSizeOffset else {
+                throw StorageError.corrupt("unexpected track header layout")
+            }
             let validEnd = UInt64(info.dataOffset) + UInt64(existingFrames) * UInt64(CAFFormat.bytesPerFrame)
             do {
                 let h = try FileHandle(forUpdating: url)

@@ -1,4 +1,6 @@
 import AppKit
+import LVCore
+import LVMeetings
 import SwiftUI
 
 /// Menu bar app (LSUIElement). No network, no URL schemes, no login items.
@@ -46,6 +48,14 @@ struct MenuContent: View {
         Text(model.statusLine)
         if let message = model.lastMeetingMessage {
             Text(message)
+        }
+        ForEach(model.meetingLevels, id: \.source) { level in
+            let name = level.source == .microphone ? "Mic" : "System"
+            if level.looksDigitallySilent {
+                Text("⚠︎ \(name): no audio for \(Int(level.silentSeconds)) s. If others are talking, check System Settings › Privacy & Security › Screen & System Audio Recording.")
+            } else {
+                Text("\(name) level: \(String(repeating: "▮", count: max(1, min(10, Int((level.peak * 10).rounded(.up))))))")
+            }
         }
         Divider()
         Button(model.isDictating ? "Stop Dictation" : "Start Dictation") {

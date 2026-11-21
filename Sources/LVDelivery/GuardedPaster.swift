@@ -98,8 +98,9 @@ public struct GuardedPaster: Sendable {
             return .targetGone // pid reused by a different process
         }
 
-        let element = focus.focusedElement(pid: target.pid)
+        // Cheap local check before the (up to 250 ms) AX round-trip.
         if focus.isSecureInputEnabled() { return .secureInput }
+        let element = focus.focusedElement(pid: target.pid)
         if case .element(let info) = element,
            info.role == Self.secureTextField || info.subrole == Self.secureTextField {
             return .secureInput

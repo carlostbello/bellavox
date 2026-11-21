@@ -58,6 +58,8 @@ public actor PasteboardDelivery: TextDelivering {
         let paster = self.paster
         let focus = paster.focus
         guard let front = await focus.frontmost() else { return .held(.focusChanged) }
+        // Never paste into Local Voice's own windows (Settings / Meetings may be frontmost).
+        guard front.pid != ProcessInfo.processInfo.processIdentifier else { return .held(.focusChanged) }
         let target = DeliveryTarget(pid: front.pid, bundleID: front.bundleID, launchDate: front.launchDate)
         let outcome = await paster.deliver(text, to: target, isCurrent: { true })
         LVLog.delivery.info("paste last outcome=\(Self.describe(outcome), privacy: .public)")

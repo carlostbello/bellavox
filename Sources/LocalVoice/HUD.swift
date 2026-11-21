@@ -122,6 +122,7 @@ final class HUDController {
     }
 
     private func show() {
+        hosting.layoutSubtreeIfNeeded()   // size for the new state, not the previous one
         let size = hosting.fittingSize
         panel.setContentSize(NSSize(width: max(size.width, 200), height: max(size.height, 40)))
         // Bottom-centre of the screen with the menu bar focus (falls back to the first screen).

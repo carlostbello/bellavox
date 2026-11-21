@@ -68,6 +68,9 @@ enum MultiArrayIO {
         }
         let shape = dims(array)
         let strides = array.strides.map(\.intValue)
+        guard shape.count == strides.count, shape.allSatisfy({ $0 > 0 && $0 < 1 << 28 }) else {
+            throw InferenceError.invalidModelOutput("tensor \(name) has an invalid shape")
+        }
         let count = shape.reduce(1, *)
         var values = [Float](repeating: 0, count: count)
         try array.withUnsafeBytes { raw in

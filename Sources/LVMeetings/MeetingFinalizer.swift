@@ -30,8 +30,10 @@ public enum MeetingFinalizeError: Error, Sendable, Equatable {
 ///   `ModelError.notProvisioned` and publishes nothing. Raw tracks are never touched.
 /// - Cancellation (task cancellation or `cancel(job)`) throws before `publishDerived`, so the
 ///   previously published derived run stays current.
-/// - Long-form windowing is done inside the ASR engine (`allowLongForm`), which also bounds each
-///   scheduler unit so dictation can pre-empt between windows (plan §3 invariant 3).
+/// - Scheduler fairness (plan §3 invariant 3): each track is transcribed as a series of bounded
+///   units (≤ 30 s, cut at the quietest point near the end, see `ASRUnitPlanner`), so a dictation
+///   job waits at most one unit. Diarization is one call per track, but the scheduler runs queued
+///   dictation ASR between Sortformer chunks (`InferenceScheduler.diarize`).
 ///
 /// Known limitation: no cross-track echo handling. When the microphone picks up the speakers,
 /// a system-track segment can be duplicated by an overlapping mic segment with nearly identical
@@ -102,15 +104,27 @@ public struct MeetingFinalizer: Sendable {
 
             try Task.checkCancellation()
             progress(FinalizeProgress(stage: .transcribing, source: source, fraction: base + share * 0.4))
-            let asr = try await scheduler.transcribe(span, job: job, priority: .meeting, options: ASROptions(allowLongForm: true))
+            var words: [TimedWord] = []
+            let units = ASRUnitPlanner.units(samples: samples)
+            for (unitIndex, unit) in units.enumerated() {
+                try Task.checkCancellation()
+                let offset = Double(unit.lowerBound) / CanonicalAudio.sampleRate
+                let unitSpan = AudioSpan(samples: Array(samples[unit]), start: header.origin.adding(seconds: offset))
+                let asr = try await scheduler.transcribe(unitSpan, job: job, priority: .meeting, options: ASROptions(allowLongForm: true))
+                words += asr.words.map {
+                    TimedWord(text: $0.text, start: $0.start + offset, end: $0.end + offset, confidence: $0.confidence)
+                }
+                let done = Double(unitIndex + 1) / Double(units.count)
+                progress(FinalizeProgress(stage: .transcribing, source: source, fraction: base + share * (0.4 + 0.5 * done)))
+            }
 
             try Task.checkCancellation()
             progress(FinalizeProgress(stage: .aligning, source: source, fraction: base + share * 0.9))
-            let attributions = attribute(asr.words, diarization, source)
+            let attributions = attribute(words, diarization, source)
             let gapRanges = gaps.map {
                 TimeRange(start: $0.start.seconds(since: header.origin), end: $0.end.seconds(since: header.origin))
             }
-            segments += SegmentBuilder.build(words: asr.words, attributions: attributions, source: source, gaps: gapRanges, options: segmentation)
+            segments += SegmentBuilder.build(words: words, attributions: attributions, source: source, gaps: gapRanges, options: segmentation)
             if diarization.saturated { saturated.append(source) }
         }
 

@@ -27,10 +27,15 @@ public final class CGKeystrokePoster: KeystrokePoster {
     /// The virtual key code that produces "v" with Command held in the current keyboard layout
     /// (so Dvorak / Colemak / "Dvorak - QWERTY ⌘" paste correctly). Falls back to `kVK_ANSI_V`.
     /// TIS calls must run on the main thread, hence `@MainActor`.
+    /// String value of `kTISPropertyUnicodeKeyLayoutData`. Spelled as a literal because the Carbon
+    /// global is a non-Sendable `CFStringRef` that Swift 6 rejects (same pattern as
+    /// `AXTrustedCheckOptionPrompt` in LVCapture/SystemPermissions.swift). Confirm on the runner.
+    static let unicodeKeyLayoutDataKey: CFString = "TISPropertyUnicodeKeyLayoutData" as CFString
+
     static func virtualKeyForV() -> UInt16 {
         let fallback = UInt16(kVK_ANSI_V)
         guard let source = TISCopyCurrentKeyboardLayoutInputSource()?.takeRetainedValue(),
-              let rawLayout = TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData)
+              let rawLayout = TISGetInputSourceProperty(source, Self.unicodeKeyLayoutDataKey)
         else { return fallback }
         let layoutData = Unmanaged<CFData>.fromOpaque(rawLayout).takeUnretainedValue()
         guard let bytes = CFDataGetBytePtr(layoutData) else { return fallback }

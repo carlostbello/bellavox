@@ -66,6 +66,9 @@ public actor DictationCoordinator {
     private var tombstones: Set<JobID> = []
     private var tombstoneOrder: [JobID] = []
     private var pipelines: [JobID: Task<Void, Never>] = [:]
+    /// In-flight `recorder.finish` calls. A new `begin` waits for these so the recorder never sees
+    /// `begin(job2)` before `finish(job1)` (the recorder slices one active job at a time).
+    private var finishing: [JobID: Task<Result<AudioSpan, any Error>, Never>] = [:]
     private var nextSequence = 0
     private var lastResultSequence = -1
 
@@ -210,6 +213,9 @@ public actor DictationCoordinator {
             return
         }
         guard recording == nil else { return }
+        // Let any previous job's release tail finish before the recorder starts a new job.
+        for pending in finishing.values { _ = await pending.value }
+        guard recording == nil else { return }
         idleTask?.cancel()
         idleTask = nil
 
@@ -263,29 +269,55 @@ public actor DictationCoordinator {
         recording = nil
         setState(.transcribing)
 
+        // `finish` waits for the release tail (~200 ms). It runs inside the pipeline task so a
+        // following `.cancel` or rapid-repeat `.start` is handled immediately by `run`.
+        let job = active.job
+        let sequence = active.sequence
+        let target = active.target
+        let recorder = self.recorder
+        let finish = Task { () -> Result<AudioSpan, any Error> in
+            do { return .success(try await recorder.finish(job, releasedAt: at)) } catch { return .failure(error) }
+        }
+        finishing[job] = finish
+        let task = Task {
+            await self.finishAndProcess(job: job, sequence: sequence, finish: finish, target: target)
+        }
+        pipelines[job] = task
+    }
+
+    private func finishAndProcess(job: JobID, sequence: Int, finish: Task<Result<AudioSpan, any Error>, Never>, target: DeliveryTarget?) async {
+        let finished = await finish.value
+        finishing[job] = nil
         let span: AudioSpan
-        do {
-            span = try await recorder.finish(active.job, releasedAt: at)
-        } catch {
-            if tombstones.contains(active.job) { return }
-            if isCurrent(active.job) {
+        switch finished {
+        case .success(let value):
+            span = value
+        case .failure(let error):
+            if !tombstones.contains(job), isCurrent(job) {
                 let code = Self.code(for: error)
                 LVLog.app.error("dictation finish failed code=\(code, privacy: .public)")
                 setState(.failed(code), transient: configuration.transientStateDuration)
             }
-            onSessionEnded()
-            scheduleRecorderIdle()
+            endPipeline(job)
             return
         }
-        if tombstones.contains(active.job) { return }
-
-        let job = active.job
-        let sequence = active.sequence
-        let target = active.target
-        let task = Task {
-            await self.process(job: job, sequence: sequence, span: span, target: target)
+        if tombstones.contains(job) {
+            endPipeline(job)
+            return
         }
-        pipelines[job] = task
+        await process(job: job, sequence: sequence, span: span, target: target)
+    }
+
+    /// Called exactly once when a job's pipeline ends (any outcome). If that job is still the
+    /// current one and nothing new is recording, the session is over: clear `currentJob` and tell
+    /// the hotkey monitor, so it leaves its finalizing state and stops swallowing Escape.
+    private func endPipeline(_ job: JobID) {
+        pipelines[job] = nil
+        if currentJob == job, recording == nil {
+            currentJob = nil
+            onSessionEnded()
+        }
+        scheduleRecorderIdle()
     }
 
     private func cancel(at: HostTime, discard: Bool) async {
@@ -319,10 +351,7 @@ public actor DictationCoordinator {
     // MARK: - Pipeline
 
     private func process(job: JobID, sequence: Int, span: AudioSpan, target: DeliveryTarget?) async {
-        defer {
-            pipelines[job] = nil
-            scheduleRecorderIdle()
-        }
+        defer { endPipeline(job) }
 
         // 1. Transcribe.
         let result: ASRResult

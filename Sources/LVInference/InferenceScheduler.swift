@@ -30,14 +30,19 @@ public actor InferenceScheduler: InferenceScheduling {
     }
 
     public func transcribe(_ audio: AudioSpan, job: JobID, priority: InferencePriority, options: ASROptions) async throws -> ASRResult {
-        try await worker.submit(job: job, priority: priority) { host, isCancelled in
+        try await worker.submit(job: job, priority: priority, kind: .asr) { host, isCancelled in
             try host.transcribe(audio, options: options, isCancelled: isCancelled)
         }
     }
 
     public func diarize(_ audio: AudioSpan, job: JobID, options: DiarizationOptions, progress: @escaping @Sendable (Double) -> Void) async throws -> DiarizationResult {
-        try await worker.submit(job: job, priority: .meeting) { host, isCancelled in
-            try host.diarize(audio, options: options, progress: progress, isCancelled: isCancelled)
+        let worker = self.worker
+        return try await worker.submit(job: job, priority: .meeting, kind: .diarizer) { host, isCancelled in
+            try host.diarize(audio, options: options, progress: { fraction in
+                progress(fraction)
+                // Between Sortformer chunks: let queued dictation ASR run (different engine).
+                worker.servicePreemptions(host: host, outerPriority: .meeting, busyKind: .diarizer)
+            }, isCancelled: isCancelled)
         }
     }
 
@@ -49,7 +54,7 @@ public actor InferenceScheduler: InferenceScheduling {
     /// reported through `statusUpdates()` (and again by the next real request).
     public func prewarm(_ kinds: Set<ModelKind>) async {
         guard !kinds.isEmpty else { return }
-        _ = try? await worker.submit(job: JobID(), priority: .dictation) { host, _ in
+        _ = try? await worker.submit(job: JobID(), priority: .dictation, kind: nil) { host, _ in
             host.prewarm(kinds)
         }
     }

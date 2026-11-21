@@ -52,7 +52,7 @@ Scripts/  make-app.sh, check-linkage.sh, check-no-network.sh, check-deps.sh, bui
 Fixtures/ FIXTURES.md (provenance); audio is provisioned like models, not committed (A)
 ```
 
-Layering rule: everything depends on `LVCore`. `LVDictation` and `LVMeetings` depend only on `LVCore`, `LVText` and `LVStorage`. Only `LocalVoice` and `lvtool` import concrete adapters. No SwiftPM `resources:` (`Bundle.module` breaks the code seal of a script-assembled app).
+Layering rule: everything depends on `LVCore`. `LVDictation` depends only on `LVCore` and `LVText`; `LVMeetings` on `LVCore`, `LVText` and the pure speaker aligner in `LVDiarization`. Storage is injected through `LVCore` protocols. Only `LocalVoice` and `lvtool` import concrete adapters. No SwiftPM `resources:` (`Bundle.module` breaks the code seal of a script-assembled app).
 
 Agents A, B1, B2, C and D (Opus) own disjoint paths; agent B in the table above is split into B1 (ASR: `LVInference`, `LVParakeet`, `LVDSP/Silence.swift`) and B2 (diarization: `LVDiarization`, `LVDSP/LogMel.swift`). `Package.swift` and `LVCore` have one owner (the lead); changes go through the lead. `lvtool/Commands/` holds one file per owner.
 
@@ -108,7 +108,7 @@ Owners implement exactly these public names so the composition root (`LocalVoice
 **Long audio.** Ownership intervals are 11.2 s (140 frames) with up to 1.6 s of real context on each side, so a window is at most 14.4 s and every boundary is a multiple of 1,280 samples. The predictor resets for each window. A word belongs to the window that contains its midpoint, and a seam deduplicates only time-matched words (640 ms tolerance), never repeated words. Audio up to 14.4 s is decoded as a single window.
 
 **Sortformer v2 high context.** The Swift log-mel uses 16 kHz audio, 0.97 pre-emphasis (carried across blocks), a symmetric 400-sample Hann window centred in a 512-point FFT, hop 160, power spectrum, 128 Slaney-normalised mel filters over 0–8 kHz, `ln(x + 2^-24)`, zero centre padding, and no normalisation. The chunking parameters are C=340, L=1, R=40 (in 80 ms frames), with a cache of 188, a FIFO of 40 and subsampling 8, so the input chunk is `[1,3048,128]` mel. Then:
-- Speaker state: maintain the cache and FIFO, compress the cache with the specified log-ratio scoring and the 3-silence-slot/top-k rules, use an effective update period of 340, and track the mean silence embedding.
+- Speaker state: maintain the cache and FIFO, compress the cache with the specified log-ratio scoring and the 3-silence-slot/top-k rules, use an update period of 300 (the export metadata value; 340 would empty the FIFO every chunk), and track the mean silence embedding.
 - Outputs: per-speaker probabilities (independent sigmoids). Hysteresis is 0.60 on / 0.40 off; gaps ≤ 160 ms are bridged and islands < 160 ms are dropped.
 - Alignment: words get speaker-probability integrals and turn coverage. A speaker needs ≥ 50 % coverage, mean activity ≥ 0.5 and a margin ≥ 0.15; otherwise the word is `unknown`. Two speakers each with ≥ 30 % coverage makes it `overlap`.
 
@@ -166,7 +166,7 @@ swift run -c release lvtool transcribe Fixtures/audio/long-70s.wav --assert-mono
 swift run -c release lvtool diarize Fixtures/audio/ami-excerpt.wav --min-speakers 3
 swift run -c release lvtool bench --runs 5
 LV_MODELS_DIR=/nonexistent swift run -c release lvtool transcribe Fixtures/audio/silence-5s.wav  # exit 3
-LV_MODELS_DIR="$LV_MODELS_DIR" swift test --filter Integration
+LV_MODELS_DIR="$LV_MODELS_DIR" LV_FIXTURES_DIR="$PWD/Fixtures/audio" swift test --filter Integration
 
 # candidate bundle
 swift build -c release --product LocalVoice -Xswiftc -warnings-as-errors
@@ -199,7 +199,7 @@ These need reference traces captured on an approved machine before the diarizer'
 2. **Sortformer frontend scaling:** FFT scaling, zero vs reflect centre padding, and Slaney filter values versus the conversion.
 3. **Speaker prediction packing:** `speaker_preds_out` is read as packed right after the *actual* cache + FIFO lengths, not at a fixed 188 + 40 offset.
 4. **Cache compression ties:** top-k ties break by lower flat index; `torch.topk` tie order is undefined.
-5. **Update period:** 340 is implemented; the export metadata says 300.
+5. **Update period:** 300 (export metadata) is implemented. A reference adapter clamps it to 340, but then `updatePeriod == chunkLen` empties the 40-frame FIFO every chunk (Neon review). Confirm with NeMo traces.
 6. **Cache predictions after compression:** refreshed from the model until the first compression, then retained (NeMo synchronous path).
 7. **Right-context rounding:** `(rcMel + 7) / 8` on short tails; output truncated to `ceil(samples / 1280)` frames.
 8. **Parakeet `mel` shape:** asserted `[1,128,1501]` after prediction. `audio_signal` is flexible `1…240000` and is always padded to 240,000.
@@ -213,6 +213,8 @@ These need reference traces captured on an approved machine before the diarizer'
 - **Hotkey chord guard:** trigger plus another key before the hold threshold is treated as a chord (`cancel(discard: true)`, key passes through). The `finalizing` state expires after 30 s, so Esc can never stay swallowed.
 - **Cleanup deadline:** implemented with a one-shot gate and unstructured tasks instead of a task group, so a model call that ignores cancellation cannot overrun the 3 s deadline.
 - **Meeting finalize order:** diarization runs before ASR for each track, so a missing diarizer fails fast with `ModelError.notProvisioned` and publishes nothing.
+- **Review round 1 fixes (Neon, on `991dfd3`):** release builds no longer force `allowCandidate`; the coordinator reports session end so Esc is released; meeting ASR is split into ≤ 30 s units and dictation preempts diarization between chunks; the system tap uses the main output device, selects only the tap's buffers on duplex devices and restarts on output-device changes; meeting UI shows per-source levels and warns on digital silence; Sortformer update period 300; plus the listed minor fixes.
+- **Known follow-ups (minor, not fixed in this round):** ring-overflow attribution to the exact block in `CanonicalStreamAssembler`; speaker-rename commit on focus loss; flushing a pending debounced dictionary save on Quit.
 - **Not yet implemented:** retention of dictation audio (the setting is stored but inert, as the UI says); cross-track echo suppression; re-anchoring edits to segments that disappear after reprocessing (they are kept and counted); pushing "max dictation length reached" from the recorder (polled instead).
 
 The manual checklist that maps 1:1 to `docs/acceptance.md` is in [`docs/test-plan.md`](test-plan.md).

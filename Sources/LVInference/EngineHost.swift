@@ -54,14 +54,13 @@ final class EngineHost {
         if let engine = asr, engine.isLoaded { return engine }
         status.publish(.loading(.asr))
         do {
-            let engine: any ASREngine
-            if let existing = asr {
-                engine = existing
-            } else {
-                engine = try factory.makeASR()
-                asr = engine
-            }
+            // A fresh engine per load attempt: the factory re-verifies assets, so a re-imported
+            // pack is picked up. The engine is cached only after `load()` succeeds.
+            asr?.unload()
+            asr = nil
+            let engine = try factory.makeASR()
             try engine.load()
+            asr = engine
             LVLog.inference.info("asr engine loaded")
             status.publish(.ready)
             return engine
@@ -77,14 +76,13 @@ final class EngineHost {
         if let engine = diarizer, engine.isLoaded { return engine }
         status.publish(.loading(.diarizer))
         do {
-            let engine: any Diarizer
-            if let existing = diarizer {
-                engine = existing
-            } else {
-                engine = try factory.makeDiarizer()
-                diarizer = engine
-            }
+            // A fresh engine per load attempt: the factory re-verifies assets, so a re-imported
+            // pack is picked up. The engine is cached only after `load()` succeeds.
+            diarizer?.unload()
+            diarizer = nil
+            let engine = try factory.makeDiarizer()
             try engine.load()
+            diarizer = engine
             LVLog.inference.info("diarizer engine loaded")
             status.publish(.ready)
             return engine

@@ -19,8 +19,10 @@ public struct SortformerConfig: Sendable, Equatable {
     public var embeddingDim: Int
     public var speakers: Int
     public var melBins: Int
-    /// Effective speaker-cache update period. The export metadata says 300; the reference Swift
-    /// adapter clamps it to at least `chunkLen`, hence 340 (Astra §Sortformer).
+    /// Speaker-cache update period. 300 is the export metadata's value. An earlier plan used 340
+    /// (a reference adapter clamps it to `chunkLen`), but with `updatePeriod == chunkLen` every
+    /// chunk pops the whole FIFO, so the 40-frame recent-context FIFO is always empty (Neon
+    /// review #7). 300 keeps the latest 40 frames in the FIFO. Confirm against NeMo traces.
     public var updatePeriod: Int
     public var silenceFramesPerSpeaker: Int
     public var predScoreThreshold: Float
@@ -34,7 +36,7 @@ public struct SortformerConfig: Sendable, Equatable {
 
     public init(chunkLen: Int = 340, leftContext: Int = 1, rightContext: Int = 40, subsampling: Int = 8,
                 spkcacheLen: Int = 188, fifoLen: Int = 40, embeddingDim: Int = 512, speakers: Int = 4,
-                melBins: Int = 128, updatePeriod: Int = 340, silenceFramesPerSpeaker: Int = 3,
+                melBins: Int = 128, updatePeriod: Int = 300, silenceFramesPerSpeaker: Int = 3,
                 predScoreThreshold: Float = 0.25, scoresBoostLatest: Float = 0.05, silenceThreshold: Float = 0.2,
                 strongBoostRate: Double = 0.75, weakBoostRate: Double = 1.5, minPosScoresRate: Double = 0.5,
                 framePeriod: Double = 0.08) {

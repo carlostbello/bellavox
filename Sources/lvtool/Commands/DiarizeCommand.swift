@@ -38,7 +38,13 @@ enum DiarizeCommand {
             let factory = CoreMLEngineFactory(assets: store)
             let scheduler = InferenceScheduler(factory: factory)
             let url = URL(fileURLWithPath: parsed.wavPath)
-            let samples = try AudioFileLoader.loadCanonical(url)
+            let samples: [Float]
+            do {
+                samples = try AudioFileLoader.loadCanonical(url)
+            } catch {
+                printError("cannot read audio file: \(describe(error))")
+                return 64
+            }
             let span = AudioSpan(samples: samples, start: HostTime(nanos: 0))
 
             let clock = ContinuousClock()

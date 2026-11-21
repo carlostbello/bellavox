@@ -66,7 +66,7 @@ public actor MicrophoneRecorder: DictationRecording {
         // Wait (bounded) until the release tail has actually been captured.
         let deadline = clock.now().adding(seconds: config.releaseTailSeconds + 0.5)
         var iterations = 0
-        while host != nil, iterations < 200 {
+        while host != nil, iterations < 200, currentJob == job, !Task.isCancelled {
             iterations += 1
             let latest = await processor.run { p -> HostTime? in
                 p.drain()
@@ -146,7 +146,7 @@ public actor MicrophoneRecorder: DictationRecording {
         } catch {
             let now = clock.now()
             await processor.run { $0.recordGap(TimelineGap(start: now, end: now, reason: .deviceChanged)) }
-            LVLog.capture.error("microphone restart failed: \(String(describing: error), privacy: .public)")
+            LVLog.capture.error("microphone restart failed code=\((error as NSError).code, privacy: .public)")
         }
     }
 }

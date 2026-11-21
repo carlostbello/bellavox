@@ -24,6 +24,8 @@ final class AppModel {
 
     var dictationState: DictationState = .idle
     var meetingState: MeetingSessionState = .idle
+    /// Per-source levels while a meeting records (polled at 2 Hz).
+    var meetingLevels: [MeetingSourceLevel] = []
     var hasLastResult = false
     var microphonePermission: PermissionState = .unknown
     var accessibilityPermission: PermissionState = .unknown
@@ -69,6 +71,16 @@ final class AppModel {
         Task {
             for await state in await services.meetingSession.stateUpdates() {
                 self.meetingState = state
+                if !state.isRecording { self.meetingLevels = [] }
+            }
+        }
+        Task {
+            // Level poll: makes a silently-denied system audio tap visible (plan §8.1 #10).
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(500))
+                if self.meetingState.isRecording {
+                    self.meetingLevels = await self.services.meetingSession.sourceLevels()
+                }
             }
         }
         Task {
@@ -193,6 +205,12 @@ final class AppModel {
     func importModel(_ kind: ModelKind) {
         guard let store = services.assetStore else {
             importMessage = "The bundled model manifest is missing or invalid, so models cannot be imported."
+            return
+        }
+        // Never swap model files under a running job (Neon review #9). The scheduler builds a
+        // fresh, re-verified engine on its next load after a failed or replaced pack.
+        guard !dictationState.isBusy, !isDictating, !meetingState.isRecording, finalizeTasks.isEmpty else {
+            importMessage = "Finish dictation, meeting recording and finalizing before importing a model."
             return
         }
         let panel = NSOpenPanel()

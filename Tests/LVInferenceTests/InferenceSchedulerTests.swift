@@ -97,6 +97,33 @@ func makeGated(maxQueue: Int = 16, blocking: Int = 1) -> (InferenceScheduler, Ev
     return (InferenceScheduler(factory: factory, maxQueue: maxQueue), log, gate, made)
 }
 
+/// Diarizer that takes `chunks` steps of `stepSeconds`, reporting progress after each one.
+final class SlowDiarizer: Diarizer, @unchecked Sendable {
+    let descriptor = ModelDescriptor(kind: .diarizer, assetSetId: "test", componentId: "diarizer", revision: "slow")
+    let maxSpeakers = 4
+    private(set) var isLoaded = false
+    let started = Atomic<Bool>(false)
+    let finished = Atomic<Bool>(false)
+    let chunks: Int
+    let stepSeconds: Double
+    init(chunks: Int, stepSeconds: Double) {
+        self.chunks = chunks
+        self.stepSeconds = stepSeconds
+    }
+    func load() throws { isLoaded = true }
+    func unload() { isLoaded = false }
+    func diarize(_ audio: AudioSpan, options: DiarizationOptions, progress: (Double) -> Void, isCancelled: () -> Bool) throws -> DiarizationResult {
+        started.store(true, ordering: .releasing)
+        for i in 0..<chunks {
+            if isCancelled() { throw InferenceError.cancelled }
+            Thread.sleep(forTimeInterval: stepSeconds)
+            progress(Double(i + 1) / Double(chunks))
+        }
+        finished.store(true, ordering: .releasing)
+        return DiarizationResult(turns: [], frameProbabilities: [], framePeriod: 0.08, speakerCount: 0, saturated: false)
+    }
+}
+
 // MARK: - Tests
 
 @Suite struct InferenceSchedulerTests {
@@ -234,7 +261,8 @@ func makeGated(maxQueue: Int = 16, blocking: Int = 1) -> (InferenceScheduler, Ev
         let result = try await scheduler.transcribe(span(16_000), job: JobID(), priority: .dictation, options: ASROptions())
         #expect(result.text == "test")
         #expect(engine.loadCount == 2)
-        #expect(made.count == 1)
+        // A failed load discards the engine; the retry asks the factory again (which re-verifies assets).
+        #expect(made.count == 2)
         #expect(scheduler.currentStatus == .ready)
         await scheduler.shutdown()
     }
@@ -297,6 +325,22 @@ func makeGated(maxQueue: Int = 16, blocking: Int = 1) -> (InferenceScheduler, Ev
         async let c = scheduler.transcribe(span(23), job: JobID(), priority: .dictation, options: ASROptions())
         let results = try await [a, b, c]
         #expect(results.map(\.text) == ["n21", "n22", "n23"])
+        await scheduler.shutdown()
+    }
+
+    // Regression (Neon review #5): dictation must not wait for a whole meeting diarization.
+    @Test func dictationPreemptsLongDiarizationBetweenChunks() async throws {
+        let diarizer = SlowDiarizer(chunks: 100, stepSeconds: 0.02)   // ~2 s total
+        let scheduler = InferenceScheduler(factory: FakeEngineFactory(asr: { ScriptedASREngine() }, diarizer: { diarizer }))
+        let meeting = Task {
+            try await scheduler.diarize(span(100), job: JobID(), options: DiarizationOptions()) { _ in }
+        }
+        try await eventually { diarizer.started.load(ordering: .acquiring) }
+        let result = try await scheduler.transcribe(span(16_000), job: JobID(), priority: .dictation, options: ASROptions())
+        #expect(result.text == "test")
+        #expect(diarizer.finished.load(ordering: .acquiring) == false)
+        _ = try await meeting.value
+        #expect(diarizer.finished.load(ordering: .acquiring))
         await scheduler.shutdown()
     }
 }

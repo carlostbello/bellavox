@@ -238,6 +238,7 @@ public final class SortformerDiarizer: Diarizer {
             guard strides.count == 3 else { throw InferenceError.invalidModelOutput("input tensor rank") }
             let rowStride = strides[1]
             let columnStride = strides[2]
+            guard rowStride >= 0, columnStride >= 0 else { throw InferenceError.invalidModelOutput("input tensor strides") }
             let lastIndex = (rows - 1) * rowStride + (columns - 1) * columnStride
             guard rows == 0 || columns == 0 || lastIndex < pointer.count else {
                 throw InferenceError.invalidModelOutput("input tensor too small")
@@ -259,7 +260,7 @@ public final class SortformerDiarizer: Diarizer {
             throw InferenceError.invalidModelOutput("\(name) shape \(shape)")
         }
         let strides = array.strides.map(\.intValue)
-        guard strides.count == 3 else { throw InferenceError.invalidModelOutput("\(name) rank") }
+        guard strides.count == 3, strides.allSatisfy({ $0 >= 0 }) else { throw InferenceError.invalidModelOutput("\(name) rank or strides") }
         var out = [Float](repeating: 0, count: rows * columns)
         if array.dataType == .float32 {
             try array.withUnsafeBufferPointer(ofType: Float.self) { pointer in
