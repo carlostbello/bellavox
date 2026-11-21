@@ -118,7 +118,7 @@ public struct HotkeyStateMachine: Sendable {
         case chordSuppressed
     }
 
-    /// `finalizing` expires on its own so a coordinator that never calls `sessionEnded()`
+    /// `finalizing` expires on its own so a coordinator that never calls `finalizingEnded()`
     /// cannot leave Esc swallowed system-wide.
     public static let finalizingTimeoutSeconds: Double = 30
 

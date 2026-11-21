@@ -26,6 +26,7 @@ final class AppModel {
     var meetingState: MeetingSessionState = .idle
     /// Per-source levels while a meeting records (polled at 2 Hz).
     var meetingLevels: [MeetingSourceLevel] = []
+    var startingMeeting = false
     var hasLastResult = false
     var microphonePermission: PermissionState = .unknown
     var accessibilityPermission: PermissionState = .unknown
@@ -349,6 +350,10 @@ final class AppModel {
     }
 
     func startMeeting() async {
+        // Ignore overlapping Start clicks (e.g. while the permission dialog is up).
+        guard !startingMeeting else { return }
+        startingMeeting = true
+        defer { startingMeeting = false }
         if microphonePermission != .granted {
             microphonePermission = await services.permissions.requestMicrophone()
             guard microphonePermission == .granted else {

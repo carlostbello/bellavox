@@ -47,6 +47,8 @@ public struct MeetingSourceLevel: Sendable, Equatable {
 public enum MeetingSessionError: Error, Sendable, Equatable {
     case alreadyRecording
     case notRecording
+    /// `start` is still opening tracks / devices; stop after it returns.
+    case startInProgress
     case noSources
 }
 
@@ -84,6 +86,9 @@ public actor MeetingSession {
     private var lastSignal: [CaptureSourceID: HostTime] = [:]
     private var levelOrigin: HostTime?
     private var consumer: Task<Void, Never>?
+    /// Set synchronously before `start`'s first suspension so overlapping starts and a stop in the
+    /// middle of a start are rejected instead of interleaving (Neon review 3, #1).
+    private var starting = false
     public private(set) var state: MeetingSessionState = .idle
     private var observers: [UUID: AsyncStream<MeetingSessionState>.Continuation] = [:]
 
@@ -110,7 +115,9 @@ public actor MeetingSession {
 
     @discardableResult
     public func start(title: String, sources: Set<CaptureSourceID> = Set(CaptureSourceID.allCases)) async throws -> MeetingID {
-        guard header == nil, consumer == nil else { throw MeetingSessionError.alreadyRecording }
+        guard header == nil, consumer == nil, !starting else { throw MeetingSessionError.alreadyRecording }
+        starting = true
+        defer { starting = false }
         let ordered = CaptureSourceID.allCases.filter { sources.contains($0) }
         guard !ordered.isEmpty else { throw MeetingSessionError.noSources }
 
@@ -166,6 +173,7 @@ public actor MeetingSession {
 
     @discardableResult
     public func stop() async throws -> MeetingRecordingSummary {
+        guard !starting else { throw MeetingSessionError.startInProgress }
         guard let started = header else { throw MeetingSessionError.notRecording }
         setState(.stopping(started.id))
 

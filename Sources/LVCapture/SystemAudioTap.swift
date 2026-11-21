@@ -61,7 +61,11 @@ final class SystemAudioTap {
 
     static func removeDefaultOutputListener(_ token: DefaultOutputListenerToken) {
         var address = globalAddress(kAudioHardwarePropertyDefaultOutputDevice)
-        _ = AudioObjectRemovePropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &address, token.queue, token.block)
+        let status = AudioObjectRemovePropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &address, token.queue, token.block)
+        if status != noErr {
+            // Surfaces a block-identity mismatch (leaked listener) during runner verification.
+            LVLog.capture.error("default output listener removal failed status=\(status, privacy: .public)")
+        }
     }
 
     private func setUp() throws -> StampedSampleRing {
@@ -189,7 +193,7 @@ final class SystemAudioTap {
         let status = withUnsafeMutablePointer(to: &rate) { ptr in
             AudioObjectGetPropertyData(device, &address, 0, nil, &size, UnsafeMutableRawPointer(ptr))
         }
-        guard status == noErr, rate > 0 else { return nil }
+        guard status == noErr, rate.isFinite, rate > 0 else { return nil }
         return rate
     }
 

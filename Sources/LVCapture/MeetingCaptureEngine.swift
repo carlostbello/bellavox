@@ -37,14 +37,18 @@ public actor MeetingCaptureEngine: MeetingCapturing {
     public func start(sources: Set<CaptureSourceID>) async throws -> AsyncStream<SourcedCaptureEvent> {
         await stop()
         generation &+= 1
+        let gen = generation
         let (stream, continuation) = AsyncStream<SourcedCaptureEvent>.makeStream(bufferingPolicy: .unbounded)
         self.continuation = continuation
+        // Every step re-checks `gen` after suspending: a stop() or newer start() that ran meanwhile
+        // wins, and the producer built here is torn down instead of stored (Neon review 3, #1).
         if sources.contains(.microphone) {
-            await startMicrophone(continuation)
+            await startMicrophone(continuation, generation: gen)
         }
-        if sources.contains(.systemAudio) {
-            await startSystemAudio(continuation)
+        if sources.contains(.systemAudio), gen == generation {
+            await startSystemAudio(continuation, generation: gen)
         }
+        if gen != generation { continuation.finish() }
         return stream
     }
 
@@ -54,6 +58,7 @@ public actor MeetingCaptureEngine: MeetingCapturing {
         micHost?.stop()
         micHost = nil
         generation &+= 1
+        systemRestartPending = false
         if let outputListener { SystemAudioTap.removeDefaultOutputListener(outputListener) }
         outputListener = nil
         systemTap?.stop()
@@ -69,13 +74,19 @@ public actor MeetingCaptureEngine: MeetingCapturing {
 
     // MARK: Microphone
 
-    private func startMicrophone(_ continuation: AsyncStream<SourcedCaptureEvent>.Continuation) async {
+    private func startMicrophone(_ continuation: AsyncStream<SourcedCaptureEvent>.Continuation, generation gen: UInt64) async {
         do {
             try await MicrophoneEngineHost.ensureMicrophonePermission()
+            guard gen == generation else { return }
             let host = MicrophoneEngineHost()
             let ring = try host.start()
             let pipeline = MeetingSourcePipeline(source: .microphone, continuation: continuation, clock: clock)
             await pipeline.attach(ring)
+            guard gen == generation, micHost == nil else {
+                host.stop()
+                await pipeline.stop()
+                return
+            }
             micHost = host
             micPipeline = pipeline
             observeMicConfiguration(host)
@@ -125,12 +136,17 @@ public actor MeetingCaptureEngine: MeetingCapturing {
 
     // MARK: System audio
 
-    private func startSystemAudio(_ continuation: AsyncStream<SourcedCaptureEvent>.Continuation) async {
+    private func startSystemAudio(_ continuation: AsyncStream<SourcedCaptureEvent>.Continuation, generation gen: UInt64) async {
         let tap = SystemAudioTap()
         do {
             let ring = try tap.start()
             let pipeline = MeetingSourcePipeline(source: .systemAudio, continuation: continuation, clock: clock)
             await pipeline.attach(ring)
+            guard gen == generation, systemTap == nil else {
+                tap.stop()
+                await pipeline.stop()
+                return
+            }
             systemTap = tap
             systemPipeline = pipeline
             outputListener = SystemAudioTap.addDefaultOutputListener(queue: halQueue) { [weak self] in

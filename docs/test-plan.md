@@ -43,7 +43,7 @@ are named `Integration…` and self-skip unless `LV_MODELS_DIR` is set.
 | `LVDeliveryTests` | C | Fake pasteboard/focus/event poster: guard order, `changeCount` ownership restore, focus drift → `.held(.focusChanged)`, secure input → `.held(.secureInput)` with clipboard untouched, never a Return keycode, 25 MB snapshot cap, Paste Last re-checks gates |
 | `LVTextTests` | D | Deterministic rules and dictionary (word boundaries, case), cleanup validator rejection rules (empty, length ratio, preamble, overlap, new digits/URLs/emails, fences) |
 | `LVCleanupTests` | D | Fake model: disabled, unavailable, timeout (3.0 s), generation error, invalid output all return the deterministic text; input cap 1,200 chars |
-| `LVDictationTests` | D | Coordinator with fakes: stale `JobID` never delivered (superseded result kept for Paste Last), cancel tombstone, rapid repeat, missing-model state, history append, `onSessionEnded` reported once per terminal outcome |
+| `LVDictationTests` | D | Coordinator with fakes: stale `JobID` never delivered (superseded result kept for Paste Last), cancel tombstone, rapid repeat, missing-model state, history append, `onPipelineEnded` (hotkey `finalizingEnded()`) reported once per terminal outcome; a late pipeline never clobbers a rapid-repeat session |
 | `LVMeetingsTests` | D | Finalize with fakes: per-track diarization namespacing, bounded ASR units cut at pauses, cancel keeps tracks and previous output, edits overlay by stable IDs, export Markdown/SRT/JSON. Re-anchoring edits after a reprocess is **not implemented** (orphaned edits are kept and counted) |
 
 Tier 0 commands (docs/implementation-plan.md §7):

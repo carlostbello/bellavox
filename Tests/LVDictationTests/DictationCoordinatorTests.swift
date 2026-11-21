@@ -22,7 +22,7 @@ actor StubCleaner: TextCleaning {
     }
 }
 
-/// Counts `onSessionEnded` callbacks (the hotkey monitor's "back to idle" signal).
+/// Counts `onPipelineEnded` callbacks (the hotkey monitor's "leave finalizing" signal).
 final class SessionEndCounter: @unchecked Sendable {
     private let lock = NSLock()
     private var value = 0

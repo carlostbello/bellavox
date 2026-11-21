@@ -116,6 +116,9 @@ public actor MicrophoneRecorder: DictationRecording {
         let ring = try newHost.start()
         host = newHost
         await processor.run { $0.attach(ring) }
+        // idle() may have stopped this engine while we were attaching: do not observe a dead engine.
+        guard host === newHost else { return }
+        if let configurationObserver { NotificationCenter.default.removeObserver(configurationObserver) }
         configurationObserver = NotificationCenter.default.addObserver(
             forName: .AVAudioEngineConfigurationChange,
             object: newHost.engine,

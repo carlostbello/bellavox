@@ -219,7 +219,9 @@ public actor DictationCoordinator {
         currentJob = job
 
         guard await modelAvailable() else {
-            if currentJob == job { currentJob = nil }
+            // A cancel or newer start during the check owns the state now.
+            guard currentJob == job, !tombstones.contains(job) else { return }
+            currentJob = nil
             setState(.modelMissing, transient: configuration.heldStateDuration)
             onSessionEnded()
             return
