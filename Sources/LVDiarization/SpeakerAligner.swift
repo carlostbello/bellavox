@@ -1,0 +1,148 @@
+import Foundation
+import LVCore
+
+/// Word-to-speaker attribution over one diarized track (Astra §"Speaker turns and word alignment").
+///
+/// For a word interval W and slot s:
+/// - mean activity = integral of the piecewise-constant frame probability over W, divided by |W|;
+/// - coverage = |W ∩ turns(s)| / |W|.
+/// Policy: if two or more slots each cover >= 30 % of W the word is `.overlap` (both candidates are
+/// retained rather than pretending one won). Otherwise the slot with the highest mean wins when its
+/// coverage >= 50 %, mean >= 0.5 and its mean exceeds the runner-up by >= 0.15. Anything else is
+/// `.unknown(source)`. Slots map to `SpeakerKey(source:, slot: s + 1)`.
+/// These scores are not calibrated confidences.
+public enum SpeakerAligner {
+    public struct Thresholds: Sendable, Equatable {
+        public var minCoverage: Double
+        public var minMeanProbability: Double
+        public var minMargin: Double
+        public var overlapCoverage: Double
+        public init(minCoverage: Double = 0.5, minMeanProbability: Double = 0.5, minMargin: Double = 0.15,
+                    overlapCoverage: Double = 0.3) {
+            self.minCoverage = minCoverage
+            self.minMeanProbability = minMeanProbability
+            self.minMargin = minMargin
+            self.overlapCoverage = overlapCoverage
+        }
+    }
+
+    public struct SlotScore: Sendable, Equatable {
+        /// 0-based model slot.
+        public let slot: Int
+        public let meanProbability: Double
+        public let coverage: Double
+        public init(slot: Int, meanProbability: Double, coverage: Double) {
+            self.slot = slot
+            self.meanProbability = meanProbability
+            self.coverage = coverage
+        }
+    }
+
+    /// Duration used for zero-length words so they still sample the frame they fall in.
+    static let minimumWordDuration = 1e-3
+
+    /// One attribution per word, in input order.
+    public static func attribute(words: [TimedWord], diarization: DiarizationResult, source: CaptureSourceID) -> [Attribution] {
+        attribute(words: words, diarization: diarization, source: source, thresholds: Thresholds())
+    }
+
+    public static func attribute(words: [TimedWord], diarization: DiarizationResult, source: CaptureSourceID,
+                                 thresholds: Thresholds) -> [Attribution] {
+        words.map { word in
+            decide(scores(start: word.start, end: word.end, diarization: diarization), source: source, thresholds: thresholds)
+        }
+    }
+
+    /// Per-slot scores for the interval `[start, end)` in seconds relative to the diarized span.
+    public static func scores(start: Double, end: Double, diarization: DiarizationResult) -> [SlotScore] {
+        let slotsFromFrames = diarization.frameProbabilities.map(\.count).max() ?? 0
+        let slotsFromTurns = (diarization.turns.map(\.speaker).max() ?? -1) + 1
+        let slots = max(slotsFromFrames, slotsFromTurns)
+        guard slots > 0 else { return [] }
+        let wordStart = start
+        let wordEnd = end > start ? end : start + minimumWordDuration
+        let duration = wordEnd - wordStart
+
+        var integrals = [Double](repeating: 0, count: slots)
+        let period = diarization.framePeriod
+        let frameCount = diarization.frameProbabilities.count
+        if period > 0, frameCount > 0 {
+            let first = max(0, Int((wordStart / period).rounded(.down)))
+            let last = min(frameCount - 1, Int((wordEnd / period).rounded(.up)))
+            if first <= last {
+                for f in first...last {
+                    let overlap = intersection(wordStart, wordEnd, Double(f) * period, Double(f + 1) * period)
+                    guard overlap > 0 else { continue }
+                    let row = diarization.frameProbabilities[f]
+                    for s in 0..<min(slots, row.count) {
+                        integrals[s] += Double(row[s]) * overlap
+                    }
+                }
+            }
+        }
+
+        var covered = [Double](repeating: 0, count: slots)
+        for turn in diarization.turns where turn.speaker >= 0 && turn.speaker < slots {
+            covered[turn.speaker] += intersection(wordStart, wordEnd, turn.start, turn.end)
+        }
+
+        return (0..<slots).map { s in
+            SlotScore(slot: s, meanProbability: integrals[s] / duration, coverage: min(1, covered[s] / duration))
+        }
+    }
+
+    static func decide(_ scores: [SlotScore], source: CaptureSourceID, thresholds: Thresholds) -> Attribution {
+        guard !scores.isEmpty else { return .unknown(source) }
+        let overlapping = scores.filter { $0.coverage >= thresholds.overlapCoverage }
+        if overlapping.count >= 2 {
+            return .overlap(overlapping.map { SpeakerKey(source: source, slot: $0.slot + 1) })
+        }
+        let ranked = scores.sorted { a, b in
+            if a.meanProbability != b.meanProbability { return a.meanProbability > b.meanProbability }
+            return a.slot < b.slot
+        }
+        let best = ranked[0]
+        let runnerUp = ranked.count > 1 ? ranked[1].meanProbability : 0
+        if best.coverage >= thresholds.minCoverage,
+           best.meanProbability >= thresholds.minMeanProbability,
+           best.meanProbability - runnerUp >= thresholds.minMargin {
+            return .speaker(SpeakerKey(source: source, slot: best.slot + 1))
+        }
+        return .unknown(source)
+    }
+
+    static func intersection(_ a0: Double, _ a1: Double, _ b0: Double, _ b1: Double) -> Double {
+        max(0, min(a1, b1) - max(a0, b0))
+    }
+
+    /// Renumbers model slots so that slot 0 is the first to start a turn, slot 1 the next, and so on.
+    /// Turns and frame-probability columns are permuted together; unused slots keep their relative order
+    /// after the used ones.
+    public static func renumberByFirstAppearance(_ result: DiarizationResult) -> DiarizationResult {
+        let width = max(result.frameProbabilities.map(\.count).max() ?? 0, (result.turns.map(\.speaker).max() ?? -1) + 1)
+        guard width > 0 else { return result }
+        var order: [Int] = []
+        let chronological = result.turns.sorted { ($0.start, $0.speaker) < ($1.start, $1.speaker) }
+        for turn in chronological where turn.speaker >= 0 && turn.speaker < width && !order.contains(turn.speaker) {
+            order.append(turn.speaker)
+        }
+        for s in 0..<width where !order.contains(s) { order.append(s) }
+        var newIndex = [Int](repeating: 0, count: width)
+        for (new, old) in order.enumerated() { newIndex[old] = new }
+
+        let turns = result.turns.map { t in
+            SpeakerTurn(speaker: t.speaker >= 0 && t.speaker < width ? newIndex[t.speaker] : t.speaker,
+                        start: t.start, end: t.end, meanProbability: t.meanProbability)
+        }
+        let frames = result.frameProbabilities.map { row -> [Float] in
+            var out = [Float](repeating: 0, count: row.count)
+            for (old, value) in row.enumerated() {
+                let new = newIndex[old]
+                if new < out.count { out[new] = value }
+            }
+            return out
+        }
+        return DiarizationResult(turns: turns, frameProbabilities: frames, framePeriod: result.framePeriod,
+                                 speakerCount: result.speakerCount, saturated: result.saturated)
+    }
+}
