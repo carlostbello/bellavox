@@ -1,0 +1,32 @@
+# Reference apps
+
+This is a read-only source comparison of [Hex `dev` at `7894cac`](https://github.com/anomalyco/hex/tree/7894cac951512bf40cd75d305293dc052d1ad6d5) and [FluidVoice v1.6.13](https://github.com/altic-dev/FluidVoice/tree/v1.6.13), focused on macOS. It is not a runtime benchmark or an exhaustive audit of experimental features.
+
+## Hex
+
+One Rust desktop app: AppKit/Rune host → macOS event-tap hotkey state machine → timestamped mic capture → serialized inference → ordered corrections/rewrite/transforms → paste/copy/print and history. Its local API shares the engine. Streaming paths retain the complete clip for batch fallback. Clipboard restoration checks ownership so it does not overwrite an intervening copy. Meetings capture microphone and system audio independently, use pause-aware chunks on the shared worker, suppress echo, and publish recoverable artifacts. Its `You` / `Them` labels describe the source track, not people on a mixed track.
+
+Sources: [startup](https://github.com/anomalyco/hex/blob/7894cac/src/macos_rune.rs#L292-L412), [inference worker](https://github.com/anomalyco/hex/blob/7894cac/src/transcription/engine.rs#L1075-L1178), [output workers](https://github.com/anomalyco/hex/blob/7894cac/src/parakeet.rs#L626-L734), [clipboard delivery](https://github.com/anomalyco/hex/blob/7894cac/src/paste.rs#L363-L459), [meetings](https://github.com/anomalyco/hex/blob/7894cac/docs/features/meetings.md).
+
+Hex pins [its `transcribe.cpp` fork at `60bed89`](https://github.com/anomalyco/hex/blob/7894cac/Cargo.toml#L46-L56), based on 0.4.1. Its changes include vocabulary rescoring, Metal idle residency, Fluid Speech Pro encoder support, a padding fix, and Vulkan shader work. Use that revision as a reference, not as a requirement to retain every patch. The pinned [XCFramework script](https://github.com/anomalyco/transcribe.cpp/blob/60bed89/scripts/ci/build_xcframework.sh#L9-L30) builds a dynamic framework around static archives; directly link archives if deployment requires actual static linkage. If pruning model families, change both the [native source list](https://github.com/anomalyco/transcribe.cpp/blob/60bed89/src/CMakeLists.txt#L13-L102) and [registry](https://github.com/anomalyco/transcribe.cpp/blob/60bed89/src/transcribe-arch.cpp#L97-L112), and check the built result.
+
+## FluidVoice
+
+SwiftUI/AppKit shell → Swift capture/coordinator → speech provider → dictation, edit, or command route → optional enhancement → direct insertion or guarded paste. It uses a pinned Swift binding to `transcribe.cpp` for Whisper, FluidAudio/Core ML for Parakeet/Fluid Speech, and an Apple Speech option. Local Fluid Intelligence cleanup is a separate private runtime, not something the public app source can rebuild.
+
+Live meeting captions are track-based (`You` / `Them`). The saved meeting uses a separate final backend: Nemotron diarization, then timed Parakeet ASR, then speaker assignment. The public offline Pyannote service is used by the speaker-labeled file transcription path; it is not the production default for saved meetings.
+
+Sources: [native dependencies](https://github.com/altic-dev/FluidVoice/blob/v1.6.13/Package.swift#L11-L44), [speech provider routing](https://github.com/altic-dev/FluidVoice/blob/v1.6.13/Sources/Fluid/Services/ASRService.swift#L1200-L1229), [live captions](https://github.com/altic-dev/FluidVoice/blob/v1.6.13/Sources/Fluid/Services/Meeting/LiveTranscription/MeetingLiveTranscriptionCoordinator.swift#L193-L255), [final meeting backend](https://github.com/altic-dev/FluidVoice/blob/v1.6.13/Sources/Fluid/Services/Meeting/Backend/MeetingProductionParakeetNemotronRuntime.swift#L1-L19), [file diarization](https://github.com/altic-dev/FluidVoice/blob/v1.6.13/Sources/Fluid/Services/FileTranscriptionService.swift#L703-L734), [private runtime](https://github.com/altic-dev/FluidVoice/blob/v1.6.13/README.md#fluid-intelligence).
+
+| FluidVoice behavior | Comparison and implication |
+| --- | --- |
+| Individual speaker labels and segment-level editing/playback in saved meetings; rename/merge and reprocess | Hex provides track-based output, meeting search and exports, and dictation audio replay, but no comparable meeting editor was found. [FluidVoice editor operations](https://github.com/altic-dev/FluidVoice/blob/v1.6.13/Sources/Fluid/Services/Meeting/MeetingSessionCoordinator.swift#L974-L1143). |
+| Hold Space to mute without stopping hands-free capture | No equivalent found in Hex. Do this in the capture timeline; muted samples should never reach ASR or retained audio. [FluidVoice mute handling](https://github.com/altic-dev/FluidVoice/blob/v1.6.13/Sources/Fluid/Services/ASRService.swift#L8206-L8207). |
+| Dedicated multi-turn selected-text Edit Mode | Hex’s one-off voice rewrite and caret context are adjacent, not the same workflow. [FluidVoice edit service](https://github.com/altic-dev/FluidVoice/blob/v1.6.13/Sources/Fluid/Services/RewriteModeService.swift#L62-L190). Defer until core delivery is solid. |
+| Voice Command Mode with follow-ups and confirmation | Hex has scripts / CLI / OpenCode but no equivalent first-party command workflow was found. [FluidVoice command service](https://github.com/altic-dev/FluidVoice/blob/v1.6.13/Sources/Fluid/Services/CommandModeService.swift#L372-L477). Leave out of the first build. |
+| Audio pronunciation enrollment | Hex has text replacements, model vocabulary biasing, and prompt hints, not acoustic enrollment. [FluidVoice pronunciation profiles](https://github.com/altic-dev/FluidVoice/blob/v1.6.13/Sources/Fluid/Services/PronunciationDictionaryStore.swift#L3-L44). Defer because it depends on model-specific support. |
+| App-wide search across history, file transcripts, chats, dictionary, prompts, and settings | Hex has separate history and meeting search, not this unified search. [FluidVoice search categories](https://github.com/altic-dev/FluidVoice/blob/v1.6.13/Sources/Fluid/Services/AppSearch/AppSearchService.swift#L7-L33). |
+
+Local cleanup, live preview, per-app rules, and dictation history are not unique to FluidVoice. Hex has an Apple Intelligence cleanup option and the inspected `dev` model catalog already includes Fluid Speech Pro.
+
+Reference boundaries: [Hex is MIT](https://github.com/anomalyco/hex/blob/7894cac/LICENSE); [FluidVoice’s app is GPLv3](https://github.com/altic-dev/FluidVoice/blob/v1.6.13/README.md#license). Use FluidVoice as a behavioral reference and implement independently. The application license does not cover model artifacts or supersede vendors’ notices.

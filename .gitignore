@@ -1,0 +1,14 @@
+.DS_Store
+.build/
+DerivedData/
+build/
+xcuserdata/
+*.xcuserstate
+*.app
+*.xcarchive
+*.dmg
+*.gguf
+*.mlmodel
+*.mlmodelc/
+*.mlpackage/
+*.safetensors
