@@ -114,11 +114,15 @@ final class SystemAudioTap {
         }
         aggregateID = newAggregate
 
-        let ring = StampedSampleRing.sized(sampleRate: format.mSampleRate, channels: Int(format.mChannelsPerFrame), seconds: 4)
+        // With drift compensation the tap is delivered at the aggregate's nominal rate, which can
+        // differ from the tap format (e.g. a 96 kHz DAC or 16 kHz Bluetooth HFP). Stamp blocks with
+        // the rate the IOProc actually runs at. Confirm on the runner across output rates.
+        let ioRate = Self.nominalSampleRate(newAggregate) ?? format.mSampleRate
+        let ring = StampedSampleRing.sized(sampleRate: ioRate, channels: Int(format.mChannelsPerFrame), seconds: 4)
         let tapNonInterleaved = (format.mFormatFlags & AudioFormatFlags(kAudioFormatFlagIsNonInterleaved)) != 0
         let block = SystemTapIOBlockFactory.makeIOBlock(
             ring: ring,
-            sampleRate: format.mSampleRate,
+            sampleRate: ioRate,
             tapChannels: Int(format.mChannelsPerFrame),
             tapNonInterleaved: tapNonInterleaved
         )
@@ -132,7 +136,7 @@ final class SystemAudioTap {
         status = AudioDeviceStart(newAggregate, newProc)
         guard status == noErr else { throw CaptureError.tapCreationFailed(status: status) }
         running = true
-        LVLog.capture.info("system audio tap started rate=\(format.mSampleRate, privacy: .public) channels=\(format.mChannelsPerFrame, privacy: .public)")
+        LVLog.capture.info("system audio tap started rate=\(ioRate, privacy: .public) channels=\(format.mChannelsPerFrame, privacy: .public)")
         return ring
     }
 
@@ -176,6 +180,17 @@ final class SystemAudioTap {
         }
         guard status == noErr, object != unknownAudioObject else { return nil }
         return object
+    }
+
+    static func nominalSampleRate(_ device: AudioObjectID) -> Double? {
+        var address = globalAddress(kAudioDevicePropertyNominalSampleRate)
+        var rate = Float64(0)
+        var size = UInt32(MemoryLayout<Float64>.size)
+        let status = withUnsafeMutablePointer(to: &rate) { ptr in
+            AudioObjectGetPropertyData(device, &address, 0, nil, &size, UnsafeMutableRawPointer(ptr))
+        }
+        guard status == noErr, rate > 0 else { return nil }
+        return rate
     }
 
     static func tapFormat(_ tap: AudioObjectID) throws -> AudioStreamBasicDescription {
