@@ -190,4 +190,29 @@ There is no approved isolated Apple Silicon runner in this environment, and repo
 - Every exit criterion in §5 is pending.
 - The Neon review covers code, design and supply chain, not runtime behaviour.
 
+
+### 8.1 Open questions needing a runner (from the implementation agents)
+
+These need reference traces captured on an approved machine before the diarizer's numbers can be trusted:
+
+1. **Sortformer mel frame count:** `1 + floor(N/160)` (centred STFT, NeMo) is implemented. FluidAudio uses `1 + floor((N + 112)/160)`.
+2. **Sortformer frontend scaling:** FFT scaling, zero vs reflect centre padding, and Slaney filter values versus the conversion.
+3. **Speaker prediction packing:** `speaker_preds_out` is read as packed right after the *actual* cache + FIFO lengths, not at a fixed 188 + 40 offset.
+4. **Cache compression ties:** top-k ties break by lower flat index; `torch.topk` tie order is undefined.
+5. **Update period:** 340 is implemented; the export metadata says 300.
+6. **Cache predictions after compression:** refreshed from the model until the first compression, then retained (NeMo synchronous path).
+7. **Right-context rounding:** `(rcMel + 7) / 8` on short tails; output truncated to `ceil(samples / 1280)` frames.
+8. **Parakeet `mel` shape:** asserted `[1,128,1501]` after prediction. `audio_signal` is flexible `1…240000` and is always padded to 240,000.
+9. **AVAudioConverter priming:** `resamplerOutputIsTimeAligned` asserts ±4 samples; if it fails, compensate with `primeInfo`.
+10. **System Audio Recording denial:** a denied process tap may deliver silence instead of failing (no public preflight). The meeting UI must show a level for the system track.
+
+### 8.2 Deliberate deviations recorded during implementation
+
+- **Superseded dictation result:** after a rapid repeat, the earlier job's transcript still passes the deterministic rules (not cleanup) so Paste Last can offer it, but it is never pasted automatically. Cancelled jobs are never kept. This refines invariant 1.
+- **Scheduler tombstones:** `cancel(job)` remembers the last 256 cancelled `JobID`s, so a late submission under a cancelled id is rejected.
+- **Hotkey chord guard:** trigger plus another key before the hold threshold is treated as a chord (`cancel(discard: true)`, key passes through). The `finalizing` state expires after 30 s, so Esc can never stay swallowed.
+- **Cleanup deadline:** implemented with a one-shot gate and unstructured tasks instead of a task group, so a model call that ignores cancellation cannot overrun the 3 s deadline.
+- **Meeting finalize order:** diarization runs before ASR for each track, so a missing diarizer fails fast with `ModelError.notProvisioned` and publishes nothing.
+- **Not yet implemented:** retention of dictation audio (the setting is stored but inert, as the UI says); cross-track echo suppression; re-anchoring edits to segments that disappear after reprocessing (they are kept and counted); pushing "max dictation length reached" from the recorder (polled instead).
+
 The manual checklist that maps 1:1 to `docs/acceptance.md` is in [`docs/test-plan.md`](test-plan.md).
