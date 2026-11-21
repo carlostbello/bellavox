@@ -89,6 +89,9 @@ public actor MeetingSession {
     /// Set synchronously before `start`'s first suspension so overlapping starts and a stop in the
     /// middle of a start are rejected instead of interleaving (Neon review 3, #1).
     private var starting = false
+    /// In-flight stop. Concurrent `stop()` callers await the same teardown instead of racing it,
+    /// and `start` is rejected until it completes (Neon review 4, #2).
+    private var stopTask: Task<MeetingRecordingSummary, any Error>?
     public private(set) var state: MeetingSessionState = .idle
     private var observers: [UUID: AsyncStream<MeetingSessionState>.Continuation] = [:]
 
@@ -115,7 +118,7 @@ public actor MeetingSession {
 
     @discardableResult
     public func start(title: String, sources: Set<CaptureSourceID> = Set(CaptureSourceID.allCases)) async throws -> MeetingID {
-        guard header == nil, consumer == nil, !starting else { throw MeetingSessionError.alreadyRecording }
+        guard header == nil, consumer == nil, !starting, stopTask == nil else { throw MeetingSessionError.alreadyRecording }
         starting = true
         defer { starting = false }
         let ordered = CaptureSourceID.allCases.filter { sources.contains($0) }
@@ -174,6 +177,15 @@ public actor MeetingSession {
     @discardableResult
     public func stop() async throws -> MeetingRecordingSummary {
         guard !starting else { throw MeetingSessionError.startInProgress }
+        if let stopTask { return try await stopTask.value }
+        guard header != nil else { throw MeetingSessionError.notRecording }
+        let task = Task { try await self.performStop() }
+        stopTask = task
+        defer { stopTask = nil }
+        return try await task.value
+    }
+
+    private func performStop() async throws -> MeetingRecordingSummary {
         guard let started = header else { throw MeetingSessionError.notRecording }
         setState(.stopping(started.id))
 

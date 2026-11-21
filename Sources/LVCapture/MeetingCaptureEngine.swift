@@ -35,10 +35,16 @@ public actor MeetingCaptureEngine: MeetingCapturing {
     }
 
     public func start(sources: Set<CaptureSourceID>) async throws -> AsyncStream<SourcedCaptureEvent> {
-        await stop()
+        // Claim the session first (synchronously), then drain whatever was running. Any start()
+        // or stop() that runs while we are suspended bumps `generation` and wins.
         generation &+= 1
         let gen = generation
+        await stopCurrent()
         let (stream, continuation) = AsyncStream<SourcedCaptureEvent>.makeStream(bufferingPolicy: .unbounded)
+        guard gen == generation else {
+            continuation.finish()
+            return stream
+        }
         self.continuation = continuation
         // Every step re-checks `gen` after suspending: a stop() or newer start() that ran meanwhile
         // wins, and the producer built here is torn down instead of stored (Neon review 3, #1).
@@ -53,23 +59,33 @@ public actor MeetingCaptureEngine: MeetingCapturing {
     }
 
     public func stop() async {
+        generation &+= 1
+        await stopCurrent()
+    }
+
+    /// Tears down the current session. All shared state is detached synchronously before the
+    /// first suspension, so a concurrent start() can never have its new producers or stream
+    /// cleared by an older teardown that resumes later (Neon review 4, #1).
+    private func stopCurrent() async {
         if let micObserver { NotificationCenter.default.removeObserver(micObserver) }
         micObserver = nil
         micHost?.stop()
         micHost = nil
-        generation &+= 1
         systemRestartPending = false
         if let outputListener { SystemAudioTap.removeDefaultOutputListener(outputListener) }
         outputListener = nil
         systemTap?.stop()
         systemTap = nil
-        // Producers are stopped; drain and flush what is left, then finish the stream.
-        if let micPipeline { await micPipeline.stop() }
-        if let systemPipeline { await systemPipeline.stop() }
+        let oldMic = micPipeline
+        let oldSystem = systemPipeline
+        let oldContinuation = continuation
         micPipeline = nil
         systemPipeline = nil
-        continuation?.finish()
         continuation = nil
+        // Producers are stopped; drain and flush what is left, then finish the old stream.
+        if let oldMic { await oldMic.stop() }
+        if let oldSystem { await oldSystem.stop() }
+        oldContinuation?.finish()
     }
 
     // MARK: Microphone
@@ -84,6 +100,7 @@ public actor MeetingCaptureEngine: MeetingCapturing {
             await pipeline.attach(ring)
             guard gen == generation, micHost == nil else {
                 host.stop()
+                continuation.finish()      // superseded: no buffered events after stop()
                 await pipeline.stop()
                 return
             }
@@ -92,6 +109,7 @@ public actor MeetingCaptureEngine: MeetingCapturing {
             observeMicConfiguration(host)
             LVLog.capture.info("meeting microphone started")
         } catch {
+            guard gen == generation else { return }
             let captureError = (error as? CaptureError) ?? .engineStartFailed(status: -1)
             continuation.yield(SourcedCaptureEvent(source: .microphone, event: .failed(captureError)))
             LVLog.capture.error("meeting microphone failed: \(String(describing: captureError), privacy: .public)")
@@ -144,6 +162,7 @@ public actor MeetingCaptureEngine: MeetingCapturing {
             await pipeline.attach(ring)
             guard gen == generation, systemTap == nil else {
                 tap.stop()
+                continuation.finish()
                 await pipeline.stop()
                 return
             }
@@ -155,6 +174,7 @@ public actor MeetingCaptureEngine: MeetingCapturing {
             }
         } catch {
             tap.stop()
+            guard gen == generation else { return }
             let captureError = (error as? CaptureError) ?? .tapCreationFailed(status: -1)
             continuation.yield(SourcedCaptureEvent(source: .systemAudio, event: .failed(captureError)))
             LVLog.capture.error("system audio tap failed: \(String(describing: captureError), privacy: .public)")

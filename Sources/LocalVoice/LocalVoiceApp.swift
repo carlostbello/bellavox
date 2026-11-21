@@ -30,11 +30,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        // A recording must never be killed silently: close the tracks and header first.
-        guard model.isMeetingRecording else { return .terminateNow }
+        // A recording must never be killed silently: close the tracks and header first. This also
+        // covers a meeting that is still starting or already stopping (Neon review 4, #2).
+        guard model.meetingLifecycleBusy else { return .terminateNow }
         let model = self.model
         Task {
-            await model.stopMeeting(finalizeAfter: false)
+            // Let an in-flight start finish (bounded), then stop; a stop already in progress is
+            // joined by MeetingSession.stop() rather than raced.
+            for _ in 0..<100 where model.startingMeeting { try? await Task.sleep(for: .milliseconds(50)) }
+            if model.meetingState != .idle {
+                await model.stopMeeting(finalizeAfter: false)
+            }
             NSApp.reply(toApplicationShouldTerminate: true)
         }
         return .terminateLater
@@ -76,9 +82,10 @@ struct MenuContent: View {
         }
         .disabled(!model.hasLastResult)
         Divider()
-        Button(model.isMeetingRecording ? "Stop Meeting" : "Start Meeting") {
+        Button(model.startingMeeting ? "Starting Meeting…" : model.isMeetingStopping ? "Stopping Meeting…" : model.isMeetingRecording ? "Stop Meeting" : "Start Meeting") {
             Task { await model.toggleMeeting() }
         }
+        .disabled(model.startingMeeting || model.isMeetingStopping)
         Button("Meetings…") { model.openMeetings() }
         Divider()
         Button("Settings…") { model.openSettings() }

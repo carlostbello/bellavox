@@ -45,9 +45,18 @@ public actor MicrophoneRecorder: DictationRecording {
     }
 
     public func begin(_ job: JobID, pressedAt: HostTime) async throws {
-        if host == nil { try await prewarm() }
+        // Reserve before suspending; a cancel or newer begin during prewarm wins (Neon review 4, #5).
         currentJob = job
         jobPressedAt = pressedAt
+        if host == nil {
+            do {
+                try await prewarm()
+            } catch {
+                if currentJob == job { currentJob = nil; jobPressedAt = nil }
+                throw error
+            }
+        }
+        guard currentJob == job else { throw CaptureError.jobMismatch }
         await processor.run { $0.begin(job, pressedAt: pressedAt) }
         LVLog.capture.info("dictation capture began job=\(job.description, privacy: .public)")
     }

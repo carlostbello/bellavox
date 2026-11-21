@@ -27,6 +27,12 @@ final class AppModel {
     /// Per-source levels while a meeting records (polled at 2 Hz).
     var meetingLevels: [MeetingSourceLevel] = []
     var startingMeeting = false
+    /// True from the moment a meeting start begins until its stop has fully closed the tracks.
+    var meetingLifecycleBusy: Bool { startingMeeting || meetingState != .idle }
+    var isMeetingStopping: Bool {
+        if case .stopping = meetingState { return true }
+        return false
+    }
     var hasLastResult = false
     var microphonePermission: PermissionState = .unknown
     var accessibilityPermission: PermissionState = .unknown

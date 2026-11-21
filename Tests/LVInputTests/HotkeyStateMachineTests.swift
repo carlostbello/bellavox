@@ -112,7 +112,7 @@ import Testing
     @Test func finalizingExpiresSoEscapeIsNotSwallowedForever() {
         var m = machine()
         _ = m.handle(rightOptionDown(0))
-        _ = m.handle(rightOptionUp(1)) // finalizing, coordinator never calls sessionEnded
+        _ = m.handle(rightOptionUp(1)) // finalizing, coordinator never calls finalizingEnded()
         let esc = m.handle(key(.keyDown, KeyCode.escape, 1 + HotkeyStateMachine.finalizingTimeoutSeconds + 1))
         #expect(!esc.swallow)
         #expect(esc.intents.isEmpty)
