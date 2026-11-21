@@ -73,6 +73,10 @@ public protocol HotkeyMonitoring: Sendable {
     /// The coordinator tells the monitor when a session ends for reasons other than a key
     /// (error, max length), so the state machine returns to idle.
     func sessionEnded()
+    /// A transcription pipeline finished. Only leaves the finalizing state (where Escape cancels
+    /// the in-flight job); never resets a session the user has already started again, so a rapid
+    /// repeat that raced the previous pipeline keeps its push-to-talk / hands-free state.
+    func finalizingEnded()
     func stop()
 }
 

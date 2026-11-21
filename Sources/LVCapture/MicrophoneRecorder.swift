@@ -78,6 +78,7 @@ public actor MicrophoneRecorder: DictationRecording {
         }
         // The actor may have been re-entered (cancel / a new begin) while waiting.
         guard currentJob == job else { throw CaptureError.jobMismatch }
+        try Task.checkCancellation()
         let hadEngine = host != nil
         let span = try await processor.perform { p in
             p.drain()

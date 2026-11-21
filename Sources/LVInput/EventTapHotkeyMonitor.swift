@@ -117,6 +117,10 @@ public final class EventTapHotkeyMonitor: HotkeyMonitoring, @unchecked Sendable 
         machine.withLock { $0.sessionEnded() }
     }
 
+    public func finalizingEnded() {
+        machine.withLock { $0.finalizingEnded() }
+    }
+
     public func stop() {
         teardown()
         LVLog.input.info("event tap stopped")

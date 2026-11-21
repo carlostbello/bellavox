@@ -157,6 +157,12 @@ public struct HotkeyStateMachine: Sendable {
         state = triggerDown ? .chordSuppressed : .idle
     }
 
+    /// The pipeline of the last stopped job finished: leave `.finalizing` only. Any other state
+    /// belongs to a newer session (rapid repeat) and is kept (Neon re-review #3).
+    public mutating func finalizingEnded() {
+        if case .finalizing = state { state = .idle }
+    }
+
     public mutating func handle(_ event: HotkeyEvent) -> HotkeyDecision {
         expireFinalizing(at: event.time)
         switch event.kind {

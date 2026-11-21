@@ -1,5 +1,6 @@
 import Carbon.HIToolbox
 import CoreGraphics
+import Foundation
 import LVCore
 
 /// Posts layout-correct Cmd+V from a private event source. This type can post nothing else:

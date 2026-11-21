@@ -88,6 +88,27 @@ import Testing
         #expect(d7.intents == [.start(at: at(2))])
     }
 
+    // Regression (Neon re-review #3): a pipeline finishing must not clobber a rapid-repeat session.
+    @Test func finalizingEndedOnlyLeavesFinalizing() {
+        var m = machine()
+        _ = m.handle(rightOptionDown(0))
+        _ = m.handle(rightOptionUp(1))           // finalizing
+        m.finalizingEnded()
+        #expect(m.state == .idle)
+
+        var r = machine()
+        _ = r.handle(rightOptionDown(0))
+        _ = r.handle(rightOptionUp(1))           // finalizing job 1
+        _ = r.handle(rightOptionDown(1.2))       // rapid repeat: job 2 pressed
+        r.finalizingEnded()                      // job 1's pipeline ends late
+        let up = r.handle(rightOptionUp(2))
+        #expect(up.intents == [.stop(at: at(2))]) // job 2 still stops normally
+
+        var h = handsFree()
+        h.finalizingEnded()
+        #expect(h.state == .handsFree)
+    }
+
     @Test func finalizingExpiresSoEscapeIsNotSwallowedForever() {
         var m = machine()
         _ = m.handle(rightOptionDown(0))

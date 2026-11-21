@@ -50,18 +50,18 @@ final class SystemAudioTap {
         teardown()
     }
 
-    /// Installs a HAL listener for default-output-device changes. The handler runs on `queue`.
-    /// Returns a token for `removeDefaultOutputListener`.
-    static func addDefaultOutputListener(queue: DispatchQueue, handler: @escaping @Sendable () -> Void) -> AudioObjectPropertyListenerBlock? {
+    /// Installs a HAL listener for default-output-device changes; the handler runs on the token's
+    /// queue. Remove it with `removeDefaultOutputListener`.
+    static func addDefaultOutputListener(queue: DispatchQueue, handler: @escaping @Sendable () -> Void) -> DefaultOutputListenerToken? {
+        let token = DefaultOutputListenerToken(queue: queue, handler: handler)
         var address = globalAddress(kAudioHardwarePropertyDefaultOutputDevice)
-        let block: AudioObjectPropertyListenerBlock = { _, _ in handler() }
-        let status = AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &address, queue, block)
-        return status == noErr ? block : nil
+        let status = AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &address, queue, token.block)
+        return status == noErr ? token : nil
     }
 
-    static func removeDefaultOutputListener(_ block: AudioObjectPropertyListenerBlock, queue: DispatchQueue) {
+    static func removeDefaultOutputListener(_ token: DefaultOutputListenerToken) {
         var address = globalAddress(kAudioHardwarePropertyDefaultOutputDevice)
-        _ = AudioObjectRemovePropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &address, queue, block)
+        _ = AudioObjectRemovePropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &address, token.queue, token.block)
     }
 
     private func setUp() throws -> StampedSampleRing {
@@ -208,6 +208,19 @@ final class SystemAudioTap {
         guard status == noErr, let uid else { return nil }
         // Core Audio returns CF properties retained (+1).
         return uid.takeRetainedValue() as String
+    }
+}
+
+/// Holds ONE Objective-C block object for a HAL property listener. Core Audio removes block
+/// listeners by block identity, so the very same `@convention(block)` value must be passed to
+/// add and remove; re-bridging a Swift closure at each call would never match (Neon re-review #1).
+final class DefaultOutputListenerToken: @unchecked Sendable {
+    let queue: DispatchQueue
+    let block: @convention(block) (UInt32, UnsafePointer<AudioObjectPropertyAddress>) -> Void
+
+    init(queue: DispatchQueue, handler: @escaping @Sendable () -> Void) {
+        self.queue = queue
+        self.block = { _, _ in handler() }
     }
 }
 

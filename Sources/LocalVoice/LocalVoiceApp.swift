@@ -52,9 +52,14 @@ struct MenuContent: View {
         ForEach(model.meetingLevels, id: \.source) { level in
             let name = level.source == .microphone ? "Mic" : "System"
             if level.looksDigitallySilent {
-                Text("⚠︎ \(name): no audio for \(Int(level.silentSeconds)) s. If others are talking, check System Settings › Privacy & Security › Screen & System Audio Recording.")
+                if level.source == .systemAudio {
+                    Text("⚠︎ System: no audio for \(Int(level.silentSeconds)) s. If others are talking, check System Settings › Privacy & Security › Screen & System Audio Recording.")
+                } else {
+                    Text("⚠︎ Mic: no audio for \(Int(level.silentSeconds)) s. Check that the microphone is not muted.")
+                }
             } else {
-                Text("\(name) level: \(String(repeating: "▮", count: max(1, min(10, Int((level.peak * 10).rounded(.up))))))")
+                let bars = min(10, Int((level.peak * 10).rounded(.up)))
+                Text("\(name) level: \(bars > 0 ? String(repeating: "▮", count: bars) : "—")")
             }
         }
         Divider()

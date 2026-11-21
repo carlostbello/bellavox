@@ -58,6 +58,7 @@ public actor DictationCoordinator {
     private let clock: any HostClock
     private let modelAvailable: @Sendable () async -> Bool
     private let onSessionEnded: @Sendable () -> Void
+    private let onPipelineEnded: @Sendable () -> Void
     private let configuration: Configuration
 
     // Job state
@@ -94,6 +95,7 @@ public actor DictationCoordinator {
         clock: any HostClock = SystemHostClock(),
         modelAvailable: @escaping @Sendable () async -> Bool = { true },
         onSessionEnded: @escaping @Sendable () -> Void = {},
+        onPipelineEnded: @escaping @Sendable () -> Void = {},
         configuration: Configuration = Configuration()
     ) {
         self.recorder = recorder
@@ -108,6 +110,7 @@ public actor DictationCoordinator {
         self.clock = clock
         self.modelAvailable = modelAvailable
         self.onSessionEnded = onSessionEnded
+        self.onPipelineEnded = onPipelineEnded
         self.configuration = configuration
     }
 
@@ -207,23 +210,25 @@ public actor DictationCoordinator {
             LVLog.app.debug("dictation start ignored: already recording")
             return
         }
+        // Reserve the new job before any suspension: an in-flight job becomes non-current right
+        // now (rapid repeat), so its pipeline cannot report "session ended" for this new session
+        // while we wait below (Neon re-review #3). A cancel during the waits tombstones it.
+        let job = JobID()
+        let sequence = nextSequence
+        nextSequence += 1
+        currentJob = job
+
         guard await modelAvailable() else {
+            if currentJob == job { currentJob = nil }
             setState(.modelMissing, transient: configuration.heldStateDuration)
             onSessionEnded()
             return
         }
-        guard recording == nil else { return }
         // Let any previous job's release tail finish before the recorder starts a new job.
         for pending in finishing.values { _ = await pending.value }
-        guard recording == nil else { return }
+        guard currentJob == job, recording == nil, !tombstones.contains(job) else { return }
         idleTask?.cancel()
         idleTask = nil
-
-        let job = JobID()
-        let sequence = nextSequence
-        nextSequence += 1
-        // Any in-flight job becomes non-current right now (rapid repeat).
-        currentJob = job
 
         let target = await targetProbe()
         guard currentJob == job, recording == nil, !tombstones.contains(job) else { return }
@@ -276,6 +281,7 @@ public actor DictationCoordinator {
         let target = active.target
         let recorder = self.recorder
         let finish = Task { () -> Result<AudioSpan, any Error> in
+            // Cancelled together with the pipeline (see `cancel`).
             do { return .success(try await recorder.finish(job, releasedAt: at)) } catch { return .failure(error) }
         }
         finishing[job] = finish
@@ -315,7 +321,7 @@ public actor DictationCoordinator {
         pipelines[job] = nil
         if currentJob == job, recording == nil {
             currentJob = nil
-            onSessionEnded()
+            onPipelineEnded()
         }
         scheduleRecorderIdle()
     }
@@ -337,6 +343,7 @@ public actor DictationCoordinator {
         for job in jobs {
             addTombstone(job)
             pipelines[job]?.cancel()
+            finishing[job]?.cancel()
         }
         currentJob = nil
         setState(.idle)

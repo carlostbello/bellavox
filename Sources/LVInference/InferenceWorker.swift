@@ -215,8 +215,12 @@ final class InferenceWorker: @unchecked Sendable {
     /// engine than `busyKind`, then returns so the outer job continues. This keeps dictation
     /// latency bounded by one diarizer chunk instead of a whole meeting track (plan §3 inv. 3).
     func servicePreemptions(host: EngineHost, outerPriority: InferencePriority, busyKind: ModelKind) {
+        var ranAny = false
         while true {
-            let next: PendingJob? = condition.withLock {
+            // One critical section: dequeue the inner job AND make it visible to cancel/shutdown
+            // (as `running`, with the outer job in `suspended`) before releasing the lock, so a
+            // cancel can never fall between the two (Neon re-review #5).
+            let picked: (inner: PendingJob, outer: (token: UInt64, job: JobID, flag: CancelFlag)?)? = condition.withLock {
                 if stopping { return nil }
                 var best: Int?
                 for index in queue.indices {
@@ -229,15 +233,16 @@ final class InferenceWorker: @unchecked Sendable {
                     }
                 }
                 guard let index = best else { return nil }
-                return queue.remove(at: index)
-            }
-            guard let inner = next else { return }
-            let outer: (token: UInt64, job: JobID, flag: CancelFlag)? = condition.withLock {
+                let inner = queue.remove(at: index)
                 let saved = running
                 if let saved { suspended.append(saved) }
                 running = (inner.token, inner.job, inner.flag)
-                return saved
+                return (inner, saved)
             }
+            guard let picked else { break }
+            let inner = picked.inner
+            let outer = picked.outer
+            ranAny = true
             if inner.flag.isSet {
                 inner.fail(CancellationError())
             } else {
@@ -249,6 +254,10 @@ final class InferenceWorker: @unchecked Sendable {
                 if outer != nil { suspended.removeLast() }
                 running = outer
             }
+        }
+        // The inner job's EngineHost call published `.ready`; the outer job is still running.
+        if ranAny, !condition.withLock({ stopping }) {
+            status.publish(.busy(busyKind, outerPriority))
         }
     }
 

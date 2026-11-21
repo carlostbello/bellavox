@@ -18,7 +18,12 @@ public actor MeetingCaptureEngine: MeetingCapturing {
     private var micObserver: (any NSObjectProtocol)?
     private var systemTap: SystemAudioTap?
     private var systemPipeline: MeetingSourcePipeline?
-    private var outputListener: AudioObjectPropertyListenerBlock?
+    private var outputListener: DefaultOutputListenerToken?
+    /// Incremented by start() and stop(); a device-change restart that resumes after a newer
+    /// start/stop discards the producer it built instead of storing it (Neon re-review #4).
+    private var generation: UInt64 = 0
+    private var systemRestartInFlight = false
+    private var systemRestartPending = false
     private let halQueue = DispatchQueue(label: "app.localvoice.capture.hal")
 
     public init() {
@@ -31,6 +36,7 @@ public actor MeetingCaptureEngine: MeetingCapturing {
 
     public func start(sources: Set<CaptureSourceID>) async throws -> AsyncStream<SourcedCaptureEvent> {
         await stop()
+        generation &+= 1
         let (stream, continuation) = AsyncStream<SourcedCaptureEvent>.makeStream(bufferingPolicy: .unbounded)
         self.continuation = continuation
         if sources.contains(.microphone) {
@@ -47,7 +53,8 @@ public actor MeetingCaptureEngine: MeetingCapturing {
         micObserver = nil
         micHost?.stop()
         micHost = nil
-        if let outputListener { SystemAudioTap.removeDefaultOutputListener(outputListener, queue: halQueue) }
+        generation &+= 1
+        if let outputListener { SystemAudioTap.removeDefaultOutputListener(outputListener) }
         outputListener = nil
         systemTap?.stop()
         systemTap = nil
@@ -99,10 +106,15 @@ public actor MeetingCaptureEngine: MeetingCapturing {
         micHost?.stop()
         micHost = nil
         pipeline.emit(.deviceChanged)
+        let gen = generation
         do {
             let host = MicrophoneEngineHost()
             let ring = try host.start()
             await pipeline.attach(ring) // the assembler records the host-time gap
+            guard gen == generation, micPipeline === pipeline, micHost == nil else {
+                host.stop() // stop()/start() ran meanwhile, or another restart won: never leak a live engine
+                return
+            }
             micHost = host
             observeMicConfiguration(host)
         } catch {
@@ -138,18 +150,35 @@ extension MeetingCaptureEngine {
     /// The default output device changed (e.g. headphones plugged in): rebuild the tap and its
     /// aggregate device on the new device. The assembler records the host-time gap.
     fileprivate func restartSystemAudio() async {
-        guard let pipeline = systemPipeline, systemTap != nil else { return }
+        // Coalesce bursts of route-change notifications: one restart at a time, re-run once if
+        // more changes arrived meanwhile.
+        if systemRestartInFlight { systemRestartPending = true; return }
+        systemRestartInFlight = true
+        defer { systemRestartInFlight = false }
+        repeat {
+            systemRestartPending = false
+            await restartSystemAudioOnce()
+        } while systemRestartPending
+    }
+
+    private func restartSystemAudioOnce() async {
+        guard let pipeline = systemPipeline, let old = systemTap else { return }
         LVLog.capture.info("default output device changed; restarting system audio tap")
-        systemTap?.stop()
+        old.stop()
+        systemTap = nil
         pipeline.emit(.deviceChanged)
+        let gen = generation
         let tap = SystemAudioTap()
         do {
             let ring = try tap.start()
             await pipeline.attach(ring)
+            guard gen == generation, systemPipeline === pipeline else {
+                tap.stop() // the meeting stopped (or restarted) while we were attaching
+                return
+            }
             systemTap = tap
         } catch {
             tap.stop()
-            systemTap = nil
             pipeline.emit(.failed((error as? CaptureError) ?? .tapCreationFailed(status: -1)))
         }
     }

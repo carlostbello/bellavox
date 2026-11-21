@@ -67,7 +67,7 @@ struct Harness {
             dictionary: { [] },
             clock: clock,
             modelAvailable: { modelAvailable },
-            onSessionEnded: { [sessionEnds] in sessionEnds.increment() },
+            onPipelineEnded: { [sessionEnds] in sessionEnds.increment() },
             configuration: .init(transientStateDuration: .seconds(60), heldStateDuration: .seconds(60), recorderIdleDelay: .seconds(60))
         )
     }

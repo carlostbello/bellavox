@@ -119,7 +119,8 @@ final class AppServices {
             dictionary: { await settingsStore.loadDictionary() },
             clock: SystemHostClock(),
             modelAvailable: { assetsForStatus?.quickStatus(.asr) == .ready },
-            onSessionEnded: { hotkeys.sessionEnded() }
+            onSessionEnded: { hotkeys.sessionEnded() },
+            onPipelineEnded: { hotkeys.finalizingEnded() }
         )
         self.meetingSession = MeetingSession(store: meetingStore, capture: meetingCapture)
         self.finalizer = MeetingFinalizer(
