@@ -51,6 +51,8 @@ final class InferenceWorker: @unchecked Sendable {
     private let condition = NSCondition()
     private var queue: [PendingJob] = []
     private var running: (token: UInt64, job: JobID, flag: CancelFlag)?
+    /// Outer jobs suspended at a preemption point while a higher-priority job runs.
+    private var suspended: [(token: UInt64, job: JobID, flag: CancelFlag)] = []
     private var tombstones: Set<JobID> = []
     private var tombstoneOrder: [JobID] = []
     private var stopping = false
@@ -152,6 +154,7 @@ final class InferenceWorker: @unchecked Sendable {
             let matching = queue.filter { $0.job == job }
             queue.removeAll { $0.job == job }
             if let running, running.job == job { running.flag.set() }
+            for outer in suspended where outer.job == job { outer.flag.set() }
             return matching
         }
         for pending in removed {
@@ -181,6 +184,7 @@ final class InferenceWorker: @unchecked Sendable {
             let all = queue
             queue.removeAll()
             running?.flag.set()
+            for outer in suspended { outer.flag.set() }
             condition.broadcast()
             return all
         }
@@ -230,6 +234,7 @@ final class InferenceWorker: @unchecked Sendable {
             guard let inner = next else { return }
             let outer: (token: UInt64, job: JobID, flag: CancelFlag)? = condition.withLock {
                 let saved = running
+                if let saved { suspended.append(saved) }
                 running = (inner.token, inner.job, inner.flag)
                 return saved
             }
@@ -240,7 +245,10 @@ final class InferenceWorker: @unchecked Sendable {
                 inner.execute(host, inner.flag)
                 host.currentPriority = outerPriority
             }
-            condition.withLock { running = outer }
+            condition.withLock {
+                if outer != nil { suspended.removeLast() }
+                running = outer
+            }
         }
     }
 
