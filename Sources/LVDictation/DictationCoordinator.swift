@@ -1,5 +1,6 @@
 import Foundation
 import LVCore
+import os
 
 /// The dictation state machine over every dictation protocol.
 ///

@@ -1,5 +1,6 @@
 import Foundation
 import LVCore
+import os
 
 public enum MeetingCaptureIssue: Sendable, Equatable {
     /// A source failed to start or stopped (e.g. system audio permission denied -> mic-only).

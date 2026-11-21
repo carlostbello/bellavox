@@ -59,9 +59,11 @@ import Testing
         feed(&tl, from: 0, to: 1)
         tl.begin(job, pressedAt: at(1))
         feed(&tl, from: 1, to: 2)
-        #expect(tl.setMuted(true, at: at(2), job: job))
+        let muted = tl.setMuted(true, at: at(2), job: job)
+        #expect(muted)
         feed(&tl, from: 2, to: 3, secretWindows: [(2, 3)])
-        #expect(tl.setMuted(false, at: at(3), job: job))
+        let unmuted = tl.setMuted(false, at: at(3), job: job)
+        #expect(unmuted)
         feed(&tl, from: 3, to: 4)
         let span = try tl.finish(job, end: at(4))
         #expect(!span.samples.contains(Self.secret))
@@ -117,7 +119,8 @@ import Testing
         feed(&tl, from: 0, to: 1)
         tl.begin(job, pressedAt: at(1))
         feed(&tl, from: 1, to: 2)
-        #expect(tl.cancel(job))
+        let cancelled = tl.cancel(job)
+        #expect(cancelled)
         #expect(tl.bufferedSampleCount == 0)
         #expect(throws: CaptureError.jobMismatch) { try tl.finish(job, end: at(2)) }
     }
@@ -126,8 +129,10 @@ import Testing
         var tl = DictationTimeline(config: CaptureConfig())
         let job = JobID()
         tl.begin(job, pressedAt: at(0))
-        #expect(!tl.setMuted(true, at: at(0.1), job: JobID()))
-        #expect(!tl.cancel(JobID()))
+        let mutedOther = tl.setMuted(true, at: at(0.1), job: JobID())
+        #expect(!mutedOther)
+        let cancelledOther = tl.cancel(JobID())
+        #expect(!cancelledOther)
         #expect(throws: CaptureError.jobMismatch) { try tl.finish(JobID(), end: at(1)) }
     }
 

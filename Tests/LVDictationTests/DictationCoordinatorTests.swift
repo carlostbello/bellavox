@@ -77,7 +77,7 @@ struct Harness {
         await h.coordinator.awaitPendingWork()
 
         let delivered = await h.delivery.delivered
-        #expect(delivered.map(\.1) == ["HELLO WORLD"])
+        #expect(delivered.map { $0.1 } == ["HELLO WORLD"])
         let begun = await h.recorder.begun
         #expect(delivered.first?.0 == begun.first)
         #expect(await h.coordinator.state == .idle)
@@ -147,7 +147,7 @@ struct Harness {
         #expect(await h.coordinator.lastResult?.job == first)
         let outcome = await h.coordinator.pasteLast()
         #expect(outcome == .pasted)
-        #expect(await h.delivery.delivered.map(\.1) == ["HELLO WORLD"])
+        #expect(await h.delivery.delivered.map { $0.1 } == ["HELLO WORLD"])
     }
 
     @Test func silenceNeverPastes() async {
@@ -178,7 +178,7 @@ struct Harness {
 
         await h.delivery.setOutcome(.pasted)
         #expect(await h.coordinator.pasteLast() == .pasted)
-        #expect(await h.delivery.delivered.map(\.1) == ["HELLO WORLD", "HELLO WORLD"])
+        #expect(await h.delivery.delivered.map { $0.1 } == ["HELLO WORLD", "HELLO WORLD"])
         #expect(await h.coordinator.copyLast())
         #expect(await h.delivery.copied == ["HELLO WORLD"])
     }
@@ -196,7 +196,7 @@ struct Harness {
         let h = Harness(cleanupEnabled: true, cleanupOutcome: .unchanged(.timeout))
         await h.dictate()
         await h.coordinator.awaitPendingWork()
-        #expect(await h.delivery.delivered.map(\.1) == ["HELLO WORLD"])
+        #expect(await h.delivery.delivered.map { $0.1 } == ["HELLO WORLD"])
         #expect(await h.cleaner.calls == ["HELLO WORLD"])
         #expect(await h.history.entries.first?.cleanupApplied == false)
     }
@@ -205,7 +205,7 @@ struct Harness {
         let h = Harness(cleanupEnabled: true, cleanupOutcome: .cleaned("Hello, world."))
         await h.dictate()
         await h.coordinator.awaitPendingWork()
-        #expect(await h.delivery.delivered.map(\.1) == ["Hello, world."])
+        #expect(await h.delivery.delivered.map { $0.1 } == ["Hello, world."])
         #expect(await h.history.entries.first?.cleanupApplied == true)
         #expect(await h.history.entries.first?.rawText == "hello world")
     }
@@ -215,7 +215,7 @@ struct Harness {
         await h.dictate()
         await h.coordinator.awaitPendingWork()
         #expect(await h.cleaner.calls.isEmpty)
-        #expect(await h.delivery.delivered.map(\.1) == ["HELLO WORLD"])
+        #expect(await h.delivery.delivered.map { $0.1 } == ["HELLO WORLD"])
     }
 
     @Test func transcriptionErrorNeverPastes() async {
@@ -252,8 +252,8 @@ struct Harness {
         #expect(await h.coordinator.state == .recording(mode: .handsFree, muted: true))
         await h.coordinator.handle(.mute(false, at: h.at(1.8)))
         let events = await h.recorder.muteEvents
-        #expect(events.map(\.0) == [true, false])
-        #expect(events.map(\.1) == [h.at(1.5), h.at(1.8)])
+        #expect(events.map { $0.0 } == [true, false])
+        #expect(events.map { $0.1 } == [h.at(1.5), h.at(1.8)])
         await h.coordinator.handle(.stop(at: h.at(2)))
         await h.coordinator.awaitPendingWork()
         #expect(await h.delivery.delivered.count == 1)

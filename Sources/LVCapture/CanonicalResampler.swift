@@ -141,8 +141,8 @@ public final class CanonicalResampler {
         // Bounded: each iteration either fills the output buffer or ends the call.
         for _ in 0..<10_000 {
             output.frameLength = 0
-            var error: NSError?
-            let status = converter.convert(to: output, error: &error) { _, inputStatus in
+            // The NSError out-parameter is not needed: `.error` status alone fails the call.
+            let status = converter.convert(to: output, error: nil) { _, inputStatus in
                 feeder.provide(inputStatus)
             }
             if status == .error { throw CaptureError.converterFailed }

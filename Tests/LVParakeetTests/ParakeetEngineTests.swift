@@ -67,7 +67,8 @@ enum RepoManifest {
         let engine = ParakeetEngine(component: try RepoManifest.asrComponent(directory: FileManager.default.temporaryDirectory))
         #expect(!engine.isLoaded)
         let silent = AudioSpan(samples: Signals.silence(seconds: 2), start: HostTime(nanos: 0))
-        #expect(try engine.transcribe(silent, options: ASROptions()) { false } == ASRResult.silence)
+        let silentResult = try engine.transcribe(silent, options: ASROptions(), isCancelled: { false })
+        #expect(silentResult == ASRResult.silence)
         #expect(throws: InferenceError.audioTooShort) {
             try engine.transcribe(AudioSpan(samples: [], start: HostTime(nanos: 0)), options: ASROptions()) { false }
         }

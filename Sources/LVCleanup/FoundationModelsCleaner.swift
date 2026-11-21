@@ -1,5 +1,6 @@
 import Foundation
 import LVCore
+import os
 import LVText
 
 /// Optional on-device cleanup with Apple Intelligence (Foundation Models).

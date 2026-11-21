@@ -1,5 +1,6 @@
 import Foundation
 import LVCore
+import os
 
 public struct FinalizeProgress: Sendable, Equatable {
     public enum Stage: String, Sendable, Equatable {

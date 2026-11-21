@@ -83,11 +83,10 @@ enum WAVReader {
 /// Word error rate on lowercased, punctuation-stripped words.
 func wordErrorRate(reference: String, hypothesis: String) -> Double {
     func words(_ s: String) -> [String] {
-        s.lowercased()
-            .map { $0.isLetter || $0.isNumber || $0 == "'" ? $0 : " " }
-            .reduce(into: "") { $0.append($1) }
-            .split(separator: " ")
-            .map(String.init)
+        let kept: [Character] = s.lowercased().map { (c: Character) -> Character in
+            (c.isLetter || c.isNumber || c == "'") ? c : " "
+        }
+        return String(kept).split(separator: " ").map { String($0) }
     }
     let r = words(reference), h = words(hypothesis)
     if r.isEmpty { return h.isEmpty ? 0 : 1 }
@@ -115,7 +114,8 @@ func wordErrorRate(reference: String, hypothesis: String) -> Double {
     func silenceAndToneAreRejected() throws {
         let engine = try IntegrationEnvironment.loadedEngine()
         let silence = AudioSpan(samples: Signals.silence(seconds: 5), start: HostTime(nanos: 0))
-        #expect(try engine.transcribe(silence, options: ASROptions()) { false }.rejectedAsSilence)
+        let result = try engine.transcribe(silence, options: ASROptions(), isCancelled: { false })
+        #expect(result.rejectedAsSilence)
     }
 
     @Test(.enabled(if: IntegrationEnvironment.hasModelsAndFixtures))

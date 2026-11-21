@@ -173,7 +173,7 @@ struct HUDView: View {
                 .font(.system(size: 13, weight: .medium))
                 .lineLimit(1)
             if case .recording(_, false) = viewModel.state {
-                LevelMeter(level: viewModel.level)
+                HUDLevelMeter(level: viewModel.level)
                     .frame(width: 44, height: 10)
             }
             if case .held = viewModel.state {
@@ -200,7 +200,7 @@ struct HUDView: View {
     }
 }
 
-struct LevelMeter: View {
+struct HUDLevelMeter: View {
     let level: Float
 
     var body: some View {

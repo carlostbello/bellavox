@@ -85,7 +85,8 @@ import Testing
         #expect(block.stamp.hostTicks == 42)
         #expect(block.stamp.sampleCount == 6)
         #expect(block.samples == samples)
-        #expect(ring.popBlock() == nil)
+        let drained = ring.popBlock() == nil
+        #expect(drained)
     }
 
     @Test func stampedRingRejectsWhenStampsFull() {

@@ -1,3 +1,4 @@
+import os
 import ApplicationServices
 import Carbon.HIToolbox
 import CoreGraphics
