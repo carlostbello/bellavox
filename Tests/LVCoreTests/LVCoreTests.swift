@@ -1,0 +1,111 @@
+import Foundation
+import LVCore
+import Testing
+
+@Suite("HostTime")
+struct HostTimeTests {
+    @Test func machRoundTrip() {
+        let t = HostTime(nanos: 123_456_789_000)
+        let back = HostTime(machTicks: t.machTicks)
+        // Integer division may lose < 1 tick (≈ 42 ns on Apple Silicon).
+        #expect(back.nanos <= t.nanos)
+        #expect(t.nanos - back.nanos < 100)
+    }
+
+    @Test func secondsAndAdding() {
+        let a = HostTime(nanos: 2_000_000_000)
+        let b = a.adding(seconds: 1.5)
+        #expect(b.nanos == 3_500_000_000)
+        #expect(b.seconds(since: a) == 1.5)
+        #expect(a.seconds(since: b) == -1.5)
+        #expect(HostTime(nanos: 10).adding(seconds: -1).nanos == 0)
+    }
+
+    @Test func nowIsMonotonic() {
+        let a = HostTime.now()
+        let b = HostTime.now()
+        #expect(b >= a)
+    }
+
+    @Test func rangesClampInvertedBounds() {
+        let r = MuteRange(start: HostTime(nanos: 10), end: HostTime(nanos: 5))
+        #expect(r.end == r.start)
+        let g = TimelineGap(start: HostTime(nanos: 10), end: HostTime(nanos: 5), reason: .unknown)
+        #expect(g.end == g.start)
+    }
+}
+
+@Suite("Manifest")
+struct ManifestTests {
+    /// Locates the committed manifest relative to this source file (repo/Tests/LVCoreTests/...).
+    static var manifestURL: URL {
+        URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("Support/ModelManifest.json")
+    }
+
+    @Test func committedManifestDecodesAndIsComplete() throws {
+        let data = try Data(contentsOf: Self.manifestURL)
+        let manifest = try JSONDecoder().decode(ModelManifest.self, from: data)
+        #expect(manifest.schemaVersion == ModelManifest.supportedSchemaVersion)
+        #expect(manifest.platform.architecture == "arm64")
+
+        let asr = try #require(manifest.component(.asr))
+        #expect(asr.files.count == 21)
+        #expect(asr.contract["blankId"]?.intValue == 1024)
+        #expect(asr.contract["durationBins"]?.intArray == [0, 1, 2, 3, 4])
+        #expect(asr.files.reduce(Int64(0)) { $0 + $1.bytes } == 464_413_247)
+
+        let dia = try #require(manifest.component(.diarizer))
+        #expect(dia.files.count == 11)
+        #expect(dia.contract["speakers"]?.intValue == 4)
+        #expect(dia.files.reduce(Int64(0)) { $0 + $1.bytes } == 255_250_294)
+
+        for f in asr.files + dia.files {
+            #expect(f.sha256.count == 64)
+            #expect(f.sha256.allSatisfy { "0123456789abcdef".contains($0) })
+            #expect(!f.path.hasPrefix("/"))
+            #expect(!f.path.contains(".."))
+        }
+    }
+
+    @Test func jsonValueDecodesMixedTypes() throws {
+        let json = #"{"a": 1, "b": [0, 2], "c": "x", "d": true, "e": null, "f": {"g": 1.5}}"#
+        let v = try JSONDecoder().decode([String: JSONValue].self, from: Data(json.utf8))
+        #expect(v["a"]?.intValue == 1)
+        #expect(v["b"]?.intArray == [0, 2])
+        #expect(v["c"] == .string("x"))
+        #expect(v["d"] == .bool(true))
+        #expect(v["e"] == .null)
+        #expect(v["f"] == .object(["g": .number(1.5)]))
+    }
+}
+
+@Suite("Errors and storage types")
+struct ContractTypeTests {
+    @Test func exitCodes() {
+        #expect(ModelError.missingFile(component: "asr", path: "x").exitCode == 3)
+        #expect(ModelError.hashMismatch(component: "asr", path: "x").exitCode == 4)
+        #expect(ModelError.unexpectedFile(component: "asr", path: "x").exitCode == 5)
+        #expect(ModelError.loadFailed(component: "asr", reason: "x").exitCode == 6)
+    }
+
+    @Test func editsRoundTripWithStructKeys() throws {
+        let a = SpeakerKey(source: .systemAudio, slot: 1)
+        let b = SpeakerKey(source: .systemAudio, slot: 2)
+        let edits = MeetingEdits(textOverrides: ["s1": "hi"], speakerNames: [a: "Ana"], speakerMerges: [b: a], segmentSpeaker: ["s2": b])
+        let data = try JSONEncoder().encode(edits)
+        let back = try JSONDecoder().decode(MeetingEdits.self, from: data)
+        #expect(back == edits)
+    }
+
+    @Test func attributionRoundTrip() throws {
+        let values: [Attribution] = [
+            .speaker(SpeakerKey(source: .microphone, slot: 1)),
+            .overlap([SpeakerKey(source: .systemAudio, slot: 1), SpeakerKey(source: .systemAudio, slot: 3)]),
+            .unknown(.systemAudio),
+        ]
+        let back = try JSONDecoder().decode([Attribution].self, from: JSONEncoder().encode(values))
+        #expect(back == values)
+    }
+}
