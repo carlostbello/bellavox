@@ -1,0 +1,209 @@
+import Foundation
+
+// MARK: - Settings and history
+
+public struct AppSettings: Sendable, Codable, Equatable {
+    public static let schemaVersion = 1
+    public var hotkey: HotkeyConfiguration
+    public var appleIntelligenceCleanup: Bool
+    public var retainDictationAudio: Bool
+    public var historyRetentionDays: Int
+    public var meetingRetentionDays: Int
+    public var pasteSettleMilliseconds: Int
+    public var restoreClipboard: Bool
+    public init(hotkey: HotkeyConfiguration = HotkeyConfiguration(), appleIntelligenceCleanup: Bool = false, retainDictationAudio: Bool = false, historyRetentionDays: Int = 30, meetingRetentionDays: Int = 90, pasteSettleMilliseconds: Int = 180, restoreClipboard: Bool = true) {
+        self.hotkey = hotkey
+        self.appleIntelligenceCleanup = appleIntelligenceCleanup
+        self.retainDictationAudio = retainDictationAudio
+        self.historyRetentionDays = historyRetentionDays
+        self.meetingRetentionDays = meetingRetentionDays
+        self.pasteSettleMilliseconds = pasteSettleMilliseconds
+        self.restoreClipboard = restoreClipboard
+    }
+}
+
+public struct DictationEntry: Sendable, Codable, Equatable, Identifiable {
+    public let id: UUID
+    public let createdAt: Date
+    public let rawText: String
+    public let finalText: String
+    public let cleanupApplied: Bool
+    public let outcome: String
+    public let durationSeconds: Double
+    public init(id: UUID = UUID(), createdAt: Date = Date(), rawText: String, finalText: String, cleanupApplied: Bool, outcome: String, durationSeconds: Double) {
+        self.id = id
+        self.createdAt = createdAt
+        self.rawText = rawText
+        self.finalText = finalText
+        self.cleanupApplied = cleanupApplied
+        self.outcome = outcome
+        self.durationSeconds = durationSeconds
+    }
+}
+
+public protocol SettingsStoring: Sendable {
+    func loadSettings() async -> AppSettings
+    func saveSettings(_ settings: AppSettings) async throws
+    func loadDictionary() async -> [DictionaryEntry]
+    func saveDictionary(_ entries: [DictionaryEntry]) async throws
+}
+
+public protocol HistoryStoring: Sendable {
+    func append(_ entry: DictationEntry) async throws
+    func last() async throws -> DictationEntry?
+    func recent(limit: Int) async throws -> [DictationEntry]
+    func delete(_ id: UUID) async throws
+    func purge(olderThan: Date) async throws
+    func deleteAll() async throws
+}
+
+// MARK: - Meetings
+
+public struct MeetingID: Hashable, Sendable, Codable, CustomStringConvertible {
+    public let raw: UUID
+    public init(_ raw: UUID = UUID()) { self.raw = raw }
+    public var description: String { raw.uuidString }
+}
+
+public struct MeetingHeader: Sendable, Codable, Equatable {
+    public static let schemaVersion = 1
+    public var id: MeetingID
+    public var title: String
+    public var createdAt: Date
+    /// Host time that maps to t = 0 for every track.
+    public var origin: HostTime
+    public var sources: [CaptureSourceID]
+    public var gaps: [CaptureSourceID: [TimelineGap]]
+    public var endedAt: Date?
+    public init(id: MeetingID = MeetingID(), title: String, createdAt: Date = Date(), origin: HostTime, sources: [CaptureSourceID], gaps: [CaptureSourceID: [TimelineGap]] = [:], endedAt: Date? = nil) {
+        self.id = id
+        self.title = title
+        self.createdAt = createdAt
+        self.origin = origin
+        self.sources = sources
+        self.gaps = gaps
+        self.endedAt = endedAt
+    }
+}
+
+/// Stable speaker key: model slot namespaced by source track, e.g. `systemAudio#2`.
+public struct SpeakerKey: Hashable, Sendable, Codable, CustomStringConvertible {
+    public let source: CaptureSourceID
+    public let slot: Int
+    public init(source: CaptureSourceID, slot: Int) {
+        self.source = source
+        self.slot = slot
+    }
+    public var description: String { "\(source.rawValue)#\(slot)" }
+}
+
+public enum Attribution: Sendable, Codable, Hashable {
+    case speaker(SpeakerKey)
+    case overlap([SpeakerKey])
+    case unknown(CaptureSourceID)
+}
+
+public struct TranscriptSegment: Sendable, Codable, Equatable, Identifiable {
+    /// Stable ID: derived deterministically from source + start sample so reprocessing can re-anchor edits.
+    public let id: String
+    public let source: CaptureSourceID
+    public let attribution: Attribution
+    /// Seconds from meeting origin.
+    public let start: Double
+    public let end: Double
+    public let text: String
+    public let words: [TimedWord]
+    public init(id: String, source: CaptureSourceID, attribution: Attribution, start: Double, end: Double, text: String, words: [TimedWord]) {
+        self.id = id
+        self.source = source
+        self.attribution = attribution
+        self.start = start
+        self.end = end
+        self.text = text
+        self.words = words
+    }
+}
+
+/// Immutable model output for one finalize run.
+public struct DerivedTranscript: Sendable, Codable, Equatable {
+    public static let schemaVersion = 1
+    public let runID: UUID
+    public let createdAt: Date
+    public let asrModel: ModelDescriptor
+    public let diarizerModel: ModelDescriptor?
+    public let segments: [TranscriptSegment]
+    /// Sources whose diarizer used every slot (possible merged speakers).
+    public let saturatedSources: [CaptureSourceID]
+    public init(runID: UUID = UUID(), createdAt: Date = Date(), asrModel: ModelDescriptor, diarizerModel: ModelDescriptor?, segments: [TranscriptSegment], saturatedSources: [CaptureSourceID]) {
+        self.runID = runID
+        self.createdAt = createdAt
+        self.asrModel = asrModel
+        self.diarizerModel = diarizerModel
+        self.segments = segments
+        self.saturatedSources = saturatedSources
+    }
+}
+
+/// User edits, stored separately from derived output and keyed by stable IDs.
+public struct MeetingEdits: Sendable, Codable, Equatable {
+    public static let schemaVersion = 1
+    public var textOverrides: [String: String]
+    public var speakerNames: [SpeakerKey: String]
+    /// Merged speaker -> canonical speaker.
+    public var speakerMerges: [SpeakerKey: SpeakerKey]
+    /// Segment id -> reassigned speaker.
+    public var segmentSpeaker: [String: SpeakerKey]
+    public init(textOverrides: [String: String] = [:], speakerNames: [SpeakerKey: String] = [:], speakerMerges: [SpeakerKey: SpeakerKey] = [:], segmentSpeaker: [String: SpeakerKey] = [:]) {
+        self.textOverrides = textOverrides
+        self.speakerNames = speakerNames
+        self.speakerMerges = speakerMerges
+        self.segmentSpeaker = segmentSpeaker
+    }
+}
+
+public struct MeetingDocument: Sendable, Equatable {
+    public let header: MeetingHeader
+    public let derived: DerivedTranscript?
+    public let edits: MeetingEdits
+    public let trackURLs: [CaptureSourceID: URL]
+    public init(header: MeetingHeader, derived: DerivedTranscript?, edits: MeetingEdits, trackURLs: [CaptureSourceID: URL]) {
+        self.header = header
+        self.derived = derived
+        self.edits = edits
+        self.trackURLs = trackURLs
+    }
+}
+
+public struct TrackSummary: Sendable, Codable, Equatable {
+    public let source: CaptureSourceID
+    public let sampleCount: Int64
+    public let gaps: [TimelineGap]
+    public init(source: CaptureSourceID, sampleCount: Int64, gaps: [TimelineGap]) {
+        self.source = source
+        self.sampleCount = sampleCount
+        self.gaps = gaps
+    }
+}
+
+/// Writes one canonical 16 kHz mono track. Samples are placed by host time relative to the
+/// meeting origin; a gap is zero-filled so track time stays equal to meeting time.
+public protocol TrackWriting: Sendable {
+    func append(_ chunk: PCMChunk) async throws
+    func mark(_ gap: TimelineGap) async throws
+    func close() async throws -> TrackSummary
+}
+
+public protocol MeetingStoring: Sendable {
+    func create(_ header: MeetingHeader) async throws
+    func updateHeader(_ header: MeetingHeader) async throws
+    func trackWriter(_ id: MeetingID, source: CaptureSourceID, origin: HostTime) async throws -> any TrackWriting
+    /// Reads a track as canonical samples (for finalize and playback).
+    func readTrack(_ id: MeetingID, source: CaptureSourceID) async throws -> [Float]
+    /// Writes derived output to a new run directory then atomically switches `current`.
+    func publishDerived(_ transcript: DerivedTranscript, for id: MeetingID) async throws
+    func loadDocument(_ id: MeetingID) async throws -> MeetingDocument
+    func saveEdits(_ edits: MeetingEdits, for id: MeetingID) async throws
+    func list() async throws -> [MeetingHeader]
+    func delete(_ id: MeetingID) async throws
+    func purge(olderThan: Date) async throws
+}

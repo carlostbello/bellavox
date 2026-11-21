@@ -1,0 +1,79 @@
+// swift-tools-version: 6.2
+// Local Voice: zero package dependencies by policy. See docs/implementation-plan.md §6.
+// Scripts/check-deps.sh fails the build record if `dependencies:` is ever non-empty.
+
+import PackageDescription
+
+// Swift 6 language mode (complete strict concurrency) is the default for tools 6.x.
+let strict: [SwiftSetting] = []
+
+let package = Package(
+    name: "LocalVoice",
+    platforms: [.macOS(.v26)],
+    products: [
+        .executable(name: "LocalVoice", targets: ["LocalVoice"]),
+        .executable(name: "lvtool", targets: ["lvtool"]),
+    ],
+    dependencies: [],
+    targets: [
+        // Contract (lead-owned, frozen at M0)
+        .target(name: "LVCore", swiftSettings: strict),
+        .target(name: "LVTestSupport", dependencies: ["LVCore"], swiftSettings: strict),
+
+        // Agent A: foundation and release
+        .target(name: "LVModelAssets", dependencies: ["LVCore"], swiftSettings: strict),
+        .target(name: "LVStorage", dependencies: ["LVCore"], swiftSettings: strict),
+
+        // Agent B: inference
+        .target(name: "LVDSP", dependencies: ["LVCore"], swiftSettings: strict),
+        .target(name: "LVInference", dependencies: ["LVCore"], swiftSettings: strict),
+        .target(name: "LVParakeet", dependencies: ["LVCore", "LVDSP"], swiftSettings: strict),
+        .target(name: "LVDiarization", dependencies: ["LVCore", "LVDSP"], swiftSettings: strict),
+
+        // Agent C: system I/O
+        .target(name: "LVCapture", dependencies: ["LVCore"], swiftSettings: strict),
+        .target(name: "LVInput", dependencies: ["LVCore"], swiftSettings: strict),
+        .target(name: "LVDelivery", dependencies: ["LVCore"], swiftSettings: strict),
+
+        // Agent D: product
+        .target(name: "LVText", dependencies: ["LVCore"], swiftSettings: strict),
+        .target(name: "LVCleanup", dependencies: ["LVCore", "LVText"], swiftSettings: strict),
+        .target(name: "LVDictation", dependencies: ["LVCore", "LVText"], swiftSettings: strict),
+        .target(name: "LVMeetings", dependencies: ["LVCore", "LVText"], swiftSettings: strict),
+        .executableTarget(
+            name: "LocalVoice",
+            dependencies: [
+                "LVCore", "LVModelAssets", "LVStorage", "LVDSP", "LVInference", "LVParakeet",
+                "LVDiarization", "LVCapture", "LVInput", "LVDelivery", "LVText", "LVCleanup",
+                "LVDictation", "LVMeetings",
+            ],
+            swiftSettings: strict
+        ),
+
+        // Verification CLI (never shipped in the .app)
+        .executableTarget(
+            name: "lvtool",
+            dependencies: [
+                "LVCore", "LVModelAssets", "LVDSP", "LVInference", "LVParakeet", "LVDiarization",
+                "LVText",
+            ],
+            swiftSettings: strict
+        ),
+
+        // Tests (Swift Testing). Integration suites self-skip unless LV_MODELS_DIR is set.
+        .testTarget(name: "LVCoreTests", dependencies: ["LVCore"]),
+        .testTarget(name: "LVModelAssetsTests", dependencies: ["LVModelAssets", "LVTestSupport"]),
+        .testTarget(name: "LVStorageTests", dependencies: ["LVStorage", "LVTestSupport"]),
+        .testTarget(name: "LVDSPTests", dependencies: ["LVDSP"]),
+        .testTarget(name: "LVInferenceTests", dependencies: ["LVInference", "LVTestSupport"]),
+        .testTarget(name: "LVParakeetTests", dependencies: ["LVParakeet", "LVModelAssets", "LVTestSupport"]),
+        .testTarget(name: "LVDiarizationTests", dependencies: ["LVDiarization", "LVModelAssets", "LVTestSupport"]),
+        .testTarget(name: "LVCaptureTests", dependencies: ["LVCapture", "LVTestSupport"]),
+        .testTarget(name: "LVInputTests", dependencies: ["LVInput", "LVTestSupport"]),
+        .testTarget(name: "LVDeliveryTests", dependencies: ["LVDelivery", "LVTestSupport"]),
+        .testTarget(name: "LVTextTests", dependencies: ["LVText"]),
+        .testTarget(name: "LVCleanupTests", dependencies: ["LVCleanup", "LVTestSupport"]),
+        .testTarget(name: "LVDictationTests", dependencies: ["LVDictation", "LVTestSupport"]),
+        .testTarget(name: "LVMeetingsTests", dependencies: ["LVMeetings", "LVTestSupport"]),
+    ]
+)

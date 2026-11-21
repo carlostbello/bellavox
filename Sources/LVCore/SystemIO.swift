@@ -1,0 +1,132 @@
+import Foundation
+
+// MARK: - Capture
+
+/// Dictation microphone capture with pre-roll, mute excision and cancellation.
+public protocol DictationRecording: Sendable {
+    /// Start the input device and keep a rolling pre-roll ring. Requires microphone permission.
+    func prewarm() async throws
+    /// Release the input device when idle (privacy indicator off).
+    func idle() async
+    func begin(_ job: JobID, pressedAt: HostTime) async throws
+    /// Muted samples between `at(true)` and `at(false)` are dropped before any consumer.
+    func setMuted(_ muted: Bool, at: HostTime, job: JobID) async
+    /// Returns post-excision canonical audio for `[pressedAt - preRoll, releasedAt + tail]`.
+    func finish(_ job: JobID, releasedAt: HostTime) async throws -> AudioSpan
+    /// Discards all audio for the job. Never retained.
+    func cancel(_ job: JobID) async
+    /// Latest post-excision RMS (0...1) for the HUD meter. Cheap, lock-free read.
+    func currentLevel() -> Float
+}
+
+/// Meeting capture: independent microphone and system-audio tracks on one host-time timeline.
+public protocol MeetingCapturing: Sendable {
+    /// Starts the requested sources. A source that fails to start yields `.failed` on the stream
+    /// and the other source continues (e.g. mic-only when system audio permission is denied).
+    func start(sources: Set<CaptureSourceID>) async throws -> AsyncStream<SourcedCaptureEvent>
+    func stop() async
+}
+
+// MARK: - Input
+
+public enum DictationMode: String, Sendable, Codable, Equatable {
+    case pushToTalk
+    case handsFree
+}
+
+/// High-level intents produced by the hotkey state machine (LVInput) for the dictation coordinator.
+public enum DictationIntent: Sendable, Equatable {
+    /// Trigger pressed in idle: start capturing now (target identity is captured at this moment).
+    case start(at: HostTime)
+    /// Trigger released quickly: keep recording in hands-free mode until the next press.
+    case continueHandsFree
+    /// Finish capture and transcribe.
+    case stop(at: HostTime)
+    /// Cancel: discard audio, never paste. `discard` is true for accidental blips.
+    case cancel(at: HostTime, discard: Bool)
+    /// Hold-Space mute boundary (hands-free only).
+    case mute(Bool, at: HostTime)
+}
+
+public struct HotkeyConfiguration: Sendable, Codable, Equatable {
+    public enum Trigger: String, Sendable, Codable, CaseIterable {
+        case rightOption, rightCommand, function, leftControlOption
+    }
+    public var trigger: Trigger
+    public var holdThresholdSeconds: Double
+    public var tapTogglesHandsFree: Bool
+    public var holdSpaceToMute: Bool
+    public var escapeCancels: Bool
+    public init(trigger: Trigger = .rightOption, holdThresholdSeconds: Double = 0.25, tapTogglesHandsFree: Bool = true, holdSpaceToMute: Bool = true, escapeCancels: Bool = true) {
+        self.trigger = trigger
+        self.holdThresholdSeconds = holdThresholdSeconds
+        self.tapTogglesHandsFree = tapTogglesHandsFree
+        self.holdSpaceToMute = holdSpaceToMute
+        self.escapeCancels = escapeCancels
+    }
+}
+
+public protocol HotkeyMonitoring: Sendable {
+    /// Installs the event tap. Throws if Accessibility is not granted.
+    func start(_ configuration: HotkeyConfiguration) throws -> AsyncStream<DictationIntent>
+    func update(_ configuration: HotkeyConfiguration)
+    /// The coordinator tells the monitor when a session ends for reasons other than a key
+    /// (error, max length), so the state machine returns to idle.
+    func sessionEnded()
+    func stop()
+}
+
+// MARK: - Delivery
+
+public struct DeliveryTarget: Sendable, Equatable {
+    public let pid: Int32
+    public let bundleID: String?
+    public let launchDate: Date?
+    public init(pid: Int32, bundleID: String?, launchDate: Date?) {
+        self.pid = pid
+        self.bundleID = bundleID
+        self.launchDate = launchDate
+    }
+}
+
+public enum DeliveryHoldReason: String, Sendable, Codable, Equatable {
+    case focusChanged
+    case targetGone
+    case secureInput
+    case notEditable
+    case noAccessibility
+    case clipboardContended
+    case emptyText
+}
+
+public enum DeliveryOutcome: Sendable, Equatable {
+    case pasted
+    case held(DeliveryHoldReason)
+    case cancelled
+}
+
+public protocol DeliveryTargetProbing: Sendable {
+    @MainActor func currentTarget() -> DeliveryTarget?
+}
+
+public protocol TextDelivering: Sendable {
+    /// Guarded paste. `isCurrent` is re-checked immediately before the paste keystroke.
+    func deliver(_ text: String, job: JobID, to target: DeliveryTarget, isCurrent: @escaping @Sendable () async -> Bool) async -> DeliveryOutcome
+    /// Explicit user action: copy without transient markers.
+    func copyForRecovery(_ text: String) async
+    /// Explicit user action: paste into the current frontmost app after the same safety gates.
+    func pasteLast(_ text: String) async -> DeliveryOutcome
+}
+
+// MARK: - Permissions
+
+public enum PermissionState: String, Sendable, Equatable {
+    case granted, denied, notDetermined, unknown
+}
+
+public protocol PermissionChecking: Sendable {
+    func microphone() async -> PermissionState
+    func requestMicrophone() async -> PermissionState
+    func accessibility() -> PermissionState
+    func promptAccessibility()
+}
