@@ -156,6 +156,9 @@ sw_vers; uname -m; swift --version; git rev-parse HEAD
 Scripts/check-deps.sh                              # swift package show-dependencies must list nothing
 swift build -c debug -Xswiftc -warnings-as-errors  # tier 0
 swift test --parallel                              # tier 0: no mic, TCC or models
+# Command Line Tools only (no Xcode): SwiftPM does not find the Testing macro plugin; add
+#   -Xswiftc -plugin-path -Xswiftc /Library/Developer/CommandLineTools/usr/lib/swift/host/plugins/testing
+# (SwiftUI's @State macro plugin ships only with Xcode, so the app uses LocalVoice/ViewState.swift.)
 
 # tier 1: real models, networking disabled, assets preprovisioned
 export LV_MODELS_DIR="$HOME/Library/Application Support/LocalVoice/Models"
@@ -184,12 +187,22 @@ Tiers: **0** headless `swift test`; **1** real Core ML with provisioned weights;
 
 ## 8. Verification status
 
-There is no approved isolated Apple Silicon runner in this environment, and repository policy forbids native builds or tests on the host without an explicit exception. Until one is available:
+Tier 0 ran natively on 2026-11-21 on the user's development Mac (explicit exception granted by the user: Swift may run on this machine), macOS 27.0.1 (26A434), arm64, Apple Swift 6.4 (swiftlang-6.4.0.34.1), Command Line Tools 27.0 SDK, no Xcode:
 
-- The code is a **review candidate, not a tested build**. It has never been compiled.
-- Every exit criterion in §5 is pending.
-- The Neon review covers code, design and supply chain, not runtime behaviour.
+| Check | Result |
+| --- | --- |
+| `Scripts/check-deps.sh` | OK: zero package dependencies |
+| `swift build` debug and `-c release`, `-Xswiftc -warnings-as-errors` | clean (only CLT `ld: warning: search path ... not found` environment noise) |
+| `swift test --parallel` (plus the plugin path above) | 352 tests in 14 binaries pass; repeated 4 times, no flakes |
+| `Scripts/make-app.sh release --adhoc` | bundle has exactly Info.plist, one Mach-O, manifest, notices; ad-hoc signed |
+| `codesign --verify --strict`; entitlements | valid; only `com.apple.security.device.audio-input` |
+| `Scripts/check-linkage.sh build/LocalVoice.app` | OK: only /System/Library and /usr/lib |
+| `Scripts/check-no-network.sh` | OK |
+| `lvtool` with no models | `assets verify` and `transcribe` exit 3; unknown command exits 64 |
 
+The first build needed five compiler-driven fixes (commit `73e357d`); see its message.
+
+Not yet run: tier 1 (no weights are provisioned on this machine), tier 2 (GUI, TCC grants, paste into real apps), tier 3 (timing, real devices, Apple Intelligence available path). The app was built but not launched or installed. Fakes in the tier 0 suites are not evidence for Core ML, Metal, AppKit or Core Audio behaviour.
 
 ### 8.1 Open questions needing a runner (from the implementation agents)
 

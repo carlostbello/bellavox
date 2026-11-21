@@ -2,7 +2,7 @@
 
 Local-first dictation and meeting transcription for Apple Silicon Macs. The app is written in Swift. Native inference, where needed, sits behind a small boundary. The deployment target is one signed app with no separately installed runtime; model weights are approved and provisioned independently.
 
-This repository contains the design, the agreed [implementation plan](docs/implementation-plan.md) and a Swift-only candidate implementation (one SwiftPM package, no package dependencies). **The code has not yet been compiled or run**: native builds and tests require an approved isolated Apple Silicon runner, which was not available. Model weights are never committed; they are provisioned and verified against [`Support/ModelManifest.json`](Support/ModelManifest.json).
+This repository contains the design, the agreed [implementation plan](docs/implementation-plan.md) and a Swift-only candidate implementation (one SwiftPM package, no package dependencies). **Status:** it builds (debug and release, `-warnings-as-errors`) and all 352 headless tests pass on macOS 27 / Swift 6.4 with the Command Line Tools; the ad-hoc-signed bundle passes the codesign, linkage and no-network gates. Nothing that needs model weights, TCC grants or real devices has run yet (see [§8](docs/implementation-plan.md#8-verification-status)). With only the Command Line Tools installed, `swift test` needs `-Xswiftc -plugin-path -Xswiftc /Library/Developer/CommandLineTools/usr/lib/swift/host/plugins/testing`. Model weights are never committed; they are provisioned and verified against [`Support/ModelManifest.json`](Support/ModelManifest.json).
 
 ## Documentation
 
