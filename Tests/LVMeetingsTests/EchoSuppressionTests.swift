@@ -92,7 +92,8 @@ enum BleedMeeting {
     }
 }
 
-/// Capture double that supports mid-meeting mute.
+/// Capture double that supports mid-meeting mute (and zeroes nothing itself: tests check that
+/// the session does not zero-fill on its behalf).
 actor MutableScriptedCapture: MeetingCapturing, MeetingMicrophoneMuting {
     private var continuation: AsyncStream<SourcedCaptureEvent>.Continuation?
     private(set) var muteCalls: [Bool] = []
@@ -101,6 +102,7 @@ actor MutableScriptedCapture: MeetingCapturing, MeetingMicrophoneMuting {
         self.continuation = continuation
         return stream
     }
+    func send(_ event: SourcedCaptureEvent) { continuation?.yield(event) }
     func stop() async {
         continuation?.finish()
         continuation = nil
@@ -109,45 +111,67 @@ actor MutableScriptedCapture: MeetingCapturing, MeetingMicrophoneMuting {
 }
 
 @Suite struct MeetingSessionMuteTests {
-    @Test func forwardsMuteToCapableCapture() async throws {
+    @Test func forwardsMuteToCapableCaptureAndAwaitsIt() async throws {
         let capture = MutableScriptedCapture()
         let session = MeetingSession(store: MemoryMeetingStore(), capture: capture, clock: ManualClock())
-        #expect(await session.setMicMuted(true) == false) // not recording yet
+        #expect(await session.setMicrophoneMuted(true) == false) // not recording yet
+        #expect(await capture.muteCalls.isEmpty)
         try await session.start(title: "Sync")
-        #expect(await session.setMicMuted(true))
+        #expect(await session.setMicrophoneMuted(true))
+        // Awaited, not fired-and-forgotten: the capture has switched before the call returns.
+        #expect(await capture.muteCalls == [true])
         #expect(await session.micMuted)
-        #expect(await session.setMicMuted(false))
+        #expect(await session.setMicrophoneMuted(false) == false)
         #expect(await capture.muteCalls == [true, false])
+        #expect(await session.micMuted == false)
         _ = try await session.stop()
-        #expect(await session.setMicMuted(true) == false)
+        #expect(await session.setMicrophoneMuted(true) == false)
+        #expect(await capture.muteCalls == [true, false])
+    }
+
+    @Test func captureThatMutesItselfIsNotZeroFilledTwice() async throws {
+        let origin = MeetingFixtures.origin
+        let store = MemoryMeetingStore()
+        let capture = MutableScriptedCapture()
+        let session = MeetingSession(store: store, capture: capture, clock: ManualClock(start: origin))
+        try await session.start(title: "Sync", sources: [.microphone])
+        #expect(await session.setMicrophoneMuted(true))
+        // This double does not zero samples, so anything non-zero proves the session left the
+        // chunk to the capture's own (sample-accurate) gate.
+        let tone = Signals.sine(frequency: 220, seconds: 0.1)
+        await capture.send(SourcedCaptureEvent(source: .microphone, event: .audio(PCMChunk(samples: tone, start: origin))))
+        _ = try await session.stop()
+        let writer = try #require(await store.writers[.microphone])
+        #expect(await writer.chunks.first?.samples == tone)
     }
 
     @Test func mutedMicDoesNotTriggerTheSilenceWarning() async throws {
         let clock = ManualClock()
         let session = MeetingSession(store: MemoryMeetingStore(), capture: MutableScriptedCapture(), clock: clock)
         try await session.start(title: "Sync", sources: [.microphone])
-        #expect(await session.setMicMuted(true))
+        #expect(await session.setMicrophoneMuted(true))
         clock.advance(seconds: 60)
         let muted = await session.sourceLevels()
         #expect(muted.first?.silentSeconds == 0)
         #expect(muted.first?.looksDigitallySilent == false)
-        #expect(await session.setMicMuted(false))
+        #expect(await session.setMicrophoneMuted(false) == false)
         clock.advance(seconds: 5)
         let unmuted = await session.sourceLevels()
         #expect(unmuted.first.map { abs($0.silentSeconds - 5) < 0.01 } == true)
         _ = try await session.stop()
     }
 
-    @Test func captureWithoutMuteOrMicSourceReportsUnsupported() async throws {
+    @Test func plainCaptureIsMutedBySessionButSystemOnlyMeetingCannotMute() async throws {
+        // No capture-level mute: the session zero-fills instead (see MeetingMicMuteTests).
         let plain = MeetingSession(store: MemoryMeetingStore(), capture: ScriptedMeetingCapture(events: []), clock: ManualClock())
         try await plain.start(title: "Sync")
-        #expect(await plain.setMicMuted(true) == false)
+        #expect(await plain.setMicrophoneMuted(true))
         _ = try await plain.stop()
 
         let capture = MutableScriptedCapture()
         let systemOnly = MeetingSession(store: MemoryMeetingStore(), capture: capture, clock: ManualClock())
         try await systemOnly.start(title: "Sync", sources: [.systemAudio])
-        #expect(await systemOnly.setMicMuted(true) == false)
+        #expect(await systemOnly.setMicrophoneMuted(true) == false)
         #expect(await capture.muteCalls.isEmpty)
         _ = try await systemOnly.stop()
     }

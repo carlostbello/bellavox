@@ -43,9 +43,19 @@ actor MemoryMeetingStore: MeetingStoring {
         writers[source] = writer
         return writer
     }
+    /// Whole-track reads and windowed reads, for memory-behaviour assertions.
+    private(set) var fullReads = 0
+    private(set) var rangedReads: [Range<Int>] = []
     func readTrack(_ id: MeetingID, source: CaptureSourceID) async throws -> [Float] {
         guard let samples = tracks[id]?[source] else { throw StorageError.notFound("track") }
+        fullReads += 1
         return samples
+    }
+    func readTrack(_ id: MeetingID, source: CaptureSourceID, frames: Range<Int>) async throws -> [Float] {
+        guard let samples = tracks[id]?[source] else { throw StorageError.notFound("track") }
+        rangedReads.append(frames)
+        let lower = min(max(0, frames.lowerBound), samples.count)
+        return Array(samples[lower..<min(max(lower, frames.upperBound), samples.count)])
     }
     func publishDerived(_ transcript: DerivedTranscript, for id: MeetingID) async throws {
         derived[id] = transcript
@@ -95,15 +105,21 @@ actor ScriptedMeetingCapture: MeetingCapturing {
     }
 }
 
-/// Scheduler whose diarizer is not provisioned.
+/// Scheduler whose diarizer fails with `diarizerError` (default: not provisioned).
 actor MissingDiarizerScheduler: InferenceScheduling {
+    let diarizerError: ModelError
     private(set) var transcribeCalls = 0
+    private(set) var diarizeCalls = 0
+    init(diarizerError: ModelError = .missingFile(component: "sortformer-v2", path: "SortformerNvidiaHigh_v2.mlmodelc/coremldata.bin")) {
+        self.diarizerError = diarizerError
+    }
     func transcribe(_ audio: AudioSpan, job: JobID, priority: InferencePriority, options: ASROptions) async throws -> ASRResult {
         transcribeCalls += 1
         return ASRResult(text: "hello", words: [TimedWord(text: "hello", start: 0, end: 0.4, confidence: 0.9)], meanConfidence: 0.9)
     }
     func diarize(_ audio: AudioSpan, job: JobID, options: DiarizationOptions, progress: @escaping @Sendable (Double) -> Void) async throws -> DiarizationResult {
-        throw ModelError.missingFile(component: "sortformer-v2", path: "SortformerNvidiaHigh_v2.mlmodelc/coremldata.bin")
+        diarizeCalls += 1
+        throw diarizerError
     }
     func cancel(_ job: JobID) async {}
     func prewarm(_ kinds: Set<ModelKind>) async {}

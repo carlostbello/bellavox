@@ -69,6 +69,14 @@ public actor FileMeetingStore: MeetingStoring {
         return try CAFFormat.decode(data)
     }
 
+    public func readTrack(_ id: MeetingID, source: CaptureSourceID, frames: Range<Int>) async throws -> [Float] {
+        let url = paths.trackFile(id, source: source)
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            throw StorageError.notFound("track \(source.rawValue)")
+        }
+        return try CAFTrackReader(url: url).read(frames: frames)
+    }
+
     // MARK: - Derived output
 
     public func publishDerived(_ transcript: DerivedTranscript, for id: MeetingID) async throws {

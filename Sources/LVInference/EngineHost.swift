@@ -41,6 +41,21 @@ final class EngineHost {
         if kinds.contains(.diarizer) { _ = try? loadedDiarizer() }
     }
 
+    /// Whether a diarizer engine is currently resident (worker thread only).
+    var isDiarizerLoaded: Bool { diarizer?.isLoaded == true }
+
+    /// Releases the diarizer (Sortformer weights are large and only meetings need them); the
+    /// next diarization reloads it through the factory. Returns whether one was resident.
+    @discardableResult
+    func unloadDiarizer() -> Bool {
+        guard let engine = diarizer else { return false }
+        engine.unload()
+        diarizer = nil
+        LVLog.inference.info("diarizer engine unloaded")
+        if asr == nil { status.publish(.cold) }
+        return true
+    }
+
     func unloadAll() {
         asr?.unload()
         diarizer?.unload()

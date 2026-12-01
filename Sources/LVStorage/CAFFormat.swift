@@ -61,7 +61,11 @@ public enum CAFFormat {
         return d
     }
 
-    public static func parse(_ data: Data) throws -> Info {
+    /// Parses a track header. `data` may be just a prefix of the file (enough to contain the
+    /// `data` chunk header) when `totalLength` gives the full file size; frame counts are then
+    /// computed against the file, not the prefix.
+    public static func parse(_ data: Data, totalLength: Int? = nil) throws -> Info {
+        let fileLength = max(data.count, totalLength ?? data.count)
         guard data.count >= 8, readTag(data, 0) == "caff" else { throw StorageError.corrupt("not a CAF file") }
         var offset = 8
         var sampleRate: Double?
@@ -85,8 +89,8 @@ public enum CAFFormat {
                 guard let rate = sampleRate else { throw StorageError.corrupt("data before desc") }
                 guard channels == 1, bits == 16 else { throw StorageError.corrupt("unsupported sample layout") }
                 let samplesStart = body + 4
-                guard samplesStart <= data.count else { throw StorageError.corrupt("short data chunk") }
-                let available = Int64(data.count - samplesStart)
+                guard samplesStart <= fileLength else { throw StorageError.corrupt("short data chunk") }
+                let available = Int64(fileLength - samplesStart)
                 let openEnded = rawSize < 0
                 let bytes = openEnded ? available : min(available, max(0, rawSize - 4))
                 return Info(sampleRate: rate, channels: channels, bitsPerChannel: bits, littleEndian: littleEndian,
@@ -105,12 +109,17 @@ public enum CAFFormat {
     public static func decode(_ data: Data, expectedSampleRate: Double = CanonicalAudio.sampleRate) throws -> [Float] {
         let info = try parse(data)
         guard info.sampleRate == expectedSampleRate else { throw StorageError.corrupt("unexpected sample rate") }
-        let count = Int(info.frameCount)
+        return decodeSamples(data, byteOffset: info.dataOffset, count: Int(info.frameCount), littleEndian: info.littleEndian)
+    }
+
+    /// Decodes `count` 16-bit samples starting at `byteOffset` of `data` to Float32 in `[-1, 1)`.
+    public static func decodeSamples(_ data: Data, byteOffset: Int = 0, count: Int, littleEndian: Bool) -> [Float] {
+        let count = max(0, min(count, (data.count - byteOffset) / bytesPerFrame))
         var out = [Float](repeating: 0, count: count)
         data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
             for i in 0..<count {
-                let v = raw.loadUnaligned(fromByteOffset: info.dataOffset + i * bytesPerFrame, as: UInt16.self)
-                let host = info.littleEndian ? UInt16(littleEndian: v) : UInt16(bigEndian: v)
+                let v = raw.loadUnaligned(fromByteOffset: byteOffset + i * bytesPerFrame, as: UInt16.self)
+                let host = littleEndian ? UInt16(littleEndian: v) : UInt16(bigEndian: v)
                 out[i] = Float(Int16(bitPattern: host)) / 32768
             }
         }

@@ -131,3 +131,86 @@ public actor CAFTrackWriter: TrackWriting {
         return TrackSummary(source: source, sampleCount: cursor, gaps: gaps)
     }
 }
+
+/// Windowed reader for a canonical track: parses only the header, then decodes just the frames
+/// asked for, so finalizing a multi-hour meeting never needs the whole track as Float32 at once
+/// (a 2 h track is ~230 MB on disk but ~460 MB decoded).
+///
+/// Reads go through a `FileHandle` (not a memory map), so a file truncated underneath the reader
+/// yields a short read instead of a crash. The frame count is fixed when the reader is opened;
+/// open a new reader to see samples appended later. Not thread-safe; confine to one task.
+public final class CAFTrackReader {
+    /// Bytes read up front to locate the `data` chunk (our own header is 68 bytes).
+    static let headerProbeBytes = 64 * 1024
+
+    public let url: URL
+    public let info: CAFFormat.Info
+    private let handle: FileHandle
+
+    public init(url: URL, expectedSampleRate: Double = CanonicalAudio.sampleRate) throws {
+        self.url = url
+        let handle: FileHandle
+        do {
+            handle = try FileHandle(forReadingFrom: url)
+        } catch {
+            throw StorageError.ioFailure("track not readable")
+        }
+        do {
+            let length = try handle.seekToEnd()
+            try handle.seek(toOffset: 0)
+            let prefix = try handle.read(upToCount: Self.headerProbeBytes) ?? Data()
+            let info = try CAFFormat.parse(prefix, totalLength: Int(clamping: length))
+            guard info.sampleRate == expectedSampleRate else { throw StorageError.corrupt("unexpected sample rate") }
+            self.info = info
+        } catch let error as StorageError {
+            try? handle.close()
+            throw error
+        } catch {
+            try? handle.close()
+            throw StorageError.ioFailure("track not readable")
+        }
+        self.handle = handle
+    }
+
+    deinit {
+        try? handle.close()
+    }
+
+    /// Whole frames in the track.
+    public var frameCount: Int64 { info.frameCount }
+
+    /// Decodes up to `count` frames starting at `startFrame`, clamped to the track (an
+    /// out-of-range start returns an empty array).
+    public func readRange(startFrame: Int64, count: Int) throws -> [Float] {
+        let start = max(0, startFrame)
+        guard count > 0, start < info.frameCount else { return [] }
+        let frames = Int(min(Int64(count), info.frameCount - start))
+        let offset = UInt64(info.dataOffset) + UInt64(start) * UInt64(CAFFormat.bytesPerFrame)
+        let data: Data
+        do {
+            try handle.seek(toOffset: offset)
+            data = try handle.read(upToCount: frames * CAFFormat.bytesPerFrame) ?? Data()
+        } catch {
+            throw StorageError.ioFailure("track read failed")
+        }
+        return CAFFormat.decodeSamples(data, count: frames, littleEndian: info.littleEndian)
+    }
+
+    /// Decodes `frames` (a half-open frame range), clamped to the track.
+    public func read(frames: Range<Int>) throws -> [Float] {
+        try readRange(startFrame: Int64(frames.lowerBound), count: frames.count)
+    }
+
+    /// Calls `body` with consecutive windows of at most `windowFrames` frames (and each window's
+    /// first frame index), holding only one window in memory at a time.
+    public func forEachWindow(of windowFrames: Int, _ body: (_ startFrame: Int64, _ samples: [Float]) throws -> Void) throws {
+        let window = max(1, windowFrames)
+        var start: Int64 = 0
+        while start < info.frameCount {
+            let samples = try readRange(startFrame: start, count: window)
+            if samples.isEmpty { break }
+            try body(start, samples)
+            start += Int64(samples.count)
+        }
+    }
+}

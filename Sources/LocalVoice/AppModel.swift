@@ -1008,9 +1008,8 @@ final class AppModel {
     func finalizeMessage(for error: any Error) -> String {
         refreshModelStatus()
         if let modelError = error as? ModelError {
-            if diarizerStatus != .ready {
-                return "Speaker labels unavailable: diarizer not provisioned. The recording is kept; import the speaker model and finalize again."
-            }
+            // A missing diarizer no longer fails finalize (words are published unattributed), so
+            // a model error here is about the speech model first.
             if asrStatus != .ready {
                 return "Speech model not provisioned. The recording is kept; import the speech model and finalize again."
             }

@@ -181,7 +181,7 @@ struct MeetingEditorView: View {
     @ViewBuilder private var banners: some View {
         VStack(alignment: .leading, spacing: 6) {
             if model.diarizerStatus != .ready {
-                Banner(symbol: "person.2.slash", text: "Speaker labels unavailable: diarizer not provisioned. Recordings are kept; import the speaker model in Setup, then finalize.")
+                Banner(symbol: "person.2.slash", text: "Speaker labels unavailable: diarizer not provisioned. Transcripts are produced without speaker labels; import the speaker model in Setup, then finalize again to add them.")
             }
             if let error = finalizeState?.errorMessage {
                 Banner(symbol: "exclamationmark.triangle", text: error)

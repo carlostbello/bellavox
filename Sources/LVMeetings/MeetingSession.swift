@@ -85,9 +85,13 @@ public actor MeetingSession {
     private var peaks: [CaptureSourceID: Float] = [:]
     private var lastSignal: [CaptureSourceID: HostTime] = [:]
     private var levelOrigin: HostTime?
-    /// While true, microphone chunks are written as silence (the timeline keeps running, so the
-    /// tracks stay aligned). System audio is unaffected.
+    /// Whether the microphone is muted in the current recording (the timeline keeps running, so
+    /// the tracks stay aligned; system audio is unaffected). Muted samples are zeroed by the
+    /// capture when it conforms to `MeetingMicrophoneMuting` (sample-accurate, before any
+    /// consumer), otherwise by this session as chunks arrive. Never both.
     public private(set) var microphoneMuted = false
+    /// The capture's own mute capability, if any (resolved once at init).
+    private let captureMuting: (any MeetingMicrophoneMuting)?
     private var consumer: Task<Void, Never>?
     /// Set synchronously before `start`'s first suspension so overlapping starts and a stop in the
     /// middle of a start are rejected instead of interleaving (Neon review 3, #1).
@@ -101,6 +105,7 @@ public actor MeetingSession {
     public init(store: any MeetingStoring, capture: any MeetingCapturing, clock: any HostClock = SystemHostClock(), stopDrainTimeout: Duration = .seconds(3)) {
         self.store = store
         self.capture = capture
+        self.captureMuting = capture as? any MeetingMicrophoneMuting
         self.clock = clock
         self.stopDrainTimeout = stopDrainTimeout
     }
@@ -240,19 +245,28 @@ public actor MeetingSession {
         try await store.updateHeader(current)
     }
 
-    /// Mutes or unmutes the microphone track of the current recording. Returns the new state
-    /// (always false when nothing is recording).
+    /// Mutes or unmutes the microphone track of the current recording; the system-audio track
+    /// keeps recording either way. Returns the resulting mute state: false when nothing is
+    /// recording, when the meeting has no microphone source, or when a stop raced the change.
+    ///
+    /// A capture that conforms to `MeetingMicrophoneMuting` is awaited, so its sample-accurate
+    /// gate has switched before this returns; otherwise the session zero-fills microphone chunks
+    /// itself as they arrive. The two paths are exclusive, so audio is never muted twice.
     @discardableResult
-    public func setMicrophoneMuted(_ muted: Bool) -> Bool {
-        guard header != nil, state.isRecording else {
-            microphoneMuted = false
+    public func setMicrophoneMuted(_ muted: Bool) async -> Bool {
+        guard let current = header, state.isRecording, current.sources.contains(.microphone) else {
+            if header == nil { microphoneMuted = false }
             return false
         }
+        if let captureMuting {
+            await captureMuting.setMicMuted(muted)
+            // A stop (or a new meeting) may have run while we were suspended.
+            guard header?.id == current.id, state.isRecording else { return false }
+        }
+        // A deliberate mute is not "no audio": restart the silence clock on unmute so the level
+        // warning does not fire for time spent muted.
         if microphoneMuted && !muted { lastSignal[.microphone] = clock.now() }
         microphoneMuted = muted
-        if let muting = capture as? any MeetingMicrophoneMuting {
-            Task { await muting.setMicMuted(muted) }
-        }
         LVLog.meetings.info("meeting mic muted=\(muted, privacy: .public)")
         return muted
     }
@@ -265,7 +279,8 @@ public actor MeetingSession {
         switch sourced.event {
         case .audio(let incoming):
             let mutedMic = source == .microphone && microphoneMuted
-            let chunk = mutedMic
+            // Zero-fill only when the capture cannot mute itself (it already zeroed otherwise).
+            let chunk = mutedMic && captureMuting == nil
                 ? PCMChunk(samples: [Float](repeating: 0, count: incoming.samples.count), start: incoming.start)
                 : incoming
             var peak: Float = 0
@@ -297,22 +312,6 @@ public actor MeetingSession {
         case .failed(let error):
             fail(source, issue: .captureFailed(source, error))
         }
-    }
-
-    /// Mutes or unmutes the microphone mid-meeting when the capture supports it. Returns false
-    /// when not recording, when the meeting has no microphone source, or when the capture
-    /// cannot mute. The system-audio track keeps recording either way.
-    @discardableResult
-    public func setMicMuted(_ muted: Bool) async -> Bool {
-        guard let current = header, state.isRecording, current.sources.contains(.microphone),
-              let muting = capture as? any MeetingMicrophoneMuting
-        else { return false }
-        await muting.setMicMuted(muted)
-        // A deliberate mute is not "no audio": restart the silence clock on unmute so the
-        // level warning does not fire for time spent muted.
-        if microphoneMuted && !muted { lastSignal[.microphone] = clock.now() }
-        microphoneMuted = muted
-        return true
     }
 
     /// Whether the microphone was last set muted in this meeting.
