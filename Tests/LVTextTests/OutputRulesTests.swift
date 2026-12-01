@@ -68,7 +68,7 @@ import Testing
     @Test func aiCleanupAllowedOnlyForRewritableStyles() {
         for style in DictationStyle.allCases {
             let resolved = OutputRules.resolve(RuleContext(output: DictationOutputSettings(defaultStyle: style)))
-            #expect(resolved.allowsAICleanup == (style == .polished || style == .casual))
+            #expect(resolved.allowsAICleanup == (style == .polished))
         }
     }
 

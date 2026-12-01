@@ -48,10 +48,10 @@ public struct ResolvedOutput: Sendable, Equatable {
     /// The rule asked to skip optional model cleanup.
     public var skipAICleanup: Bool
 
-    /// Optional model cleanup may run: not skipped by the rule, and the style is one whose output
-    /// the model may rewrite (`.verbatim` and `.notes` output is kept as produced).
+    /// Optional model cleanup may run: not skipped by the rule, and the style is `.polished`
+    /// (`.casual`, `.notes`, and `.verbatim` output is shaped deterministically without model rewrite).
     public var allowsAICleanup: Bool {
-        !skipAICleanup && (style == .polished || style == .casual)
+        !skipAICleanup && style == .polished
     }
 }
 

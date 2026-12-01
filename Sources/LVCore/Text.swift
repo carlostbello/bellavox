@@ -192,18 +192,14 @@ public struct RuleContext: Sendable, Equatable {
     public var output: DictationOutputSettings
     /// Clipboard text for the clipboard phrase. Only fetched when the phrase was spoken.
     public var clipboardText: String?
+    /// Legacy opt-in toggle for `DeterministicRules` (default false; `DictationPipeline` reads `output.removeFillerWords`).
+    public var removeFillers: Bool
+    /// Legacy opt-in toggle for `DeterministicRules` (default false; `DictationPipeline` reads `output.spokenFormatting`).
+    public var spokenFormatting: Bool
 
     public var style: DictationStyle {
         get { output.defaultStyle }
         set { output.defaultStyle = newValue }
-    }
-    public var removeFillers: Bool {
-        get { output.removeFillerWords }
-        set { output.removeFillerWords = newValue }
-    }
-    public var spokenFormatting: Bool {
-        get { output.spokenFormatting }
-        set { output.spokenFormatting = newValue }
     }
 
     public init(
@@ -218,6 +214,8 @@ public struct RuleContext: Sendable, Equatable {
         self.targetDomain = targetDomain
         self.output = output
         self.clipboardText = clipboardText
+        self.removeFillers = false
+        self.spokenFormatting = false
     }
 
     public init(
@@ -236,6 +234,8 @@ public struct RuleContext: Sendable, Equatable {
             spokenFormatting: spokenFormatting
         )
         self.clipboardText = nil
+        self.removeFillers = removeFillers
+        self.spokenFormatting = spokenFormatting
     }
 }
 
