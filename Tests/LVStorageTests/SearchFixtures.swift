@@ -22,16 +22,24 @@ enum SearchFixtures {
     static let designID = MeetingID(UUID(uuidString: "22222222-2222-2222-2222-222222222222")!)
     static let historyID = UUID(uuidString: "33333333-3333-3333-3333-333333333333")!
 
-    static let budget = MeetingRecord(
+    /// Header carrying the canonical meeting intelligence (`LVCore.MeetingNotes` / `MeetingChapter`).
+    static let budgetHeader = MeetingHeader(
         id: budgetID,
         title: "Quarterly budget review",
         createdAt: date("2026-11-28T10:00:00Z"),
+        origin: HostTime(nanos: 1),
+        sources: [.microphone, .systemAudio],
         endedAt: date("2026-11-28T11:00:00Z"),
-        notes: "Action items: finalize the marketing spreadsheet.",
+        notes: MeetingNotes(title: "Quarterly budget review", summary: "Action items: finalize the marketing spreadsheet.",
+                            generatedAt: date("2026-11-28T11:01:00Z"), isProvisional: false),
         chapters: [
-            MeetingChapter(title: "Hiring", start: 600, end: 900, summary: "Discussed hiring two engineers"),
-            MeetingChapter(title: "Introductions", start: 0, end: 600),
-        ],
+            MeetingChapter(id: MeetingChapter.stableID(startSeconds: 600), title: "Hiring", startSeconds: 600, endSeconds: 900, summary: "Discussed hiring two engineers"),
+            MeetingChapter(id: MeetingChapter.stableID(startSeconds: 0), title: "Introductions", startSeconds: 0, endSeconds: 600),
+        ]
+    )
+
+    static let budget = MeetingRecord(
+        header: budgetHeader,
         segments: [
             .init(id: "microphone-0", start: 0, end: 5, speaker: "Ana", source: "microphone", text: "Welcome everyone to the quarterly review."),
             .init(id: "systemAudio-80000", start: 5, end: 12, speaker: "Speaker 2", source: "systemAudio", text: "We overspent on cloud infrastructure last month."),

@@ -11,8 +11,11 @@
 #
 # Environment: LV_VERSION (default 0.1.0), LV_BUILD (default: git commit count).
 #
-# Output bundle (exactly): Contents/{Info.plist, MacOS/LocalVoice,
+# Output bundle (exactly): Contents/{Info.plist, MacOS/{LocalVoice, lvtool},
 #   Resources/{ModelManifest.json, ThirdPartyNotices.md[, AppIcon.icns]}, _CodeSignature/}.
+# `lvtool` ships beside the app so users can run
+#   LocalVoice.app/Contents/MacOS/lvtool mcp | search ...
+# It is signed (hardened runtime, no entitlements) before the bundle is sealed.
 # No SwiftPM resource bundles are produced or copied (Bundle.module would break the seal).
 set -euo pipefail
 
@@ -57,13 +60,17 @@ fi
 
 if [ "$SKIP_BUILD" -eq 0 ]; then
     swift build -c "$CONFIG" --arch arm64 --product LocalVoice -Xswiftc -warnings-as-errors
+    swift build -c "$CONFIG" --arch arm64 --product lvtool -Xswiftc -warnings-as-errors
 fi
 BIN_DIR="$(swift build -c "$CONFIG" --arch arm64 --show-bin-path)"
 BINARY="$BIN_DIR/LocalVoice"
-if [ ! -f "$BINARY" ]; then
-    echo "error: $BINARY not found" >&2
-    exit 1
-fi
+TOOL="$BIN_DIR/lvtool"
+for f in "$BINARY" "$TOOL"; do
+    if [ ! -f "$f" ]; then
+        echo "error: $f not found" >&2
+        exit 1
+    fi
+done
 
 GIT_SHA="$(git rev-parse HEAD)"
 if [ -n "$(git status --porcelain)" ]; then GIT_SHA="$GIT_SHA-dirty"; fi
@@ -76,6 +83,8 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 
 cp "$BINARY" "$APP/Contents/MacOS/LocalVoice"
 chmod 0755 "$APP/Contents/MacOS/LocalVoice"
+cp "$TOOL" "$APP/Contents/MacOS/lvtool"
+chmod 0755 "$APP/Contents/MacOS/lvtool"
 cp Support/ModelManifest.json "$APP/Contents/Resources/ModelManifest.json"
 cp Support/ThirdPartyNotices.md "$APP/Contents/Resources/ThirdPartyNotices.md"
 if [ -f Support/AppIcon.icns ]; then
@@ -93,12 +102,18 @@ if grep -q '@[A-Z_]*@' "$APP/Contents/Info.plist"; then
     exit 1
 fi
 
-ARCHS="$(lipo -archs "$APP/Contents/MacOS/LocalVoice")"
-if [ "$ARCHS" != "arm64" ]; then
-    echo "error: expected arm64 only, found: $ARCHS" >&2
-    exit 1
-fi
+for exe in LocalVoice lvtool; do
+    ARCHS="$(lipo -archs "$APP/Contents/MacOS/$exe")"
+    if [ "$ARCHS" != "arm64" ]; then
+        echo "error: $exe: expected arm64 only, found: $ARCHS" >&2
+        exit 1
+    fi
+done
 
+# Nested code first: lvtool needs no entitlements (stdio MCP server and offline search).
+codesign --force --options runtime --timestamp=none \
+    --identifier app.localvoice.lvtool \
+    --sign "$IDENTITY" "$APP/Contents/MacOS/lvtool"
 codesign --force --options runtime --timestamp=none \
     --entitlements Support/LocalVoice.entitlements \
     --sign "$IDENTITY" "$APP"

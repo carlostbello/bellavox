@@ -1,4 +1,5 @@
 import LVCore
+import LVStorage
 import LVDictation
 import LVText
 import SwiftUI
@@ -48,9 +49,9 @@ struct DictationDetailView: View {
                 }
             }
             row("Duration", String(format: "%.1f s", entry.durationSeconds))
-            row("Words", "\(DictationStats.words(entry))")
-            if let wpm = DictationStats.wpm(entry) { row("Speed", "\(wpm) wpm") }
-            row("Outcome", DictationStats.outcomeText(entry.outcome))
+            row("Words", "\(DictationEntryFormat.words(entry))")
+            if let wpm = DictationEntryFormat.wpm(entry) { row("Speed", "\(wpm) wpm") }
+            row("Outcome", DictationEntryFormat.outcomeText(entry.outcome))
             row("Cleanup", entry.cleanupApplied ? "Apple Intelligence" : "Text rules only")
         }
         .font(.caption)
@@ -94,36 +95,14 @@ struct DiffText: View {
 }
 
 /// Derived numbers for history rows and the stats strip.
-enum DictationStats {
-    static func words(_ entry: DictationEntry) -> Int { WordDiff.wordCount(entry.finalText) }
+/// Per-entry display values. Aggregates come from `LVStorage.HistoryStats`, which uses the same
+/// word count, so row counts always add up to the totals.
+enum DictationEntryFormat {
+    static func words(_ entry: DictationEntry) -> Int { HistoryStats.wordCount(entry.finalText) }
 
     static func wpm(_ entry: DictationEntry) -> Int? {
         guard entry.durationSeconds >= 1 else { return nil }
         return Int((Double(words(entry)) / (entry.durationSeconds / 60)).rounded())
-    }
-
-    struct Summary: Equatable {
-        var count = 0
-        var words = 0
-        var averageWPM: Int?
-    }
-
-    /// Average WPM is total words over total speaking time (entries shorter than 1 s excluded).
-    static func summary(_ entries: [DictationEntry]) -> Summary {
-        var summary = Summary()
-        var timedWords = 0
-        var seconds = 0.0
-        for entry in entries {
-            let count = words(entry)
-            summary.count += 1
-            summary.words += count
-            if entry.durationSeconds >= 1 {
-                timedWords += count
-                seconds += entry.durationSeconds
-            }
-        }
-        if seconds > 0 { summary.averageWPM = Int((Double(timedWords) / (seconds / 60)).rounded()) }
-        return summary
     }
 
     static func outcomeText(_ outcome: String) -> String {

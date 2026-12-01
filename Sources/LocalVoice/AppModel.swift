@@ -1,10 +1,14 @@
 import os
 import AppKit
 import Foundation
+import LVCapture
+import LVCleanup
 import LVCore
 import LVDictation
 import LVMeetings
+import LVStorage
 import Observation
+import UniformTypeIdentifiers
 
 /// Finalize progress for one meeting, as shown in the Meetings window.
 struct FinalizeUIState: Equatable {
@@ -62,8 +66,21 @@ final class AppModel {
     var readyTranscripts: Set<MeetingID> = []
     /// A meeting the Meetings window should select when it next appears.
     var meetingsSelectionRequest: MeetingID?
-    @ObservationIgnored private var detectedCallApp: String?
+    /// Calendar authorization (read without prompting; Settings offers the request).
+    var calendarAccess: CalendarAccess = .notDetermined
+    /// Audio/video files being imported as meetings.
+    var importingMeetingFiles = 0
+    /// Index over dictation history (BM25, stemmed, typo-tolerant); rebuilt when history reloads.
+    @ObservationIgnored private(set) var historyIndex = TranscriptSearchIndex(documents: [])
+    /// The detected call the visible offer refers to, with its matched calendar event.
+    @ObservationIgnored private var pendingCallOffer: (detection: CallDetection, calendar: MeetingCalendarContext?)?
+    /// App identity of the call the current recording was started from.
+    @ObservationIgnored private var recordingCallAppID: String?
     @ObservationIgnored private var meetingFromCallOffer = false
+    @ObservationIgnored private var calendarSuppression = CalendarPromptSuppression()
+    @ObservationIgnored private var callMonitorRunning = false
+    @ObservationIgnored private var callEventsTask: Task<Void, Never>?
+    @ObservationIgnored private var notesTasks: [MeetingID: Task<Void, Never>] = [:]
 
     @ObservationIgnored private var intentTask: Task<Void, Never>?
     @ObservationIgnored private var finalizeTasks: [MeetingID: Task<Void, Never>] = [:]
@@ -112,15 +129,15 @@ final class AppModel {
                 }
             }
         }
-        Task {
-            // Call detection (Core Audio process list, off the main thread) every 3 s.
-            while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(3))
-                let wanted = self.settings.offerToRecordCalls || self.meetingFromCallOffer
-                let app = wanted ? await Task.detached { CallDetector.activeCallApp() }.value : nil
-                self.callDetectionChanged(app)
+        // Call detection: `MicrophoneActivityMonitor` polls Core Audio (1 s) and feeds
+        // `LVCapture.CallDetector`; events arrive here on the main actor.
+        let callMonitor = services.callMonitor
+        callEventsTask = Task {
+            for await event in await callMonitor.events() {
+                await self.handleCallEvent(event)
             }
         }
+        calendarAccess = services.calendarMonitor.access()
         Task {
             await loadSettings()
             await refreshPermissions()
@@ -344,6 +361,7 @@ final class AppModel {
         dictionary = await services.settingsStore.loadDictionary()
         settingsLoaded = true
         applyOverlayPrivacy()
+        updateCallMonitoring()
         await services.applySettings(settings)
         await refreshCleanupAvailability()
         await reloadHistory()
@@ -352,6 +370,7 @@ final class AppModel {
     func persistSettings() {
         guard settingsLoaded else { return }
         applyOverlayPrivacy()
+        updateCallMonitoring()
         let snapshot = settings
         let store = services.settingsStore
         Task {
@@ -387,7 +406,42 @@ final class AppModel {
     }
 
     func reloadHistory() async {
-        history = (try? await services.historyStore.recent(limit: 1_000)) ?? []
+        let entries = (try? await services.historyStore.recent(limit: 1_000)) ?? []
+        history = entries
+        historyIndex = Self.historyIndex(entries)
+    }
+
+    /// Dictation documents: delivered text plus raw text (when different) and the target app's
+    /// name, so a search can find any of them.
+    static func historyIndex(_ entries: [DictationEntry]) -> TranscriptSearchIndex {
+        TranscriptSearchIndex(documents: entries.map { entry in
+            var parts = [entry.finalText]
+            if entry.rawText != entry.finalText { parts.append(entry.rawText) }
+            if let app = AppDisplay.name(for: entry.targetBundleID) { parts.append(app) }
+            return SearchDocument(kind: .dictation, entryID: entry.id, date: entry.createdAt, text: parts.joined(separator: "\n"))
+        })
+    }
+
+    /// History matching `query`: BM25-ranked stemmed/fuzzy hits first, then plain substring
+    /// matches the ranker missed (e.g. a word still being typed), newest first.
+    func searchHistory(_ query: String) -> [DictationEntry] {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return history }
+        let byID = Dictionary(history.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        var seen: Set<UUID> = []
+        var result: [DictationEntry] = []
+        for hit in historyIndex.search(SearchQuery(trimmed, limit: SearchQuery.maxLimit, kinds: [.dictation])) {
+            guard let id = hit.document.entryID, let entry = byID[id], seen.insert(id).inserted else { continue }
+            result.append(entry)
+        }
+        for entry in history where !seen.contains(entry.id) {
+            if entry.finalText.localizedCaseInsensitiveContains(trimmed)
+                || entry.rawText.localizedCaseInsensitiveContains(trimmed)
+                || (AppDisplay.name(for: entry.targetBundleID)?.localizedCaseInsensitiveContains(trimmed) ?? false) {
+                result.append(entry)
+            }
+        }
+        return result
     }
 
     func deleteHistoryEntry(_ id: UUID) async {
@@ -432,7 +486,9 @@ final class AppModel {
         }
     }
 
-    func startMeeting(title: String? = nil) async {
+    /// Starts a recording. `calendar` comes from a call offer; without one, an in-progress
+    /// calendar event (when calendar access is granted) names the meeting and lists attendees.
+    func startMeeting(title: String? = nil, calendar: MeetingCalendarContext? = nil) async {
         // Ignore overlapping Start clicks (e.g. while the permission dialog is up).
         guard !startingMeeting else { return }
         startingMeeting = true
@@ -445,9 +501,18 @@ final class AppModel {
                 return
             }
         }
-        let title = (title ?? "Meeting") + " " + Date().formatted(date: .abbreviated, time: .shortened)
+        var calendar = calendar
+        if calendar == nil, services.calendarMonitor.access() == .granted {
+            calendar = await services.calendarMonitor.context(for: nil, now: Date())
+        }
+        let resolvedTitle: String
+        if let eventTitle = calendar?.title, !eventTitle.isEmpty {
+            resolvedTitle = eventTitle
+        } else {
+            resolvedTitle = (title ?? "Meeting") + " " + Date().formatted(date: .abbreviated, time: .shortened)
+        }
         do {
-            try await services.meetingSession.start(title: title)
+            try await services.meetingSession.start(title: resolvedTitle, calendar: calendar)
             lastMeetingMessage = nil
             meetingsRevision += 1
         } catch {
@@ -489,8 +554,10 @@ final class AppModel {
             meetingMicMuted = false
             callEndedWhileRecording = false
             meetingFromCallOffer = false
+            recordingCallAppID = nil
             if capsule?.state.mode == .recording { capsule?.hide() }
         }
+        updateCallMonitoring()
     }
 
     func toggleMeetingMute() async {
@@ -499,35 +566,97 @@ final class AppModel {
 
     // MARK: - Call detection
 
-    private func callDetectionChanged(_ app: String?) {
-        let previous = detectedCallApp
-        detectedCallApp = app
-        if meetingLifecycleBusy {
-            if meetingFromCallOffer, previous != nil, app == nil, isMeetingRecording {
-                callEndedWhileRecording = true
-                capsule?.state.expanded = true
-            }
-            return
-        }
-        if let app, previous == nil, settings.offerToRecordCalls {
-            capsule?.showOffer(app: app)
-        } else if app == nil {
+    /// Polls only while offers are wanted or a call-started recording needs its end detected.
+    /// Stopping resets the detector (accumulation, active calls and snoozes).
+    private func updateCallMonitoring() {
+        let wanted = settings.offerToRecordCalls || meetingFromCallOffer
+        guard wanted != callMonitorRunning else { return }
+        callMonitorRunning = wanted
+        let monitor = services.callMonitor
+        if wanted {
+            Task { await monitor.start() }
+        } else {
+            pendingCallOffer = nil
             capsule?.withdrawOffer()
+            Task { await monitor.stop() }
         }
     }
 
+    private func handleCallEvent(_ event: CallDetectorEvent) async {
+        switch event {
+        case .callDetected(let detection):
+            // An offer that timed out on its own no longer blocks a new one.
+            if pendingCallOffer != nil, !isOfferVisible { pendingCallOffer = nil }
+            guard !meetingLifecycleBusy, settings.offerToRecordCalls, pendingCallOffer == nil else { return }
+            let now = Date()
+            calendarAccess = services.calendarMonitor.access()
+            let calendar = calendarAccess == .granted ? await services.calendarMonitor.context(for: detection, now: now) : nil
+            calendarSuppression.prune(now: now)
+            // A dismissed calendar event suppresses offers from any app until it ends.
+            guard !calendarSuppression.isSuppressed(calendar, now: now) else { return }
+            // State may have changed during the calendar lookup.
+            guard !meetingLifecycleBusy, settings.offerToRecordCalls, pendingCallOffer == nil else { return }
+            pendingCallOffer = (detection, calendar)
+            capsule?.showOffer(app: Self.callAppName(detection), event: calendar.map(Self.eventLine))
+        case .callEnded(let detection, _):
+            if pendingCallOffer?.detection.appID == detection.appID {
+                pendingCallOffer = nil
+                capsule?.withdrawOffer()
+            }
+            if meetingFromCallOffer, isMeetingRecording, recordingCallAppID == detection.appID {
+                callEndedWhileRecording = true
+                capsule?.state.expanded = true
+            }
+        }
+    }
+
+    private var isOfferVisible: Bool {
+        if case .offer = capsule?.state.mode { return true }
+        return false
+    }
+
+    static func callAppName(_ detection: CallDetection) -> String {
+        if let provider = detection.provider { return provider.displayName }
+        return AppDisplay.name(for: detection.appID) ?? "An app"
+    }
+
+    /// "Weekly sync · 4 attendees" for the offer capsule.
+    static func eventLine(_ context: MeetingCalendarContext) -> String {
+        let title = context.title.isEmpty ? "Calendar event" : context.title
+        let count = context.attendees.count
+        return count > 0 ? "\(title) · \(count) attendee\(count == 1 ? "" : "s")" : title
+    }
+
     func startMeetingFromOffer() async {
-        let app = detectedCallApp
+        guard let offer = pendingCallOffer else { capsule?.hide(); return }
+        pendingCallOffer = nil
         meetingFromCallOffer = true
-        await startMeeting(title: app.map { "\($0) call" })
+        recordingCallAppID = offer.detection.appID
+        updateCallMonitoring()
+        await startMeeting(title: "\(Self.callAppName(offer.detection)) call", calendar: offer.calendar)
         if !isMeetingRecording, meetingState == .idle {
             meetingFromCallOffer = false
+            recordingCallAppID = nil
+            updateCallMonitoring()
             capsule?.hide()
         }
     }
 
+    /// Dismiss = snooze this app (until it has been off the mic for 60 s) and, when the call
+    /// matched a calendar event, suppress offers for that event.
     func dismissCallOffer() {
+        if let offer = pendingCallOffer {
+            let monitor = services.callMonitor
+            let appID = offer.detection.appID
+            Task { await monitor.snooze(appID: appID) }
+            if let calendar = offer.calendar { calendarSuppression.dismiss(calendar) }
+        }
+        pendingCallOffer = nil
         capsule?.hide()
+    }
+
+    func requestCalendarAccess() async {
+        calendarAccess = await services.calendarMonitor.requestAccess()
     }
 
     // MARK: - Meeting transcript actions
@@ -579,10 +708,11 @@ final class AppModel {
         finalizeTasks[id] = Task {
             do {
                 // AppModel lives for the whole app session, so a strong capture is fine here.
-                try await finalizer.finalize(id, job: job, progress: { progress in
+                let transcript = try await finalizer.finalize(id, job: job, progress: { progress in
                     Task { @MainActor in self.finalizeStates[id]?.progress = progress }
                 })
                 self.finalizeStates[id] = nil
+                self.generateFinalNotes(id, transcript: transcript)
             } catch is CancellationError {
                 self.finalizeStates[id] = FinalizeUIState(job: job, progress: nil, running: false, errorMessage: "Cancelled. The recording and any previous transcript are unchanged.")
             } catch {
@@ -591,6 +721,104 @@ final class AppModel {
             self.finalizeTasks[id] = nil
             self.editors[id] = nil
             self.meetingsRevision += 1
+        }
+    }
+
+    /// After a transcript is published: final title + summary with Apple Intelligence (when
+    /// enabled and available), persisted on the header so the UI, search and MCP all see it.
+    /// Without a model, a calendar title is stored as fallback notes only if none exist yet.
+    private func generateFinalNotes(_ id: MeetingID, transcript: DerivedTranscript) {
+        notesTasks[id]?.cancel()
+        let generator = services.notesGenerator
+        let store = services.meetingStore
+        let lines = transcript.segments.sorted { $0.start < $1.start }.map(MeetingTranscriptLine.init)
+        notesTasks[id] = Task {
+            // A replaced (cancelled) run must not clear its successor's entry.
+            defer { if !Task.isCancelled { self.notesTasks[id] = nil } }
+            guard !lines.isEmpty, let before = try? await store.loadDocument(id).header else { return }
+            let outcome = await generator.finalNotes(from: lines, calendar: before.calendar)
+            guard !Task.isCancelled, let notes = outcome.notes else { return }
+            // Re-read right before writing so a concurrent header change is not clobbered.
+            guard var header = try? await store.loadDocument(id).header else { return }
+            if case .fallback = outcome, let existing = header.notes, !existing.isProvisional { return }
+            header.notes = notes
+            do {
+                try await store.updateHeader(header)
+                self.meetingsRevision += 1
+            } catch {
+                LVLog.storage.error("meeting notes save failed")
+            }
+        }
+    }
+
+    // MARK: - Import
+
+    /// Imports a local audio or video file as a new meeting (one track), then finalizes it.
+    func importMeetingAudio() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.prompt = "Import"
+        panel.message = "Choose an audio or video recording to transcribe on this Mac."
+        panel.allowedContentTypes = MeetingAudioImporter.supportedExtensions.sorted().compactMap { UTType(filenameExtension: $0) }
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        guard MeetingAudioImporter.isSupported(url) else {
+            lastMeetingMessage = "That file type cannot be imported."
+            return
+        }
+        importingMeetingFiles += 1
+        let store = services.meetingStore
+        Task {
+            defer { self.importingMeetingFiles -= 1 }
+            do {
+                let id = try await Self.importMeeting(from: url, store: store)
+                self.lastMeetingMessage = nil
+                self.meetingsSelectionRequest = id
+                self.meetingsRevision += 1
+                self.finalize(id)
+            } catch {
+                self.lastMeetingMessage = Self.importMessage(for: error)
+            }
+        }
+    }
+
+    /// Creates the meeting, streams the decoded file into its track, and stamps the end time.
+    /// On failure the partial meeting is deleted.
+    nonisolated static func importMeeting(from url: URL, store: any MeetingStoring) async throws -> MeetingID {
+        let origin = SystemHostClock().now()
+        let createdAt = Date()
+        let title = url.deletingPathExtension().lastPathComponent
+        // An imported recording holds every voice, like the system-audio track of a live meeting.
+        let source = CaptureSourceID.systemAudio
+        var header = MeetingHeader(title: title.isEmpty ? "Imported recording" : title, createdAt: createdAt, origin: origin, sources: [source])
+        try await store.create(header)
+        do {
+            let writer = try await store.trackWriter(header.id, source: source, origin: origin)
+            let info: MeetingAudioImporter.Info
+            do {
+                info = try await MeetingAudioImporter.importTrack(url, into: writer, origin: origin)
+            } catch {
+                _ = try? await writer.close()
+                throw error
+            }
+            _ = try await writer.close()
+            header.endedAt = createdAt.addingTimeInterval(info.duration)
+            try await store.updateHeader(header)
+            return header.id
+        } catch {
+            try? await store.delete(header.id)
+            throw error
+        }
+    }
+
+    static func importMessage(for error: any Error) -> String {
+        switch error as? MeetingImportError {
+        case .unsupportedFormat: return "That file type cannot be imported."
+        case .noAudioTrack: return "That file has no audio track."
+        case .unreadable: return "That file could not be read."
+        case .decodeFailed: return "That file could not be decoded."
+        case nil: return "The recording could not be imported."
         }
     }
 

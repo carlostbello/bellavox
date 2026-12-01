@@ -114,31 +114,40 @@ struct HistoryStatsTests {
     }
 }
 
-@Suite("Meeting notes and chapters sidecars")
-struct MeetingSidecarTests {
-    @Test func notesAndChaptersRoundTrip() async throws {
+@Suite("Meeting intelligence lives on the header")
+struct MeetingHeaderIntelligenceTests {
+    @Test func notesAndChaptersRoundTripThroughHeader() async throws {
         let root = try TempRoot()
         defer { root.cleanup() }
         let store = FileMeetingStore(paths: root.paths)
-        let header = MeetingHeader(title: "Sync", createdAt: wholeSecondNow(), origin: HostTime(nanos: 1), sources: [.microphone])
+        var header = MeetingHeader(title: "Sync", createdAt: wholeSecondNow(), origin: HostTime(nanos: 1), sources: [.microphone])
         try await store.create(header)
+        #expect(try await store.loadDocument(header.id).header.notes == nil)
 
-        #expect(try await store.loadNotes(header.id) == nil)
-        #expect(try await store.loadChapters(header.id).isEmpty)
+        header.notes = MeetingNotes(title: "Ship plan", summary: "Decided to ship Friday.", generatedAt: wholeSecondNow(), isProvisional: false)
+        header.chapters = [
+            MeetingChapter(id: MeetingChapter.stableID(startSeconds: 60), title: "B", startSeconds: 60, endSeconds: 120),
+            MeetingChapter(id: MeetingChapter.stableID(startSeconds: 0), title: "A", startSeconds: 0, endSeconds: 60, summary: "intro"),
+        ]
+        try await store.updateHeader(header)
 
-        try await store.saveNotes("Decisions:\n- ship Friday", for: header.id)
-        #expect(try await store.loadNotes(header.id) == "Decisions:\n- ship Friday")
-        #expect(posixPermissions(root.paths.notesFile(header.id)) == 0o600)
+        let loaded = try await store.loadDocument(header.id).header
+        #expect(loaded.notes == header.notes)
+        let record = MeetingRecord(header: loaded)
+        #expect(record.notesText == "Decided to ship Friday.")
+        #expect(record.chapters.map(\.title) == ["A", "B"])
+        // No sidecar files: the header is the single source of truth.
+        let files = try FileManager.default.contentsOfDirectory(atPath: root.paths.meetingDirectory(header.id).path)
+        #expect(!files.contains("notes.md"))
+        #expect(!files.contains("chapters.json"))
+    }
 
-        try await store.saveChapters([MeetingChapter(title: "B", start: 60), MeetingChapter(title: "A", start: 0, end: 60, summary: "intro")], for: header.id)
-        #expect(try await store.loadChapters(header.id).map(\.title) == ["A", "B"])
-
-        try await store.saveNotes("  \n", for: header.id)
-        #expect(try await store.loadNotes(header.id) == nil)
-        #expect(!FileManager.default.fileExists(atPath: root.paths.notesFile(header.id).path))
-
-        let missing = MeetingID()
-        let err = await thrownStorageErrorAsync { try await store.saveNotes("x", for: missing) }
-        #expect(err == StorageError.notFound("meeting"))
+    @Test func provisionalTitleOnlyNotesAreNotIndexedAsNotes() {
+        let header = MeetingHeader(title: "Sync", origin: HostTime(nanos: 1), sources: [.microphone],
+                                   notes: MeetingNotes(title: "Sync", summary: "  ", isProvisional: true))
+        let record = MeetingRecord(header: header)
+        #expect(record.notesText == nil)
+        let index = TranscriptSearchIndex(meetings: [record])
+        #expect(index.documents.allSatisfy { $0.kind != .notes })
     }
 }

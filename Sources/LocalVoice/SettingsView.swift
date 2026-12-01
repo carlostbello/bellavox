@@ -1,4 +1,5 @@
 import Foundation
+import LVCapture
 import LVCore
 import SwiftUI
 
@@ -49,6 +50,9 @@ struct SettingsView: View {
 
             Section("Cleanup") {
                 Toggle("Clean up with Apple Intelligence (on device)", isOn: $model.settings.appleIntelligenceCleanup)
+                Text("Also writes a meeting title and short summary after each meeting is finalized.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
                 Text(cleanupStatus)
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -66,6 +70,16 @@ struct SettingsView: View {
                     .foregroundStyle(.secondary)
                 Toggle("Offer to record when a call starts", isOn: $model.settings.offerToRecordCalls)
                 Text("Shows a \u{201C}Call detected\u{201D} capsule when an app such as Zoom, Teams or FaceTime starts using the microphone. Nothing records until you click Start Recording.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                HStack {
+                    Text("Calendar: \(calendarStatus)")
+                    Spacer()
+                    if model.calendarAccess == .notDetermined {
+                        Button("Allow Calendar Access…") { Task { await model.requestCalendarAccess() } }
+                    }
+                }
+                Text("With calendar access, meetings are named after the current event and list its attendees. Calendar data stays on this Mac.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -133,6 +147,15 @@ struct SettingsView: View {
             Button("Delete All", role: .destructive) { Task { await model.deleteAllHistory() } }
         } message: {
             Text("This cannot be undone.")
+        }
+    }
+
+    private var calendarStatus: String {
+        switch model.calendarAccess {
+        case .granted: return "allowed"
+        case .notDetermined: return "not set up"
+        case .writeOnly: return "add-only access (full access needed)"
+        case .denied: return "denied (change in System Settings › Privacy & Security › Calendars)"
         }
     }
 

@@ -10,8 +10,9 @@ import SwiftUI
 final class MeetingCapsuleState {
     enum Mode: Equatable {
         case hidden
-        /// A call app started using the microphone: offer to record it.
-        case offer(app: String)
+        /// A call app started using the microphone: offer to record it. `event` describes the
+        /// matched calendar event, when there is one.
+        case offer(app: String, event: String?)
         /// A meeting is recording (or stopping).
         case recording
         /// The meeting just ended; quick open/copy actions until dismissed.
@@ -25,9 +26,9 @@ final class MeetingCapsuleState {
 }
 
 /// Floating, non-activating meeting pill (`OverlayPanel`): recording dot, live `MM:SS` and level
-/// bars; hover or click expands it to Mute Mic / Stop / Copy Transcript / Copy Agent Prompt /
-/// Open in Local Voice. Also hosts the "Call detected" offer and the "Call ended" card. Hidden
-/// from screen sharing while the overlay privacy setting is on.
+/// bars; hover or click expands it to Mute Mic / Stop / Open in Local Voice. Also hosts the
+/// "Call detected" offer and the finished card (Open / Copy Transcript / Copy Agent Prompt once a
+/// transcript exists). Hidden from screen sharing while the overlay privacy setting is on.
 @MainActor
 final class MeetingCapsuleController {
     let state = MeetingCapsuleState()
@@ -47,9 +48,9 @@ final class MeetingCapsuleController {
         present()
     }
 
-    func showOffer(app: String) {
+    func showOffer(app: String, event: String? = nil) {
         dismissTask?.cancel()
-        state.mode = .offer(app: app)
+        state.mode = .offer(app: app, event: event)
         state.expanded = true
         present()
         // An unanswered offer goes away on its own.
@@ -165,8 +166,8 @@ struct MeetingCapsuleView: View {
             EmptyView()
         case .recording:
             recording
-        case .offer(let app):
-            offer(app)
+        case .offer(let app, let event):
+            offer(app, event: event)
         case .finished(let id, let title, let duration, let callEnded):
             finished(id, title: title, duration: duration, callEnded: callEnded)
         }
@@ -203,6 +204,8 @@ struct MeetingCapsuleView: View {
                 if model.callEndedWhileRecording {
                     Text("The call seems to have ended.").font(.caption).foregroundStyle(.secondary)
                 }
+                // Only live controls while recording; transcript actions appear on the finished
+                // card once finalize has produced a transcript.
                 HStack(spacing: 6) {
                     Button {
                         Task { await model.toggleMeetingMute() }
@@ -215,29 +218,25 @@ struct MeetingCapsuleView: View {
                         Label("Stop", systemImage: "stop.fill")
                     }
                     .disabled(model.isMeetingStopping)
-                }
-                HStack(spacing: 6) {
-                    // A transcript exists only after finalize; these become live on the ended card.
-                    Button("Copy Transcript") {}
-                        .disabled(true)
-                    Button("Copy Agent Prompt") {}
-                        .disabled(true)
                     Button("Open in Local Voice") { model.openMeetings(selecting: meetingID) }
                 }
-                .help("Transcript actions are available once the meeting is finalized.")
             }
         }
     }
 
     // MARK: Offer
 
-    private func offer(_ app: String) -> some View {
+    private func offer(_ app: String, event: String?) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
                 Image(systemName: "phone.fill").foregroundStyle(.green)
                 VStack(alignment: .leading, spacing: 1) {
                     Text("Call detected").font(.system(size: 13, weight: .semibold))
                     Text("\(app) is using the microphone").font(.caption).foregroundStyle(.secondary)
+                    if let event {
+                        Label(event, systemImage: "calendar")
+                            .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    }
                 }
             }
             HStack(spacing: 6) {
@@ -285,18 +284,18 @@ struct MeetingCapsuleView: View {
                     model.openMeetings(selecting: id)
                     controller.hide()
                 }
-                Button("Copy Transcript") {
-                    Task {
-                        if await model.copyMeetingTranscript(id) { controller.flash("Copied transcript") }
+                if transcriptReady {
+                    Button("Copy Transcript") {
+                        Task {
+                            if await model.copyMeetingTranscript(id) { controller.flash("Copied transcript") }
+                        }
+                    }
+                    Button("Copy Agent Prompt") {
+                        Task {
+                            if await model.copyMeetingAgentPrompt(id) { controller.flash("Copied agent prompt") }
+                        }
                     }
                 }
-                .disabled(!transcriptReady)
-                Button("Copy Agent Prompt") {
-                    Task {
-                        if await model.copyMeetingAgentPrompt(id) { controller.flash("Copied agent prompt") }
-                    }
-                }
-                .disabled(!transcriptReady)
             }
             if let flash = state.flash {
                 Text(flash).font(.caption).foregroundStyle(.secondary)

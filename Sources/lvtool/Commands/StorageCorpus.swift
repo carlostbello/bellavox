@@ -47,13 +47,11 @@ struct StorageCorpus: MeetingCorpusProviding {
     func record(_ id: MeetingID) async throws -> MeetingRecord {
         let document = try await store.loadDocument(id)
         let model = MeetingDocumentModel(document: document)
-        let notes = try? await store.loadNotes(id)
-        let chapters = (try? await store.loadChapters(id)) ?? []
         let segments = model.rows.map { row in
             MeetingRecord.Segment(id: row.id, start: row.start, end: row.end, speaker: row.speakerLabel,
                                   source: row.source.rawValue, text: row.text)
         }
-        return MeetingRecord(id: document.header.id, title: document.header.title, createdAt: document.header.createdAt,
-                             endedAt: document.header.endedAt, notes: notes ?? nil, chapters: chapters, segments: segments)
+        // Notes and chapters come from the header: the same fields the app UI reads.
+        return MeetingRecord(header: document.header, segments: segments)
     }
 }

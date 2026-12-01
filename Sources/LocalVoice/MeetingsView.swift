@@ -25,11 +25,13 @@ struct MeetingsView: View {
             .navigationSplitViewColumnWidth(min: 220, ideal: 260)
             .overlay {
                 if headers.isEmpty {
-                    Text("No meetings yet. Start one from the menu bar.")
+                    Text("No meetings yet. Start one from the menu bar, or import a recording.")
                         .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
                         .padding()
                 }
             }
+            .safeAreaInset(edge: .bottom) { importBar }
         } detail: {
             if let selection {
                 MeetingEditorView(model: model, meetingID: selection)
@@ -52,6 +54,32 @@ struct MeetingsView: View {
             model.meetingsSelectionRequest = nil
         }
     }
+
+    /// "Import Audio/Video…": decodes a local file into a new meeting, then finalizes it.
+    private var importBar: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Divider()
+            HStack(spacing: 8) {
+                Button {
+                    model.importMeetingAudio()
+                } label: {
+                    Label("Import Audio/Video…", systemImage: "square.and.arrow.down")
+                }
+                .help("Transcribe a recording (WAV, AIFF, CAF, FLAC, MP3, AAC, M4A, MP4, MOV) on this Mac. The file is copied as a meeting track; nothing is uploaded.")
+                if model.importingMeetingFiles > 0 {
+                    ProgressView().controlSize(.small)
+                }
+            }
+            .padding(.horizontal, 10)
+            if let message = model.lastMeetingMessage {
+                Text(message).font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.horizontal, 10)
+            }
+        }
+        .padding(.bottom, 8)
+        .background(.bar)
+    }
 }
 
 struct MeetingEditorView: View {
@@ -72,6 +100,9 @@ struct MeetingEditorView: View {
                 .padding(12)
             Divider()
             banners
+            if let header = document?.header {
+                intelligence(header)
+            }
             if let document {
                 if document.hasTranscript {
                     HSplitView {
@@ -174,6 +205,44 @@ struct MeetingEditorView: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 6)
+    }
+
+    /// Generated notes and chapters, read from the meeting header (the same fields search and
+    /// MCP read).
+    @ViewBuilder private func intelligence(_ header: MeetingHeader) -> some View {
+        let chapters = (header.chapters ?? []).sorted { $0.startSeconds < $1.startSeconds }
+        let summary = header.notes?.summary.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !summary.isEmpty || !chapters.isEmpty || !(header.calendar?.attendees.isEmpty ?? true) {
+            VStack(alignment: .leading, spacing: 6) {
+                if let notes = header.notes, !summary.isEmpty {
+                    if notes.title != header.title {
+                        Text(notes.title).font(.headline)
+                    }
+                    Text(summary).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                }
+                if let attendees = header.calendar?.attendees.compactMap(\.displayName), !attendees.isEmpty {
+                    Label(attendees.joined(separator: ", "), systemImage: "person.2")
+                        .font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                }
+                if !chapters.isEmpty {
+                    Text("Chapters").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                    ForEach(chapters) { chapter in
+                        HStack(alignment: .firstTextBaseline, spacing: 8) {
+                            Text(TranscriptExporter.clock(chapter.startSeconds))
+                                .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                            Text(chapter.title).font(.callout)
+                            if let detail = chapter.summary, !detail.isEmpty {
+                                Text(detail).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                            }
+                        }
+                    }
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            Divider()
+        }
     }
 
     private var emptyState: some View {
