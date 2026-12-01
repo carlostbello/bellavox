@@ -1,7 +1,8 @@
 #!/bin/bash
 # Linkage gate: every Mach-O in the bundle (or the given binary) may link only
 # /System/Library/... and /usr/lib/...; no @rpath/@executable_path/@loader_path, no
-# Network.framework/WebKit/libcurl, arm64 only, and the bundle holds exactly one Mach-O.
+# Network.framework/WebKit/libcurl, arm64 only, and the bundle holds exactly the expected
+# Mach-Os: Contents/MacOS/LocalVoice and Contents/MacOS/lvtool.
 # usage: Scripts/check-linkage.sh build/LocalVoice.app | path/to/binary
 set -euo pipefail
 
@@ -17,8 +18,12 @@ if [ -d "$target" ]; then
     while IFS= read -r f; do
         case "$(file -b "$f")" in *Mach-O*) binaries+=("$f") ;; esac
     done < <(find "$target" -type f)
-    if [ "${#binaries[@]}" -ne 1 ]; then
-        echo "FAIL: expected exactly one Mach-O in the bundle, found ${#binaries[@]}:" >&2
+    expected="$(printf '%s\n' "$target/Contents/MacOS/LocalVoice" "$target/Contents/MacOS/lvtool" | sort)"
+    found="$(printf '%s\n' ${binaries[@]+"${binaries[@]}"} | sed '/^$/d' | sort)"
+    if [ "$found" != "$expected" ]; then
+        echo "FAIL: expected exactly these Mach-Os in the bundle:" >&2
+        printf '  %s\n' "$expected" >&2
+        echo "found ${#binaries[@]}:" >&2
         if [ "${#binaries[@]}" -gt 0 ]; then printf '  %s\n' "${binaries[@]}" >&2; fi
         status=1
     fi

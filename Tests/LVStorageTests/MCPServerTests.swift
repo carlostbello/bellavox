@@ -211,6 +211,8 @@ struct MCPServerTests {
         let server = makeServer()
         let notes = try await tool(server, "get_meeting_notes", ["meeting_id": .string(F.budgetID.description)])
         #expect(notes["notes"] == "Action items: finalize the marketing spreadsheet.")
+        #expect(notes["generated_title"] == "Quarterly budget review")
+        #expect(notes["is_provisional"] == false)
         let none = try await tool(server, "get_meeting_notes", ["meeting_id": .string(F.designID.description)])
         #expect(none["notes"] == .null)
 
@@ -220,6 +222,8 @@ struct MCPServerTests {
         #expect(list[1]["timestamp"] == "00:10:00")
         #expect(list[1]["summary"] == "Discussed hiring two engineers")
         #expect(list[0]["summary"] == .null)
+        #expect(list[1]["id"] == .string(MeetingChapter.stableID(startSeconds: 600)))
+        #expect(list[0]["end_seconds"] == .double(600))
     }
 
     @Test func toolResultCarriesTextContent() async throws {

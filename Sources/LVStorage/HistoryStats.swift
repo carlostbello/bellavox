@@ -95,7 +95,7 @@ public struct HistoryStats: Sendable, Equatable, Codable {
     }
 
     /// Whitespace-separated words that contain at least one letter or digit.
-    static func wordCount(_ text: String) -> Int {
+    public static func wordCount(_ text: String) -> Int {
         text.split(whereSeparator: { $0.isWhitespace }).reduce(0) { count, word in
             word.contains(where: { $0.isLetter || $0.isNumber }) ? count + 1 : count
         }

@@ -7,7 +7,8 @@
 #    (library and app code log through os.Logger with content-free messages only).
 #    Comment lines (starting with //, /// or *) are ignored by both gates.
 # 3. Optional binary gate: `Scripts/check-no-network.sh <LocalVoice.app | binary>` also checks
-#    `nm -u` for imported network symbols and `otool -L` for network frameworks.
+#    `nm -u` for imported network symbols and `otool -L` for network frameworks, for every
+#    executable in Contents/MacOS (LocalVoice and the bundled lvtool).
 #
 # usage: Scripts/check-no-network.sh [LocalVoice.app | binary]
 set -euo pipefail
@@ -54,27 +55,33 @@ fi
 
 if [ "$#" -ge 1 ]; then
     target="$1"
-    bin="$target"
-    if [ -d "$target" ]; then bin="$target/Contents/MacOS/LocalVoice"; fi
-    if [ ! -f "$bin" ]; then
-        echo "FAIL: binary not found: $bin" >&2
-        exit 1
+    bins=()
+    if [ -d "$target" ]; then
+        bins=("$target/Contents/MacOS/LocalVoice" "$target/Contents/MacOS/lvtool")
+    else
+        bins=("$target")
     fi
-    echo "== binary gate: imported symbols ($bin)"
     SYMBOL_PATTERN='^_(socket|connect|bind|listen|accept|sendto|recvfrom|getaddrinfo|gethostbyname|CFSocket[A-Za-z]*|CFStreamCreatePairWithSocket[A-Za-z]*|CFHTTP[A-Za-z]*|nw_[A-Za-z_]*)$|NSURLSession|NSURLConnection|WKWebView'
-    hits="$(nm -u "$bin" | grep -E "$SYMBOL_PATTERN" || true)"
-    if [ -n "$hits" ]; then
-        printf '%s\n' "$hits" >&2
-        echo "FAIL: network symbols imported by the binary" >&2
-        status=1
-    fi
-    echo "== binary gate: linked frameworks"
-    hits="$(otool -L "$bin" | grep -E 'Network\.framework|WebKit\.framework|libcurl|CFNetwork\.framework' || true)"
-    if [ -n "$hits" ]; then
-        printf '%s\n' "$hits" >&2
-        echo "FAIL: network framework linked directly" >&2
-        status=1
-    fi
+    for bin in "${bins[@]}"; do
+        if [ ! -f "$bin" ]; then
+            echo "FAIL: binary not found: $bin" >&2
+            exit 1
+        fi
+        echo "== binary gate: imported symbols ($bin)"
+        hits="$(nm -u "$bin" | grep -E "$SYMBOL_PATTERN" || true)"
+        if [ -n "$hits" ]; then
+            printf '%s\n' "$hits" >&2
+            echo "FAIL: network symbols imported by $bin" >&2
+            status=1
+        fi
+        echo "== binary gate: linked frameworks ($bin)"
+        hits="$(otool -L "$bin" | grep -E 'Network\.framework|WebKit\.framework|libcurl|CFNetwork\.framework' || true)"
+        if [ -n "$hits" ]; then
+            printf '%s\n' "$hits" >&2
+            echo "FAIL: network framework linked directly by $bin" >&2
+            status=1
+        fi
+    done
 fi
 
 if [ "$status" -eq 0 ]; then echo "OK: no network APIs or content logging found"; fi

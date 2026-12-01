@@ -14,8 +14,8 @@ Local Voice runs speech recognition (NVIDIA Parakeet TDT 0.6B v2) and speaker di
 - **Deterministic rules + optional Apple Intelligence cleanup** — Editable dictionary and deterministic Swift text rules always run first; optional on-device Foundation Models cleanup is strictly bounded (1,200-char cap, 3.0 s deadline, output validator) and falls back cleanly when disabled or unavailable.
 - **Local meeting transcription & speaker diarization** — Independent microphone (`AVAudioEngine`) and system audio (Core Audio process tap) CAF tracks on a shared monotonic host-time clock, post-call windowed ASR + per-track Sortformer speaker attribution, editable transcript/speaker labels, per-segment audio playback, and Markdown / SRT / JSON export.
 - **Paste Last picker (`⌥⇧V`)** — Non-activating floating panel listing recent dictations (search, target app, raw → final word diff); `↑`/`↓`, `Return` pastes through guarded delivery, `⌘C` copies, `Esc` closes.
-- **Meeting capsule & live timer** — Floating pill with recording dot, live `MM:SS` and level bars that expands to Mute Mic / Stop / Copy Transcript / Copy Agent Prompt / Open; "Call detected" offer when a call app starts using the microphone, and a "Call ended" card after stopping. The elapsed time also shows beside the menu bar icon. All overlays are excluded from screen shares (`sharingType = .none`, Settings toggle, default on).
-- **Dictation history & styles** — Searchable history window with stats strip (dictations, words, average WPM), raw-vs-final inspector and multi-select delete; Polished / Casual / Notes / Verbatim styles, filler-word removal, spoken "new line" / "new paragraph", "Spell as" / "Misheard as" vocabulary, and a second-`Esc` confirmation before discarding long dictations. Meeting segments can be deleted (restorable edits overlay) and exported as an AI agent prompt.
+- **Meeting capsule & live timer** — Floating pill with recording dot, live `MM:SS` and level bars that expands to Mute Mic / Stop / Open; "Call detected" offer when a call app starts using the microphone (2 s stability for known apps/sites, 20 s for a generic browser, 3 s call end, 60 s snooze after Dismiss; the matched calendar event's title and attendees name the meeting when calendar access is granted), and a "Call ended" / "Meeting saved" card after stopping with Copy Transcript / Copy Agent Prompt once the transcript exists. The elapsed time also shows beside the menu bar icon. All overlays are excluded from screen shares (`sharingType = .none`, Settings toggle, default on).
+- **Dictation history & styles** — History window with stemmed, typo-tolerant BM25 search and a stats strip (dictations, words, average WPM, streak, top app), raw-vs-final inspector and multi-select delete; Polished / Casual / Notes / Verbatim styles, filler-word removal, spoken "new line" / "new paragraph", "Spell as" / "Misheard as" vocabulary, and a second-`Esc` confirmation before discarding long dictations. Meeting segments can be deleted (restorable edits overlay) and exported as an AI agent prompt. Audio/video files can be imported as meetings (Meetings › Import Audio/Video…), and finalized meetings get an on-device title and summary when Apple Intelligence is enabled.
 - **Zero-dependency, offline-first design** — No SwiftPM dependencies, no embedded downloader, no telemetry, and no local HTTP server. Model assets are verified file-by-file (byte size + SHA-256) against [`Support/ModelManifest.json`](Support/ModelManifest.json) before loading.
 
 ## Requirements
@@ -86,10 +86,12 @@ LV_ALLOW_CANDIDATE_ASSETS=1 open build/LocalVoice.app
 ```sh
 swift run lvtool search "kubernetes migration" --since 7d --limit 10
 swift run lvtool search budget --meeting <meeting-uuid> --json
-# MCP client config: { "command": "/path/to/lvtool", "args": ["mcp"] }
+# lvtool also ships inside the app bundle:
+/Applications/LocalVoice.app/Contents/MacOS/lvtool search budget
+# MCP client config: { "command": "/Applications/LocalVoice.app/Contents/MacOS/lvtool", "args": ["mcp"] }
 ```
 
-Tools: `list_meetings`, `search_transcripts`, `get_transcript`, `get_meeting_notes`, `get_chapters`; resources: `localvoice-meeting://<meeting_id>` (Markdown). Both commands read `~/Library/Application Support/LocalVoice` (override with `--root <dir>` or `LV_DATA_DIR`) and never write to it.
+Tools: `list_meetings`, `search_transcripts`, `get_transcript`, `get_meeting_notes`, `get_chapters`; resources: `localvoice-meeting://<meeting_id>` (Markdown). Notes and chapters come from the meeting header (`meeting.json`), the same fields the app shows. Both commands read `~/Library/Application Support/LocalVoice` (override with `--root <dir>` or `LV_DATA_DIR`) and never write to it.
 
 ## Architecture & Package Layout
 

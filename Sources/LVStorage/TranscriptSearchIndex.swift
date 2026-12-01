@@ -10,23 +10,9 @@ import LVCore
 
 // MARK: - Corpus records
 
-/// One chapter of a meeting (optional sidecar data, see `FileMeetingStore.loadChapters`).
-public struct MeetingChapter: Sendable, Codable, Equatable {
-    public static let schemaVersion = 1
-    public var title: String
-    /// Seconds from the meeting origin.
-    public var start: Double
-    public var end: Double?
-    public var summary: String?
-    public init(title: String, start: Double, end: Double? = nil, summary: String? = nil) {
-        self.title = title
-        self.start = start
-        self.end = end
-        self.summary = summary
-    }
-}
-
 /// A meeting flattened for search and read-only export: resolved speaker labels and edited text.
+/// Notes and chapters are the canonical `LVCore.MeetingNotes` / `LVCore.MeetingChapter` stored on
+/// `MeetingHeader`, so the app UI, BM25 search and MCP all read the same source of truth.
 public struct MeetingRecord: Sendable, Equatable {
     public struct Segment: Sendable, Equatable {
         public let id: String
@@ -51,18 +37,31 @@ public struct MeetingRecord: Sendable, Equatable {
     public let title: String
     public let createdAt: Date
     public let endedAt: Date?
-    public let notes: String?
+    public let notes: MeetingNotes?
+    /// Ordered by start time.
     public let chapters: [MeetingChapter]
     public let segments: [Segment]
 
-    public init(id: MeetingID, title: String, createdAt: Date, endedAt: Date? = nil, notes: String? = nil, chapters: [MeetingChapter] = [], segments: [Segment] = []) {
+    public init(id: MeetingID, title: String, createdAt: Date, endedAt: Date? = nil, notes: MeetingNotes? = nil, chapters: [MeetingChapter] = [], segments: [Segment] = []) {
         self.id = id
         self.title = title
         self.createdAt = createdAt
         self.endedAt = endedAt
         self.notes = notes
-        self.chapters = chapters
+        self.chapters = chapters.sorted { $0.startSeconds < $1.startSeconds }
         self.segments = segments
+    }
+
+    /// Projects title, dates, notes and chapters straight from the meeting header.
+    public init(header: MeetingHeader, segments: [Segment] = []) {
+        self.init(id: header.id, title: header.title, createdAt: header.createdAt, endedAt: header.endedAt,
+                  notes: header.notes, chapters: header.chapters ?? [], segments: segments)
+    }
+
+    /// The generated summary, trimmed; nil when there is none (e.g. a provisional title-only result).
+    public var notesText: String? {
+        guard let summary = notes?.summary.trimmingCharacters(in: .whitespacesAndNewlines), !summary.isEmpty else { return nil }
+        return summary
     }
 
     /// Wall-clock duration when ended, else the end of the last segment.
@@ -198,12 +197,12 @@ public struct TranscriptSearchIndex: Sendable {
         var docs: [SearchDocument] = []
         for m in meetings {
             docs.append(SearchDocument(kind: .title, meetingID: m.id, meetingTitle: m.title, date: m.createdAt, text: m.title))
-            if let notes = m.notes, !notes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            if let notes = m.notesText {
                 docs.append(SearchDocument(kind: .notes, meetingID: m.id, meetingTitle: m.title, date: m.createdAt, text: notes))
             }
             for c in m.chapters {
                 let text = [c.title, c.summary].compactMap { $0 }.joined(separator: "\n")
-                docs.append(SearchDocument(kind: .chapter, meetingID: m.id, meetingTitle: m.title, date: m.createdAt, start: c.start, end: c.end, text: text))
+                docs.append(SearchDocument(kind: .chapter, meetingID: m.id, meetingTitle: m.title, date: m.createdAt, start: c.startSeconds, end: c.endSeconds, text: text))
             }
             for s in m.segments {
                 docs.append(SearchDocument(kind: .segment, meetingID: m.id, meetingTitle: m.title, segmentID: s.id, date: m.createdAt,

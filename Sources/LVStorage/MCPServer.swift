@@ -405,7 +405,7 @@ public struct MCPServer: Sendable {
             "duration_seconds": m.durationSeconds.map { .double(rounded($0)) } ?? .null,
             "segment_count": .int(m.segments.count),
             "speakers": .array(m.speakers.map { .string($0) }),
-            "has_notes": .bool(!(m.notes ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty),
+            "has_notes": .bool(m.notesText != nil),
             "chapter_count": .int(m.chapters.count),
         ]
     }
@@ -484,8 +484,14 @@ public struct MCPServer: Sendable {
 
     func getNotes(_ args: MCPValue) async throws -> MCPValue {
         let meeting = try await requiredMeeting(args)
-        let notes = meeting.notes.flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 }
-        return ["meeting_id": .string(meeting.id.description), "title": .string(meeting.title), "notes": notes.map { .string($0) } ?? .null]
+        return [
+            "meeting_id": .string(meeting.id.description),
+            "title": .string(meeting.title),
+            "notes": meeting.notesText.map { .string($0) } ?? .null,
+            "generated_title": meeting.notes.map { .string($0.title) } ?? .null,
+            "is_provisional": meeting.notes.map { .bool($0.isProvisional) } ?? .null,
+            "generated_at": meeting.notes.map { .string($0.generatedAt.ISO8601Format()) } ?? .null,
+        ]
     }
 
     func getChapters(_ args: MCPValue) async throws -> MCPValue {
@@ -493,12 +499,13 @@ public struct MCPServer: Sendable {
         return [
             "meeting_id": .string(meeting.id.description),
             "title": .string(meeting.title),
-            "chapters": .array(meeting.chapters.sorted { $0.start < $1.start }.map { c in
+            "chapters": .array(meeting.chapters.map { c in
                 [
+                    "id": .string(c.id),
                     "title": .string(c.title),
-                    "start_seconds": .double(Self.rounded(c.start)),
-                    "end_seconds": c.end.map { .double(Self.rounded($0)) } ?? .null,
-                    "timestamp": .string(Self.timestamp(c.start)),
+                    "start_seconds": .double(Self.rounded(c.startSeconds)),
+                    "end_seconds": .double(Self.rounded(c.endSeconds)),
+                    "timestamp": .string(Self.timestamp(c.startSeconds)),
                     "summary": c.summary.map { .string($0) } ?? .null,
                 ]
             }),
@@ -540,13 +547,13 @@ public struct MCPServer: Sendable {
         if let duration = m.durationSeconds { lines.append("- Duration: \(timestamp(duration))") }
         let speakers = m.speakers
         if !speakers.isEmpty { lines.append("- Speakers: \(speakers.joined(separator: ", "))") }
-        if let notes = m.notes, !notes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            lines += ["", "## Notes", "", notes.trimmingCharacters(in: .whitespacesAndNewlines)]
+        if let notes = m.notesText {
+            lines += ["", "## Notes", "", notes]
         }
         if !m.chapters.isEmpty {
             lines += ["", "## Chapters", ""]
-            for c in m.chapters.sorted(by: { $0.start < $1.start }) {
-                var line = "- [\(timestamp(c.start))] \(c.title)"
+            for c in m.chapters {
+                var line = "- [\(timestamp(c.startSeconds))] \(c.title)"
                 if let summary = c.summary, !summary.isEmpty { line += " — \(summary)" }
                 lines.append(line)
             }

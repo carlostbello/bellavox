@@ -8,12 +8,11 @@ import LVCore
 /// Config/dictionary.json      versioned envelope {schemaVersion, payload: [DictionaryEntry]}
 /// History/history.json        versioned envelope {schemaVersion, items: [DictationEntry]}
 /// Meetings/<id>/meeting.json  versioned envelope {schemaVersion, payload: MeetingHeader}
+///                             (includes calendar context, generated notes and chapters)
 /// Meetings/<id>/tracks/<source>.caf           16 kHz mono Int16 LPCM CAF
 /// Meetings/<id>/derived/<runID>/transcript.json
 /// Meetings/<id>/current       text file holding the published runID (replaced atomically)
 /// Meetings/<id>/edits.json    versioned envelope {schemaVersion, payload: MeetingEdits}
-/// Meetings/<id>/notes.md      optional UTF-8 meeting notes
-/// Meetings/<id>/chapters.json optional versioned envelope {schemaVersion, payload: [MeetingChapter]}
 /// Models/<component directory>/...            see LVModelAssets
 /// ```
 public struct AppPaths: Sendable, Equatable {
@@ -62,12 +61,6 @@ public struct AppPaths: Sendable, Equatable {
     }
     public func editsFile(_ id: MeetingID) -> URL {
         meetingDirectory(id).appendingPathComponent("edits.json")
-    }
-    public func notesFile(_ id: MeetingID) -> URL {
-        meetingDirectory(id).appendingPathComponent("notes.md")
-    }
-    public func chaptersFile(_ id: MeetingID) -> URL {
-        meetingDirectory(id).appendingPathComponent("chapters.json")
     }
 
     /// Creates the root and the top-level directories with `0700`.

@@ -59,6 +59,13 @@ final class AppServices {
     let coordinator: DictationCoordinator
     let meetingSession: MeetingSession
     let finalizer: MeetingFinalizer
+    /// Call detection: Core Audio mic-holding processes through `LVCapture.CallDetector`
+    /// (2 s known-app / 20 s generic-browser stability, dropout grace, 3 s call end, 60 s snooze).
+    let callMonitor: MicrophoneActivityMonitor
+    /// Calendar context (title, attendees, join link) for call offers and meeting starts.
+    let calendarMonitor: CalendarMeetingMonitor
+    /// Post-finalize meeting title + summary with Apple Intelligence (on device).
+    let notesGenerator: MeetingNotesGenerator
 
     init() {
         let paths = AppPaths.default
@@ -110,7 +117,8 @@ final class AppServices {
         self.rules = rules
         self.cleaner = cleaner
         self.foundationCleaner = cleaner
-        self.calendar = EventKitCalendarProvider()
+        let calendar = EventKitCalendarProvider()
+        self.calendar = calendar
 
         let assetsForStatus = assets
         self.coordinator = DictationCoordinator(
@@ -130,6 +138,15 @@ final class AppServices {
             clipboardText: { await SystemPasteboard.currentPlainText() }
         )
         self.meetingSession = MeetingSession(store: meetingStore, capture: meetingCapture)
+        // Never treat this app's own capture as a call, whatever its bundle identifier.
+        var callConfiguration = CallDetector.Configuration()
+        if let own = Bundle.main.bundleIdentifier { callConfiguration.excludedBundleIDs.insert(own.lowercased()) }
+        self.callMonitor = MicrophoneActivityMonitor(configuration: callConfiguration)
+        self.calendarMonitor = CalendarMeetingMonitor(provider: calendar)
+        // Same toggle as dictation cleanup: Apple Intelligence is off unless the user enables it.
+        self.notesGenerator = MeetingNotesGenerator(isEnabled: {
+            await settingsStore.loadSettings().appleIntelligenceCleanup
+        })
         self.finalizer = MeetingFinalizer(
             scheduler: scheduler,
             store: meetingStore,

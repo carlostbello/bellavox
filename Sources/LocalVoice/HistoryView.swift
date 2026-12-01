@@ -1,8 +1,10 @@
 import LVCore
+import LVStorage
 import SwiftUI
 
-/// Dictation history: search, stats strip, multi-select delete and a detail inspector showing
-/// raw vs. final text and the target app.
+/// Dictation history: BM25 search (stemmed, typo-tolerant, via `TranscriptSearchIndex`), stats
+/// strip (`HistoryStats`), multi-select delete and a detail inspector showing raw vs. final text
+/// and the target app.
 struct HistoryView: View {
     let model: AppModel
     @ViewState private var query = ""
@@ -10,31 +12,25 @@ struct HistoryView: View {
     @ViewState private var confirmDelete = false
     @ViewState private var confirmDeleteAll = false
 
-    private var filtered: [DictationEntry] {
-        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return model.history }
-        return model.history.filter { entry in
-            entry.finalText.localizedCaseInsensitiveContains(trimmed)
-                || entry.rawText.localizedCaseInsensitiveContains(trimmed)
-                || (AppDisplay.name(for: entry.targetBundleID)?.localizedCaseInsensitiveContains(trimmed) ?? false)
-        }
-    }
+    /// Ranked by relevance while searching, newest first otherwise.
+    private var filtered: [DictationEntry] { model.searchHistory(query) }
 
     private var selectedEntries: [DictationEntry] {
         model.history.filter { selection.contains($0.id) }
     }
 
     var body: some View {
+        let shown = filtered
         VStack(spacing: 0) {
             toolbar
                 .padding(.horizontal, 12)
                 .padding(.vertical, 10)
-            StatsStrip(summary: DictationStats.summary(model.history), showing: query.isEmpty ? nil : filtered.count)
+            StatsStrip(stats: HistoryStats.compute(model.history), showing: query.isEmpty ? nil : shown.count)
                 .padding(.horizontal, 12)
                 .padding(.bottom, 10)
             Divider()
             HSplitView {
-                list
+                list(shown)
                     .frame(minWidth: 320, idealWidth: 380)
                 inspector
                     .frame(minWidth: 320, maxWidth: .infinity, maxHeight: .infinity)
@@ -103,12 +99,12 @@ struct HistoryView: View {
         }
     }
 
-    private var list: some View {
-        List(filtered, selection: $selection) { entry in
+    private func list(_ shown: [DictationEntry]) -> some View {
+        List(shown, selection: $selection) { entry in
             HistoryRow(entry: entry).tag(entry.id)
         }
         .overlay {
-            if filtered.isEmpty {
+            if shown.isEmpty {
                 Text(model.history.isEmpty ? "No dictations yet." : "No matches.")
                     .foregroundStyle(.secondary)
             }
@@ -141,10 +137,10 @@ struct HistoryView: View {
                 .padding(10)
             }
         } else if entries.count > 1 {
-            let summary = DictationStats.summary(entries)
+            let stats = HistoryStats.compute(entries)
             VStack(spacing: 6) {
                 Text("\(entries.count) dictations selected").font(.headline)
-                Text("\(summary.words) words").foregroundStyle(.secondary)
+                Text("\(stats.totalWords) words").foregroundStyle(.secondary)
             }
         } else {
             Text("Select a dictation").foregroundStyle(.secondary)
@@ -161,9 +157,9 @@ private struct HistoryRow: View {
             HStack(spacing: 6) {
                 Text(entry.createdAt.formatted(date: .abbreviated, time: .shortened))
                 AppBadge(bundleID: entry.targetBundleID)
-                Text("· \(DictationStats.words(entry)) words")
+                Text("· \(DictationEntryFormat.words(entry)) words")
                 if !entry.outcome.hasPrefix("pasted") {
-                    Text("· \(DictationStats.outcomeText(entry.outcome))")
+                    Text("· \(DictationEntryFormat.outcomeText(entry.outcome))")
                 }
             }
             .font(.caption)
@@ -175,14 +171,18 @@ private struct HistoryRow: View {
 
 /// Compact totals across all of history.
 private struct StatsStrip: View {
-    let summary: DictationStats.Summary
+    let stats: HistoryStats
     let showing: Int?
 
     var body: some View {
         HStack(spacing: 18) {
-            stat("Dictations", "\(summary.count)")
-            stat("Words", summary.words.formatted())
-            stat("Avg speed", summary.averageWPM.map { "\($0) wpm" } ?? "—")
+            stat("Dictations", "\(stats.totalDictations)")
+            stat("Words", stats.totalWords.formatted())
+            stat("Avg speed", stats.averageWordsPerMinute > 0 ? "\(Int(stats.averageWordsPerMinute.rounded())) wpm" : "—")
+            stat("Streak", stats.currentStreakDays > 0 ? "\(stats.currentStreakDays) day\(stats.currentStreakDays == 1 ? "" : "s")" : "—")
+            if let top = stats.topApps.first(where: { $0.bundleID != HistoryStats.unknownApp }), let name = AppDisplay.name(for: top.bundleID) {
+                stat("Top app", name)
+            }
             Spacer()
             if let showing {
                 Text("\(showing) shown").font(.caption).foregroundStyle(.secondary)
