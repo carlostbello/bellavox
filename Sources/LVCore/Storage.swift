@@ -13,7 +13,39 @@ public struct AppSettings: Sendable, Codable, Equatable {
     public var restoreClipboard: Bool
     /// Dictation styles, per-app rules and output transforms. Absent in older files (defaults).
     public var output: DictationOutputSettings
-    public init(hotkey: HotkeyConfiguration = HotkeyConfiguration(), appleIntelligenceCleanup: Bool = false, retainDictationAudio: Bool = false, historyRetentionDays: Int = 30, meetingRetentionDays: Int = 90, pasteSettleMilliseconds: Int = 180, restoreClipboard: Bool = true, output: DictationOutputSettings = DictationOutputSettings()) {
+    /// Sets `NSWindow.sharingType = .none` on every floating overlay (HUD, capsule, picker).
+    public var hideOverlaysFromScreenSharing: Bool
+    /// Offer to record when a call app starts using the microphone.
+    public var offerToRecordCalls: Bool
+
+    public var dictationStyle: DictationStyle {
+        get { output.defaultStyle }
+        set { output.defaultStyle = newValue }
+    }
+    public var removeFillerWords: Bool {
+        get { output.removeFillerWords }
+        set { output.removeFillerWords = newValue }
+    }
+    public var spokenFormatting: Bool {
+        get { output.spokenFormatting }
+        set { output.spokenFormatting = newValue }
+    }
+
+    public init(
+        hotkey: HotkeyConfiguration = HotkeyConfiguration(),
+        appleIntelligenceCleanup: Bool = false,
+        retainDictationAudio: Bool = false,
+        historyRetentionDays: Int = 30,
+        meetingRetentionDays: Int = 90,
+        pasteSettleMilliseconds: Int = 180,
+        restoreClipboard: Bool = true,
+        output: DictationOutputSettings = DictationOutputSettings(),
+        dictationStyle: DictationStyle? = nil,
+        removeFillerWords: Bool? = nil,
+        spokenFormatting: Bool? = nil,
+        hideOverlaysFromScreenSharing: Bool = true,
+        offerToRecordCalls: Bool = true
+    ) {
         self.hotkey = hotkey
         self.appleIntelligenceCleanup = appleIntelligenceCleanup
         self.retainDictationAudio = retainDictationAudio
@@ -21,14 +53,38 @@ public struct AppSettings: Sendable, Codable, Equatable {
         self.meetingRetentionDays = meetingRetentionDays
         self.pasteSettleMilliseconds = pasteSettleMilliseconds
         self.restoreClipboard = restoreClipboard
-        self.output = output
+        var resolvedOutput = output
+        if let dictationStyle { resolvedOutput.defaultStyle = dictationStyle }
+        if let removeFillerWords { resolvedOutput.removeFillerWords = removeFillerWords }
+        if let spokenFormatting { resolvedOutput.spokenFormatting = spokenFormatting }
+        self.output = resolvedOutput
+        self.hideOverlaysFromScreenSharing = hideOverlaysFromScreenSharing
+        self.offerToRecordCalls = offerToRecordCalls
     }
 
-    enum CodingKeys: String, CodingKey {
-        case hotkey, appleIntelligenceCleanup, retainDictationAudio, historyRetentionDays, meetingRetentionDays, pasteSettleMilliseconds, restoreClipboard, output
+    private enum CodingKeys: String, CodingKey {
+        case hotkey, appleIntelligenceCleanup, retainDictationAudio, historyRetentionDays, meetingRetentionDays
+        case pasteSettleMilliseconds, restoreClipboard, output
+        case dictationStyle, removeFillerWords, spokenFormatting
+        case hideOverlaysFromScreenSharing, offerToRecordCalls
     }
 
-    /// Every field falls back to its default, so files written by older builds still load.
+    public func encode(to encoder: any Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(hotkey, forKey: .hotkey)
+        try c.encode(appleIntelligenceCleanup, forKey: .appleIntelligenceCleanup)
+        try c.encode(retainDictationAudio, forKey: .retainDictationAudio)
+        try c.encode(historyRetentionDays, forKey: .historyRetentionDays)
+        try c.encode(meetingRetentionDays, forKey: .meetingRetentionDays)
+        try c.encode(pasteSettleMilliseconds, forKey: .pasteSettleMilliseconds)
+        try c.encode(restoreClipboard, forKey: .restoreClipboard)
+        try c.encode(output, forKey: .output)
+        try c.encode(hideOverlaysFromScreenSharing, forKey: .hideOverlaysFromScreenSharing)
+        try c.encode(offerToRecordCalls, forKey: .offerToRecordCalls)
+    }
+
+    /// Tolerant decoding: a key missing from an older settings file takes its default, so adding
+    /// a setting never resets the user's existing ones.
     public init(from decoder: any Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         let d = AppSettings()
@@ -39,7 +95,21 @@ public struct AppSettings: Sendable, Codable, Equatable {
         meetingRetentionDays = try c.decodeIfPresent(Int.self, forKey: .meetingRetentionDays) ?? d.meetingRetentionDays
         pasteSettleMilliseconds = try c.decodeIfPresent(Int.self, forKey: .pasteSettleMilliseconds) ?? d.pasteSettleMilliseconds
         restoreClipboard = try c.decodeIfPresent(Bool.self, forKey: .restoreClipboard) ?? d.restoreClipboard
-        output = try c.decodeIfPresent(DictationOutputSettings.self, forKey: .output) ?? d.output
+        var decodedOutput = try c.decodeIfPresent(DictationOutputSettings.self, forKey: .output) ?? d.output
+        if !c.contains(.output) {
+            if let style = try? c.decodeIfPresent(DictationStyle.self, forKey: .dictationStyle) {
+                decodedOutput.defaultStyle = style
+            }
+            if let fillers = try c.decodeIfPresent(Bool.self, forKey: .removeFillerWords) {
+                decodedOutput.removeFillerWords = fillers
+            }
+            if let formatting = try c.decodeIfPresent(Bool.self, forKey: .spokenFormatting) {
+                decodedOutput.spokenFormatting = formatting
+            }
+        }
+        output = decodedOutput
+        hideOverlaysFromScreenSharing = try c.decodeIfPresent(Bool.self, forKey: .hideOverlaysFromScreenSharing) ?? d.hideOverlaysFromScreenSharing
+        offerToRecordCalls = try c.decodeIfPresent(Bool.self, forKey: .offerToRecordCalls) ?? d.offerToRecordCalls
     }
 }
 
@@ -198,11 +268,29 @@ public struct MeetingEdits: Sendable, Codable, Equatable {
     public var speakerMerges: [SpeakerKey: SpeakerKey]
     /// Segment id -> reassigned speaker.
     public var segmentSpeaker: [String: SpeakerKey]
-    public init(textOverrides: [String: String] = [:], speakerNames: [SpeakerKey: String] = [:], speakerMerges: [SpeakerKey: SpeakerKey] = [:], segmentSpeaker: [String: SpeakerKey] = [:]) {
+    /// Segment ids the user removed from the transcript. The derived output is never modified,
+    /// so a deleted segment can always be restored.
+    public var deletedSegments: Set<String>
+    public init(textOverrides: [String: String] = [:], speakerNames: [SpeakerKey: String] = [:], speakerMerges: [SpeakerKey: SpeakerKey] = [:], segmentSpeaker: [String: SpeakerKey] = [:], deletedSegments: Set<String> = []) {
         self.textOverrides = textOverrides
         self.speakerNames = speakerNames
         self.speakerMerges = speakerMerges
         self.segmentSpeaker = segmentSpeaker
+        self.deletedSegments = deletedSegments
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case textOverrides, speakerNames, speakerMerges, segmentSpeaker, deletedSegments
+    }
+
+    /// `deletedSegments` is optional on disk so edits written by earlier builds still load.
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        textOverrides = try c.decode([String: String].self, forKey: .textOverrides)
+        speakerNames = try c.decode([SpeakerKey: String].self, forKey: .speakerNames)
+        speakerMerges = try c.decode([SpeakerKey: SpeakerKey].self, forKey: .speakerMerges)
+        segmentSpeaker = try c.decode([String: SpeakerKey].self, forKey: .segmentSpeaker)
+        deletedSegments = try c.decodeIfPresent(Set<String>.self, forKey: .deletedSegments) ?? []
     }
 }
 

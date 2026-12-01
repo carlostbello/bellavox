@@ -85,6 +85,9 @@ public actor MeetingSession {
     private var peaks: [CaptureSourceID: Float] = [:]
     private var lastSignal: [CaptureSourceID: HostTime] = [:]
     private var levelOrigin: HostTime?
+    /// While true, microphone chunks are written as silence (the timeline keeps running, so the
+    /// tracks stay aligned). System audio is unaffected.
+    public private(set) var microphoneMuted = false
     private var consumer: Task<Void, Never>?
     /// Set synchronously before `start`'s first suspension so overlapping starts and a stop in the
     /// middle of a start are rejected instead of interleaving (Neon review 3, #1).
@@ -149,7 +152,7 @@ public actor MeetingSession {
         peaks = [:]
         lastSignal = [:]
         levelOrigin = origin
-        micMuted = false
+        microphoneMuted = false
 
         let stream: AsyncStream<SourcedCaptureEvent>
         do {
@@ -218,6 +221,7 @@ public actor MeetingSession {
         finished.endedAt = Date()
 
         let summary = MeetingRecordingSummary(header: finished, tracks: summaries, issues: issues)
+        microphoneMuted = false
         header = nil
         writers = [:]
         setState(.idle)
@@ -236,17 +240,41 @@ public actor MeetingSession {
         try await store.updateHeader(current)
     }
 
+    /// Mutes or unmutes the microphone track of the current recording. Returns the new state
+    /// (always false when nothing is recording).
+    @discardableResult
+    public func setMicrophoneMuted(_ muted: Bool) -> Bool {
+        guard header != nil, state.isRecording else {
+            microphoneMuted = false
+            return false
+        }
+        if microphoneMuted && !muted { lastSignal[.microphone] = clock.now() }
+        microphoneMuted = muted
+        if let muting = capture as? any MeetingMicrophoneMuting {
+            Task { await muting.setMicMuted(muted) }
+        }
+        LVLog.meetings.info("meeting mic muted=\(muted, privacy: .public)")
+        return muted
+    }
+
     // MARK: - Events
 
     private func handle(_ sourced: SourcedCaptureEvent) async {
         let source = sourced.source
         guard header != nil, let writer = writers[source], !failedSources.contains(source) else { return }
         switch sourced.event {
-        case .audio(let chunk):
+        case .audio(let incoming):
+            let mutedMic = source == .microphone && microphoneMuted
+            let chunk = mutedMic
+                ? PCMChunk(samples: [Float](repeating: 0, count: incoming.samples.count), start: incoming.start)
+                : incoming
             var peak: Float = 0
             for sample in chunk.samples { peak = max(peak, abs(sample)) }
             peaks[source] = min(peak, 1)
-            if peak > Self.digitalSilenceFloor { lastSignal[source] = clock.now() }
+            // A muted mic is silent on purpose: never let it trip the "no audio" warning.
+            if peak > Self.digitalSilenceFloor || mutedMic {
+                lastSignal[source] = clock.now()
+            }
             do {
                 try await writer.append(chunk)
                 sourcesWithAudio.insert(source)
@@ -282,13 +310,13 @@ public actor MeetingSession {
         await muting.setMicMuted(muted)
         // A deliberate mute is not "no audio": restart the silence clock on unmute so the
         // level warning does not fire for time spent muted.
-        if micMuted && !muted { lastSignal[.microphone] = clock.now() }
-        micMuted = muted
+        if microphoneMuted && !muted { lastSignal[.microphone] = clock.now() }
+        microphoneMuted = muted
         return true
     }
 
     /// Whether the microphone was last set muted in this meeting.
-    public private(set) var micMuted = false
+    public var micMuted: Bool { microphoneMuted }
 
     /// Below this peak a chunk counts as digital silence (≈ -100 dBFS).
     static let digitalSilenceFloor: Float = 1e-5
@@ -299,7 +327,7 @@ public actor MeetingSession {
         let now = clock.now()
         let origin = levelOrigin ?? current.origin
         return current.sources.filter { !failedSources.contains($0) }.map { source in
-            if source == .microphone && micMuted {
+            if source == .microphone && microphoneMuted {
                 return MeetingSourceLevel(source: source, peak: 0, silentSeconds: 0)
             }
             let since = lastSignal[source] ?? origin

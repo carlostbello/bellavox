@@ -8,6 +8,7 @@ import Foundation
 public struct DictionaryEntry: Sendable, Codable, Hashable, Identifiable {
     public var id: UUID
     /// Phrase as the model tends to produce it (matched case-insensitively on word boundaries).
+    /// Empty means "match `replacement` case-insensitively".
     public var heard: String
     /// Replacement text ("Spell as").
     public var replacement: String
@@ -191,6 +192,20 @@ public struct RuleContext: Sendable, Equatable {
     public var output: DictationOutputSettings
     /// Clipboard text for the clipboard phrase. Only fetched when the phrase was spoken.
     public var clipboardText: String?
+
+    public var style: DictationStyle {
+        get { output.defaultStyle }
+        set { output.defaultStyle = newValue }
+    }
+    public var removeFillers: Bool {
+        get { output.removeFillerWords }
+        set { output.removeFillerWords = newValue }
+    }
+    public var spokenFormatting: Bool {
+        get { output.spokenFormatting }
+        set { output.spokenFormatting = newValue }
+    }
+
     public init(
         dictionary: [DictionaryEntry] = [],
         targetBundleID: String? = nil,
@@ -203,6 +218,24 @@ public struct RuleContext: Sendable, Equatable {
         self.targetDomain = targetDomain
         self.output = output
         self.clipboardText = clipboardText
+    }
+
+    public init(
+        dictionary: [DictionaryEntry] = [],
+        targetBundleID: String? = nil,
+        style: DictationStyle,
+        removeFillers: Bool = false,
+        spokenFormatting: Bool = false
+    ) {
+        self.dictionary = dictionary
+        self.targetBundleID = targetBundleID
+        self.targetDomain = nil
+        self.output = DictationOutputSettings(
+            defaultStyle: style,
+            removeFillerWords: removeFillers,
+            spokenFormatting: spokenFormatting
+        )
+        self.clipboardText = nil
     }
 }
 

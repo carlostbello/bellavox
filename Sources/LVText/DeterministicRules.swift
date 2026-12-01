@@ -3,8 +3,10 @@ import LVCore
 
 /// Deterministic text rules applied to every dictation before optional cleanup.
 ///
-/// Order: collapse whitespace -> dictionary replacements -> capitalize the first word.
-/// The rules never invent punctuation, never reorder words and are total: any input,
+/// Order: collapse whitespace -> filler removal (optional) -> dictionary replacements ->
+/// spoken formatting (optional) -> style shaping (capitalization, casual trailing period, notes
+/// bullets). `.verbatim` applies whitespace and dictionary only.
+/// The rules never invent sentence punctuation, never reorder words and are total: any input,
 /// including empty or whitespace-only text, yields a value without trapping.
 public struct DeterministicRules: TextRuleApplying {
     public init() {}
@@ -12,10 +14,103 @@ public struct DeterministicRules: TextRuleApplying {
     public func apply(_ raw: String, context: RuleContext) -> String {
         let normalized = Self.collapseWhitespace(raw)
         if normalized.isEmpty { return "" }
-        let replaced = Self.applyDictionary(normalized, entries: context.dictionary)
-        // A dictionary replacement at the very start keeps the user's exact casing (e.g. "iPhone").
-        if replaced.startsWithReplacement { return replaced.text }
-        return Self.capitalizeFirstWord(replaced.text)
+        if context.style == .verbatim {
+            return Self.applyDictionary(normalized, entries: context.dictionary).text
+        }
+        let withoutFillers = context.removeFillers ? Self.removeFillers(normalized) : normalized
+        if withoutFillers.isEmpty { return "" }
+        let replaced = Self.applyDictionary(withoutFillers, entries: context.dictionary)
+        let formatted = context.spokenFormatting ? Self.applySpokenFormatting(replaced.text) : replaced.text
+        if formatted.isEmpty { return "" }
+        let lines = formatted.components(separatedBy: "\n")
+
+        switch context.style {
+        case .casual:
+            return Self.dropTrailingPeriod(formatted)
+        case .notes:
+            let items = Self.noteItems(lines)
+            if items.count >= 2 {
+                return items.map { "- " + Self.capitalizeFirstWord($0) }.joined(separator: "\n")
+            }
+            fallthrough
+        case .polished, .verbatim:
+            // A dictionary replacement at the very start keeps the user's exact casing (e.g. "iPhone").
+            return lines.enumerated().map { index, line in
+                if index == 0 && replaced.startsWithReplacement { return line }
+                return Self.capitalizeFirstWord(line)
+            }.joined(separator: "\n")
+        }
+    }
+
+    // MARK: - Fillers
+
+    /// Standalone hesitation sounds. Words that can carry meaning ("like", "so", "ah") stay.
+    static let fillerPattern = "(?<![\\p{L}\\p{N}_'’-])(?:u+m+|u+h+|uhm+|erm+|er|hmm+|mm+)(?![\\p{L}\\p{N}_'’-])"
+
+    /// Removes fillers and the comma that belonged to them, then tidies orphaned punctuation
+    /// ("So, um, I think" -> "So, I think"; "done, uh." -> "done.").
+    public static func removeFillers(_ text: String) -> String {
+        guard let filler = try? NSRegularExpression(pattern: fillerPattern + ",?", options: [.caseInsensitive]) else { return text }
+        var out = filler.stringByReplacingMatches(in: text, range: NSRange(text.startIndex..<text.endIndex, in: text), withTemplate: "")
+        out = collapseWhitespace(out)
+        out = replace(out, pattern: "\\s+([,.;:!?])", with: "$1")
+        out = replace(out, pattern: ",+([.;:!?])", with: "$1")
+        out = replace(out, pattern: ",{2,}", with: ",")
+        out = replace(out, pattern: "^[,;:]\\s*", with: "")
+        out = replace(out, pattern: "^[.]\\s*$", with: "")
+        return collapseWhitespace(out)
+    }
+
+    // MARK: - Spoken formatting
+
+    /// "new paragraph" -> blank line, "new line" -> line break. Punctuation the recognizer
+    /// attached after the command is absorbed; punctuation before it belongs to the preceding
+    /// sentence and stays. Line breaks are the only characters added.
+    public static func applySpokenFormatting(_ text: String) -> String {
+        let boundary = "(?<![\\p{L}\\p{N}_])"
+        let end = "(?![\\p{L}\\p{N}_])"
+        var out = replace(text, pattern: "[ \\t]*" + boundary + "new\\s+paragraph" + end + "[,.;:]?[ \\t]*", with: "\n\n", caseInsensitive: true)
+        out = replace(out, pattern: "[ \\t]*" + boundary + "new\\s+line" + end + "[,.;:]?[ \\t]*", with: "\n", caseInsensitive: true)
+        // Never more than one blank line, and no leading/trailing breaks.
+        out = replace(out, pattern: "[ \\t]*\n[ \\t]*", with: "\n")
+        out = replace(out, pattern: "\n{3,}", with: "\n\n")
+        return out.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    // MARK: - Styles
+
+    /// Casual: drop one final period (keeps "...", "?" and "!").
+    static func dropTrailingPeriod(_ text: String) -> String {
+        guard text.hasSuffix("."), !text.hasSuffix("..") else { return text }
+        return String(text.dropLast())
+    }
+
+    /// Notes: each line, and each sentence within a line, becomes one item (final period dropped).
+    static func noteItems(_ lines: [String]) -> [String] {
+        var items: [String] = []
+        for line in lines {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            guard !trimmed.isEmpty else { continue }
+            var current = ""
+            var index = trimmed.startIndex
+            while index < trimmed.endIndex {
+                let ch = trimmed[index]
+                current.append(ch)
+                let next = trimmed.index(after: index)
+                if ".!?".contains(ch), next == trimmed.endIndex || trimmed[next] == " " {
+                    items.append(current)
+                    current = ""
+                }
+                index = next
+            }
+            if !current.isEmpty { items.append(current) }
+        }
+        return items.map { dropTrailingPeriod($0.trimmingCharacters(in: .whitespaces)) }.filter { !$0.isEmpty }
+    }
+
+    static func replace(_ text: String, pattern: String, with template: String, caseInsensitive: Bool = false) -> String {
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: caseInsensitive ? [.caseInsensitive] : []) else { return text }
+        return regex.stringByReplacingMatches(in: text, range: NSRange(text.startIndex..<text.endIndex, in: text), withTemplate: template)
     }
 
     // MARK: - Whitespace

@@ -53,23 +53,58 @@ public enum DictationIntent: Sendable, Equatable {
     case cancel(at: HostTime, discard: Bool)
     /// Hold-Space mute boundary (hands-free only).
     case mute(Bool, at: HostTime)
+    /// First Esc during a long dictation when confirmation is on: nothing is cancelled yet; a
+    /// second Esc within `HotkeyConfiguration.cancelConfirmWindowSeconds` cancels. UI hint only.
+    case cancelArmed(at: HostTime)
+    /// The global Paste Last picker shortcut (Option-Shift-V) was pressed. UI signal only; the
+    /// dictation coordinator ignores it.
+    case openPasteLastPicker
 }
 
 public struct HotkeyConfiguration: Sendable, Codable, Equatable {
     public enum Trigger: String, Sendable, Codable, CaseIterable {
         case rightOption, rightCommand, function, leftControlOption
     }
+    /// Dictations at least this long ask for a second Esc before discarding (when enabled).
+    public static let longDictationSeconds: Double = 15
+    /// How long the first Esc stays armed.
+    public static let cancelConfirmWindowSeconds: Double = 3
+
     public var trigger: Trigger
     public var holdThresholdSeconds: Double
     public var tapTogglesHandsFree: Bool
     public var holdSpaceToMute: Bool
     public var escapeCancels: Bool
-    public init(trigger: Trigger = .rightOption, holdThresholdSeconds: Double = 0.25, tapTogglesHandsFree: Bool = true, holdSpaceToMute: Bool = true, escapeCancels: Bool = true) {
+    /// Require a second Esc to discard a dictation longer than `longDictationSeconds`.
+    public var confirmLongCancel: Bool
+    /// Recognize Option-Shift-V system-wide to open the Paste Last picker.
+    public var pasteLastPickerShortcut: Bool
+    public init(trigger: Trigger = .rightOption, holdThresholdSeconds: Double = 0.25, tapTogglesHandsFree: Bool = true, holdSpaceToMute: Bool = true, escapeCancels: Bool = true, confirmLongCancel: Bool = true, pasteLastPickerShortcut: Bool = true) {
         self.trigger = trigger
         self.holdThresholdSeconds = holdThresholdSeconds
         self.tapTogglesHandsFree = tapTogglesHandsFree
         self.holdSpaceToMute = holdSpaceToMute
         self.escapeCancels = escapeCancels
+        self.confirmLongCancel = confirmLongCancel
+        self.pasteLastPickerShortcut = pasteLastPickerShortcut
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case trigger, holdThresholdSeconds, tapTogglesHandsFree, holdSpaceToMute, escapeCancels
+        case confirmLongCancel, pasteLastPickerShortcut
+    }
+
+    /// Tolerant decoding: keys added after the first release take their defaults.
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let d = HotkeyConfiguration()
+        trigger = (try? c.decodeIfPresent(Trigger.self, forKey: .trigger)) ?? d.trigger
+        holdThresholdSeconds = try c.decodeIfPresent(Double.self, forKey: .holdThresholdSeconds) ?? d.holdThresholdSeconds
+        tapTogglesHandsFree = try c.decodeIfPresent(Bool.self, forKey: .tapTogglesHandsFree) ?? d.tapTogglesHandsFree
+        holdSpaceToMute = try c.decodeIfPresent(Bool.self, forKey: .holdSpaceToMute) ?? d.holdSpaceToMute
+        escapeCancels = try c.decodeIfPresent(Bool.self, forKey: .escapeCancels) ?? d.escapeCancels
+        confirmLongCancel = try c.decodeIfPresent(Bool.self, forKey: .confirmLongCancel) ?? d.confirmLongCancel
+        pasteLastPickerShortcut = try c.decodeIfPresent(Bool.self, forKey: .pasteLastPickerShortcut) ?? d.pasteLastPickerShortcut
     }
 }
 

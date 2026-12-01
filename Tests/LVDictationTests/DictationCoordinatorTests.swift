@@ -52,6 +52,7 @@ struct Harness {
         target: DeliveryTarget? = Harness.target,
         modelAvailable: Bool = true,
         output: DictationOutputSettings = DictationOutputSettings(),
+        style: DictationStyle? = nil,
         rules: any TextRuleApplying = UppercaseRules(),
         clipboard: String? = nil
     ) {
@@ -59,6 +60,9 @@ struct Harness {
         delivery = FakeDelivery(outcome: deliveryOutcome)
         cleaner = StubCleaner(outcome: cleanupOutcome)
         let probeTarget = target
+        var resolvedOutput = output
+        if let style { resolvedOutput.defaultStyle = style }
+        let finalOutput = resolvedOutput
         coordinator = DictationCoordinator(
             recorder: recorder,
             scheduler: scheduler,
@@ -67,7 +71,7 @@ struct Harness {
             delivery: delivery,
             history: history,
             targetProbe: { probeTarget },
-            settings: { AppSettings(appleIntelligenceCleanup: cleanupEnabled, output: output) },
+            settings: { AppSettings(appleIntelligenceCleanup: cleanupEnabled, output: finalOutput) },
             dictionary: { [] },
             clock: clock,
             modelAvailable: { modelAvailable },
@@ -340,6 +344,51 @@ struct Harness {
         await h.coordinator.handle(.stop(at: h.at(4)))
         await h.coordinator.awaitPendingWork()
         #expect(h.sessionEnds.count == 1)
+    }
+
+    // MARK: UX parity
+
+    @Test func historyRecordsTargetApp() async {
+        let h = Harness()
+        await h.dictate()
+        await h.coordinator.awaitPendingWork()
+        #expect(await h.history.entries.first?.targetBundleID == "com.example.notes")
+    }
+
+    @Test func cleanupRunsOnlyForPolishedStyle() async {
+        for style in [DictationStyle.casual, .notes, .verbatim] {
+            let h = Harness(cleanupEnabled: true, cleanupOutcome: .cleaned("Cleaned."), style: style)
+            await h.dictate()
+            await h.coordinator.awaitPendingWork()
+            #expect(await h.cleaner.calls.isEmpty)
+            #expect(await h.delivery.delivered.map { $0.1 } == ["HELLO WORLD"])
+        }
+        let polished = Harness(cleanupEnabled: true, cleanupOutcome: .cleaned("Cleaned."), style: .polished)
+        await polished.dictate()
+        await polished.coordinator.awaitPendingWork()
+        #expect(await polished.delivery.delivered.map { $0.1 } == ["Cleaned."])
+    }
+
+    @Test func pickerPasteAndCopyUseGuardedDelivery() async {
+        let h = Harness(deliveryOutcome: .held(.secureInput))
+        let outcome = await h.coordinator.paste("earlier text")
+        #expect(outcome == .held(.secureInput))
+        #expect(await h.delivery.delivered.map { $0.1 } == ["earlier text"])
+        #expect(await h.coordinator.state == .held(.secureInput))
+        await h.coordinator.copy("copied text")
+        #expect(await h.delivery.copied == ["copied text"])
+        #expect(await h.coordinator.paste("") == nil)
+    }
+
+    @Test func uiSignalIntentsDoNotTouchDictation() async {
+        let h = Harness()
+        await h.coordinator.handle(.start(at: h.at(1)))
+        await h.coordinator.handle(.cancelArmed(at: h.at(2)))
+        await h.coordinator.handle(.openPasteLastPicker)
+        #expect(await h.coordinator.state == .recording(mode: .pushToTalk, muted: false))
+        await h.coordinator.handle(.stop(at: h.at(3)))
+        await h.coordinator.awaitPendingWork()
+        #expect(await h.delivery.delivered.count == 1)
     }
 }
 

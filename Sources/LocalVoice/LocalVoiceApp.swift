@@ -12,8 +12,7 @@ struct LocalVoiceApp: App {
         MenuBarExtra {
             MenuContent(model: appDelegate.model)
         } label: {
-            Image(systemName: appDelegate.model.menuBarSymbol)
-                .accessibilityLabel("Local Voice")
+            MenuBarLabel(model: appDelegate.model)
         }
     }
 }
@@ -44,6 +43,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             NSApp.reply(toApplicationShouldTerminate: true)
         }
         return .terminateLater
+    }
+}
+
+/// Menu bar icon, plus the live `MM:SS` of a recording meeting beside it.
+struct MenuBarLabel: View {
+    let model: AppModel
+
+    var body: some View {
+        if let elapsed = model.menuBarElapsedText {
+            HStack(spacing: 4) {
+                Image(systemName: model.menuBarSymbol)
+                Text(elapsed).monospacedDigit()
+            }
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel("Local Voice, meeting recording \(elapsed)")
+        } else {
+            Image(systemName: model.menuBarSymbol)
+                .accessibilityLabel("Local Voice")
+        }
     }
 }
 
@@ -81,8 +99,17 @@ struct MenuContent: View {
             Task { await model.copyLast() }
         }
         .disabled(!model.hasLastResult)
+        Button("Paste from History…") {
+            // Let the menu close first so the picker opens over the user's app.
+            Task {
+                try? await Task.sleep(for: .milliseconds(150))
+                model.openPasteLastPicker()
+            }
+        }
+        .keyboardShortcut("v", modifiers: [.option, .shift])
+        Button("Dictation History…") { model.openHistory() }
         Divider()
-        Button(model.startingMeeting ? "Starting Meeting…" : model.isMeetingStopping ? "Stopping Meeting…" : model.isMeetingRecording ? "Stop Meeting" : "Start Meeting") {
+        Button(model.startingMeeting ? "Starting Meeting…" : model.isMeetingStopping ? "Stopping Meeting…" : model.isMeetingRecording ? "Stop Meeting (\(ElapsedFormat.string(model.meetingElapsed)))" : "Start Meeting") {
             Task { await model.toggleMeeting() }
         }
         .disabled(model.startingMeeting || model.isMeetingStopping)

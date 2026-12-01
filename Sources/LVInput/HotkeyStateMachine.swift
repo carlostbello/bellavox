@@ -55,6 +55,7 @@ public enum KeyCode {
     public static let leftControl: UInt16 = 59
     public static let rightOption: UInt16 = 61
     public static let function: UInt16 = 63
+    public static let v: UInt16 = 9
 }
 
 /// One keyboard event as seen by the tap, reduced to plain values.
@@ -100,6 +101,10 @@ public struct HotkeyDecision: Sendable, Equatable {
 /// - Quick release -> `.continueHandsFree` if `tapTogglesHandsFree`, else `.cancel(discard: true)`.
 /// - Next trigger press in hands-free -> `.stop`.
 /// - Esc in any active state -> `.cancel(discard: false)`, swallowed (down, repeats and up).
+///   With `confirmLongCancel`, a session older than `longDictationSeconds` first emits
+///   `.cancelArmed` and only a second Esc within `cancelConfirmWindowSeconds` cancels.
+/// - Option-Shift-V (no Command/Control) -> `.openPasteLastPicker`, swallowed. Inside the
+///   trigger's chord window it also cancels the blip like any other chord.
 /// - Space in hands-free, bare, no secure input -> swallowed; `.mute(true)` on down,
 ///   `.mute(false)` on up. Any exit while muted emits `.mute(false)` first.
 /// - A non-modifier key pressed while the trigger is held but before the hold threshold is a
@@ -127,6 +132,11 @@ public struct HotkeyStateMachine: Sendable {
     public private(set) var triggerDown = false
     private var swallowEscapeUntilUp = false
     private var swallowSpaceUntilUp = false
+    private var swallowPickerKeyUntilUp = false
+    /// When the current session started (trigger press from idle/finalizing).
+    private var sessionStart: HostTime?
+    /// First Esc of a long-dictation cancel confirmation.
+    private var cancelArmedAt: HostTime?
 
     public init(configuration: HotkeyConfiguration = HotkeyConfiguration()) {
         self.configuration = configuration
@@ -155,6 +165,13 @@ public struct HotkeyStateMachine: Sendable {
     /// The coordinator ended the session for a non-key reason (error, max length, delivered).
     public mutating func sessionEnded() {
         state = triggerDown ? .chordSuppressed : .idle
+        cancelArmedAt = nil
+    }
+
+    /// True while a first Esc is waiting for its confirming second press.
+    public func isCancelArmed(at time: HostTime) -> Bool {
+        guard let armed = cancelArmedAt else { return false }
+        return time.seconds(since: armed) <= HotkeyConfiguration.cancelConfirmWindowSeconds
     }
 
     /// The pipeline of the last stopped job finished: leave `.finalizing` only. Any other state
@@ -183,6 +200,7 @@ public struct HotkeyStateMachine: Sendable {
         // Key-ups may have been lost while disabled: close mute, stop swallowing.
         swallowSpaceUntilUp = false
         swallowEscapeUntilUp = false
+        swallowPickerKeyUntilUp = false
         if case .handsFreeMuted = state {
             state = .handsFree
             return HotkeyDecision(intents: [.mute(false, at: event.time)])
@@ -200,6 +218,8 @@ public struct HotkeyStateMachine: Sendable {
         switch state {
         case .idle, .finalizing:
             state = .pressed(since: time)
+            sessionStart = time
+            cancelArmedAt = nil
             return HotkeyDecision(intents: [.start(at: time)])
         case .handsFree:
             state = .finalizing(since: time)
@@ -237,6 +257,12 @@ public struct HotkeyStateMachine: Sendable {
         if event.keyCode == KeyCode.escape {
             if swallowEscapeUntilUp { return HotkeyDecision(swallow: true) }
             if configuration.escapeCancels && isActive && !event.isAutorepeat {
+                if needsCancelConfirmation(at: event.time) {
+                    cancelArmedAt = event.time
+                    swallowEscapeUntilUp = true
+                    return HotkeyDecision(swallow: true, intents: [.cancelArmed(at: event.time)])
+                }
+                cancelArmedAt = nil
                 var intents: [DictationIntent] = []
                 if isMuted { intents.append(.mute(false, at: event.time)) }
                 intents.append(.cancel(at: event.time, discard: false))
@@ -245,6 +271,25 @@ public struct HotkeyStateMachine: Sendable {
                 return HotkeyDecision(swallow: true, intents: intents)
             }
             return .pass
+        }
+
+        if event.keyCode == KeyCode.v {
+            if swallowPickerKeyUntilUp { return HotkeyDecision(swallow: true) }
+            if isPickerShortcut(event) {
+                var intents: [DictationIntent] = []
+                if case .pressed(let since) = state, event.time.seconds(since: since) < configuration.holdThresholdSeconds {
+                    // The trigger was the Option half of the chord: drop the blip.
+                    state = .chordSuppressed
+                    intents.append(.cancel(at: event.time, discard: true))
+                }
+                if case .pressed = state {
+                    // Past the hold threshold this is a real push-to-talk; leave the key alone.
+                } else {
+                    swallowPickerKeyUntilUp = true
+                    intents.append(.openPasteLastPicker)
+                    return HotkeyDecision(swallow: true, intents: intents)
+                }
+            }
         }
 
         if event.keyCode == KeyCode.space {
@@ -275,6 +320,10 @@ public struct HotkeyStateMachine: Sendable {
             swallowEscapeUntilUp = false
             return HotkeyDecision(swallow: true)
         }
+        if event.keyCode == KeyCode.v, swallowPickerKeyUntilUp {
+            swallowPickerKeyUntilUp = false
+            return HotkeyDecision(swallow: true)
+        }
         if event.keyCode == KeyCode.space, swallowSpaceUntilUp {
             swallowSpaceUntilUp = false
             if case .handsFreeMuted = state {
@@ -287,6 +336,21 @@ public struct HotkeyStateMachine: Sendable {
     }
 
     // MARK: - Helpers
+
+    private func isPickerShortcut(_ event: HotkeyEvent) -> Bool {
+        configuration.pasteLastPickerShortcut
+            && !event.isAutorepeat
+            && event.modifiers.contains(.option)
+            && event.modifiers.contains(.shift)
+            && event.modifiers.isDisjoint(with: [.command, .control])
+    }
+
+    /// A long session asks for a second Esc; the second Esc inside the window cancels.
+    private func needsCancelConfirmation(at time: HostTime) -> Bool {
+        guard configuration.confirmLongCancel, let start = sessionStart else { return false }
+        guard time.seconds(since: start) >= HotkeyConfiguration.longDictationSeconds else { return false }
+        return !isCancelArmed(at: time)
+    }
 
     private mutating func expireFinalizing(at time: HostTime) {
         if case .finalizing(let since) = state, time.seconds(since: since) > Self.finalizingTimeoutSeconds {

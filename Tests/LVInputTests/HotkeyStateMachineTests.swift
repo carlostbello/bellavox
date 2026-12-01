@@ -364,4 +364,74 @@ import Testing
         // LVDelivery duplicates this constant; both test targets pin the same literal.
         #expect(SyntheticEventTag.value == 0x4C56_4F49_4345)
     }
+
+    // MARK: Long-dictation cancel confirmation
+
+    @Test func shortDictationCancelsOnFirstEsc() {
+        var m = handsFree()
+        let d = m.handle(key(.keyDown, KeyCode.escape, 5))
+        #expect(d == HotkeyDecision(swallow: true, intents: [.cancel(at: at(5), discard: false)]))
+    }
+
+    @Test func longDictationNeedsSecondEscWithinWindow() {
+        var m = handsFree()
+        let first = m.handle(key(.keyDown, KeyCode.escape, 20))
+        #expect(first == HotkeyDecision(swallow: true, intents: [.cancelArmed(at: at(20))]))
+        #expect(m.state == .handsFree)
+        #expect(m.isCancelArmed(at: at(21)))
+        #expect(m.handle(key(.keyUp, KeyCode.escape, 20.1)).swallow)
+        let second = m.handle(key(.keyDown, KeyCode.escape, 21))
+        #expect(second == HotkeyDecision(swallow: true, intents: [.cancel(at: at(21), discard: false)]))
+        #expect(m.state == .idle)
+    }
+
+    @Test func armedEscExpires() {
+        var m = handsFree()
+        _ = m.handle(key(.keyDown, KeyCode.escape, 20))
+        _ = m.handle(key(.keyUp, KeyCode.escape, 20.1))
+        let late = m.handle(key(.keyDown, KeyCode.escape, 30))
+        #expect(late.intents == [.cancelArmed(at: at(30))])
+    }
+
+    @Test func confirmationCanBeDisabled() {
+        var m = machine { $0.confirmLongCancel = false }
+        _ = m.handle(rightOptionDown(0))
+        _ = m.handle(rightOptionUp(0.1))
+        let d = m.handle(key(.keyDown, KeyCode.escape, 60))
+        #expect(d.intents == [.cancel(at: at(60), discard: false)])
+    }
+
+    // MARK: Paste Last picker shortcut
+
+    @Test func optionShiftVOpensPickerAndIsSwallowed() {
+        var m = machine()
+        let down = m.handle(key(.keyDown, KeyCode.v, 1, mods: [.option, .shift, .leftOption]))
+        #expect(down == HotkeyDecision(swallow: true, intents: [.openPasteLastPicker]))
+        #expect(m.handle(key(.keyDown, KeyCode.v, 1.1, mods: [.option, .shift], repeat: true)).swallow)
+        #expect(m.handle(key(.keyUp, KeyCode.v, 1.2, mods: [.option, .shift])).swallow)
+        #expect(m.handle(key(.keyDown, KeyCode.v, 2)) == .pass)
+    }
+
+    @Test func otherChordsWithVPass() {
+        var m = machine()
+        #expect(m.handle(key(.keyDown, KeyCode.v, 1, mods: [.command])) == .pass)
+        #expect(m.handle(key(.keyDown, KeyCode.v, 2, mods: [.option, .shift, .command])) == .pass)
+        #expect(m.handle(key(.keyDown, KeyCode.v, 3, mods: [.option])) == .pass)
+        var off = machine { $0.pasteLastPickerShortcut = false }
+        #expect(off.handle(key(.keyDown, KeyCode.v, 1, mods: [.option, .shift])) == .pass)
+    }
+
+    @Test func pickerShortcutWithRightOptionTriggerCancelsTheBlip() {
+        var m = machine()
+        _ = m.handle(rightOptionDown(0, extra: [.shift]))
+        let d = m.handle(key(.keyDown, KeyCode.v, 0.1, mods: [.option, .rightOption, .shift]))
+        #expect(d == HotkeyDecision(swallow: true, intents: [.cancel(at: at(0.1), discard: true), .openPasteLastPicker]))
+        #expect(m.state == .chordSuppressed)
+    }
+
+    @Test func pickerShortcutDuringPushToTalkPasses() {
+        var m = machine()
+        _ = m.handle(rightOptionDown(0))
+        #expect(m.handle(key(.keyDown, KeyCode.v, 1, mods: [.option, .rightOption, .shift])) == .pass)
+    }
 }

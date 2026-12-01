@@ -13,6 +13,9 @@ Local Voice runs speech recognition (NVIDIA Parakeet TDT 0.6B v2) and speaker di
 - **Guarded delivery** — Focus, secure-input, and pasteboard ownership handshake (`changeCount`) with layout-resolved `Cmd+V` (never `Return`) plus **Paste Last** / **Copy Last** recovery.
 - **Deterministic rules + optional Apple Intelligence cleanup** — Editable dictionary and deterministic Swift text rules always run first; optional on-device Foundation Models cleanup is strictly bounded (1,200-char cap, 3.0 s deadline, output validator) and falls back cleanly when disabled or unavailable.
 - **Local meeting transcription & speaker diarization** — Independent microphone (`AVAudioEngine`) and system audio (Core Audio process tap) CAF tracks on a shared monotonic host-time clock, post-call windowed ASR + per-track Sortformer speaker attribution, editable transcript/speaker labels, per-segment audio playback, and Markdown / SRT / JSON export.
+- **Paste Last picker (`⌥⇧V`)** — Non-activating floating panel listing recent dictations (search, target app, raw → final word diff); `↑`/`↓`, `Return` pastes through guarded delivery, `⌘C` copies, `Esc` closes.
+- **Meeting capsule & live timer** — Floating pill with recording dot, live `MM:SS` and level bars that expands to Mute Mic / Stop / Copy Transcript / Copy Agent Prompt / Open; "Call detected" offer when a call app starts using the microphone, and a "Call ended" card after stopping. The elapsed time also shows beside the menu bar icon. All overlays are excluded from screen shares (`sharingType = .none`, Settings toggle, default on).
+- **Dictation history & styles** — Searchable history window with stats strip (dictations, words, average WPM), raw-vs-final inspector and multi-select delete; Polished / Casual / Notes / Verbatim styles, filler-word removal, spoken "new line" / "new paragraph", "Spell as" / "Misheard as" vocabulary, and a second-`Esc` confirmation before discarding long dictations. Meeting segments can be deleted (restorable edits overlay) and exported as an AI agent prompt.
 - **Zero-dependency, offline-first design** — No SwiftPM dependencies, no embedded downloader, no telemetry, and no local HTTP server. Model assets are verified file-by-file (byte size + SHA-256) against [`Support/ModelManifest.json`](Support/ModelManifest.json) before loading.
 
 ## Requirements
@@ -33,7 +36,7 @@ Scripts/check-deps.sh
 swift build -c debug -Xswiftc -warnings-as-errors
 swift build -c release -Xswiftc -warnings-as-errors
 
-# Run all 352 headless tests (no models, microphone, or TCC grants required)
+# Run all 385 headless tests (no models, microphone, or TCC grants required)
 swift test --parallel
 ```
 

@@ -142,6 +142,9 @@ public actor DictationCoordinator {
             await cancel(at: at, discard: discard)
         case .mute(let muted, let at):
             await mute(muted, at: at)
+        case .cancelArmed, .openPasteLastPicker:
+            // UI signals carried on the intent stream; the app layer reacts to them.
+            break
         }
     }
 
@@ -159,6 +162,14 @@ public actor DictationCoordinator {
     @discardableResult
     public func pasteLast() async -> DeliveryOutcome? {
         guard let text = await recoverableText() else { return nil }
+        return await paste(text)
+    }
+
+    /// Pastes an earlier dictation (Paste Last picker) into the current frontmost app after the
+    /// same safety gates as Paste Last. A refused guard surfaces as `.held` in the HUD.
+    @discardableResult
+    public func paste(_ text: String) async -> DeliveryOutcome? {
+        guard !text.isEmpty else { return nil }
         let outcome = await delivery.pasteLast(text)
         if case .held(let reason) = outcome, recording == nil, !state.isBusy {
             setState(.held(reason), transient: configuration.heldStateDuration)
@@ -172,6 +183,12 @@ public actor DictationCoordinator {
         guard let text = await recoverableText() else { return false }
         await delivery.copyForRecovery(text)
         return true
+    }
+
+    /// Copies arbitrary earlier text (Paste Last picker, history) as an explicit user action.
+    public func copy(_ text: String) async {
+        guard !text.isEmpty else { return }
+        await delivery.copyForRecovery(text)
     }
 
     public func hasRecoverableResult() async -> Bool {
