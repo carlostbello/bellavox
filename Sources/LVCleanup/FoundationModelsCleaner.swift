@@ -103,8 +103,12 @@ public struct FoundationModelsCleaner: TextCleaning {
     /// child, so a generation call that ignored cancellation would hold the caller past the
     /// deadline. Here the loser is cancelled and abandoned.
     static func race(client: any LanguageModelClient, prompt: String, maximumResponseTokens: Int, deadline: ContinuousClock.Instant) async -> RaceOutcome {
+        await race(client: client, prompt: prompt, instructions: Self.instructions, maximumResponseTokens: maximumResponseTokens, deadline: deadline)
+    }
+
+    /// Same race with caller-supplied instructions (meeting notes and chapter judgements).
+    static func race(client: any LanguageModelClient, prompt: String, instructions: String, maximumResponseTokens: Int, deadline: ContinuousClock.Instant) async -> RaceOutcome {
         let gate = FirstOutcome()
-        let instructions = Self.instructions
         let generation = Task {
             do {
                 let text = try await client.respond(prompt: prompt, instructions: instructions, maximumResponseTokens: maximumResponseTokens)

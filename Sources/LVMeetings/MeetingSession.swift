@@ -117,7 +117,7 @@ public actor MeetingSession {
     }
 
     @discardableResult
-    public func start(title: String, sources: Set<CaptureSourceID> = Set(CaptureSourceID.allCases)) async throws -> MeetingID {
+    public func start(title: String, sources: Set<CaptureSourceID> = Set(CaptureSourceID.allCases), calendar: MeetingCalendarContext? = nil) async throws -> MeetingID {
         guard header == nil, consumer == nil, !starting, stopTask == nil else { throw MeetingSessionError.alreadyRecording }
         starting = true
         defer { starting = false }
@@ -125,7 +125,7 @@ public actor MeetingSession {
         guard !ordered.isEmpty else { throw MeetingSessionError.noSources }
 
         let origin = clock.now()
-        let newHeader = MeetingHeader(title: title, origin: origin, sources: ordered)
+        let newHeader = MeetingHeader(title: title, origin: origin, sources: ordered, calendar: calendar)
         try await store.create(newHeader)
 
         var opened: [CaptureSourceID: any TrackWriting] = [:]
@@ -223,6 +223,16 @@ public actor MeetingSession {
         LVLog.meetings.info("meeting stopped tracks=\(summaries.count, privacy: .public) issues=\(summary.issues.count, privacy: .public)")
         try await store.updateHeader(finished)
         return summary
+    }
+
+    /// Stores live meeting intelligence (provisional notes, chapters) on the recording's header
+    /// and persists it. A `nil` argument leaves that field unchanged.
+    public func updateIntelligence(notes: MeetingNotes? = nil, chapters: [MeetingChapter]? = nil) async throws {
+        guard var current = header else { throw MeetingSessionError.notRecording }
+        if let notes { current.notes = notes }
+        if let chapters { current.chapters = chapters }
+        header = current
+        try await store.updateHeader(current)
     }
 
     // MARK: - Events

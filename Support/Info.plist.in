@@ -44,6 +44,8 @@
 	<false/>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>Local Voice records your microphone to transcribe dictation and meetings on this Mac. Audio is not sent anywhere.</string>
+	<key>NSCalendarsFullAccessUsageDescription</key>
+	<string>Local Voice reads your calendar on this Mac to name meetings, list attendees and recognise call links. Calendar data is not sent anywhere.</string>
 	<key>NSAudioCaptureUsageDescription</key>
 	<string>Local Voice records system audio during a meeting you start, to transcribe other participants on this Mac. Audio is not sent anywhere.</string>
 </dict>
