@@ -1,6 +1,6 @@
 # Test plan
 
-Status: **Tier 0 passed natively on 2026-11-21** (see [`docs/implementation-plan.md` §8](implementation-plan.md#8-verification-status)). **Tiers 1–3 have not been run yet** (no model weights provisioned, no GUI/TCC session, no bare-metal timing). Every Tier 1–3 "evidence recorded" cell remains blank until a run fills it.
+Status: **Tier 0 and core Tier 1 Core ML checks passed natively on 2026-12-01** on Apple Silicon (macOS 27.0.1, Swift 6.4) with provisioned weights (`Scripts/provision-models.sh --i-am-approved`) and synthetic speech/multi-speaker WAVs (see table below). LibriSpeech/AMI corpus WER/DER and interactive GUI/TCC Tier 2/3 checks remain to be run by the user.
 
 Sources: [Neon §8](plan-inputs/neon.md#8-test-design), [acceptance](acceptance.md),
 [implementation plan §5 and §7](implementation-plan.md).
@@ -81,12 +81,12 @@ LV_MODELS_DIR="$LV_MODELS_DIR" LV_FIXTURES_DIR="$PWD/Fixtures/audio" swift test 
 
 | Check | Pass criterion | Evidence recorded |
 | --- | --- | --- |
-| T1-1 `lvtool assets verify` | both components `OK`, exit 0; output attached | |
-| T1-2 LibriSpeech transcript | WER ≤ 0.08, exit 0 | |
-| T1-3 silence | empty text / rejected as silence, exit 0 | |
-| T1-4 70 s long-form | monotonic word times, no seam drops/duplicates against `long-70s.txt`, exit 0 | |
-| T1-5 AMI diarization | ≥ 3 distinct speakers; DER recorded with stated collar/overlap rules | |
-| T1-6 bench | cold and warm times per compute unit recorded (VM numbers are not latency evidence) | |
+| T1-1 `lvtool assets verify` | both components `OK`, exit 0; output attached | 2026-12-01 (`0d2e2ec`, macOS 27.0.1 arm64): `asr` (21 files, 464,413,247 B, 0.2 s) and `diarizer` (11 files, 255,250,294 B, 0.1 s) both `OK` |
+| T1-2 LibriSpeech transcript | WER ≤ 0.08, exit 0 | Partial (2026-12-01): 8.08 s macOS `say` speech clip transcribed word-perfect; LibriSpeech corpus fixture pending |
+| T1-3 silence | empty text / rejected as silence, exit 0 | 2026-12-01 (`0d2e2ec`): 5.00 s silence rejected as empty, exit 0 (0.251 s) |
+| T1-4 70 s long-form | monotonic word times, no seam drops/duplicates against `long-70s.txt`, exit 0 | Partial (2026-12-01): 33.94 s 3-window clip word-perfect & monotonic in 0.457 s (RTF 0.013); 70 s LibriSpeech fixture pending |
+| T1-5 AMI diarization | ≥ 3 distinct speakers; DER recorded with stated collar/overlap rules | Partial (2026-12-01): 33.94 s 3-speaker clip detected all 3 speakers + re-identified returning speakers (93.0–99.7% conf) in 2.34 s; AMI DER pending |
+| T1-6 bench | cold and warm times per compute unit recorded (VM numbers are not latency evidence) | 2026-12-01 (`0d2e2ec`, bare-metal Apple Silicon): 10 s audio cold load 0.260 s, warm mean 0.036 s (RTF 0.0036) |
 | T1-7 missing models | exit 3 with "model missing" | |
 | T1-8 wrong hash | flip one byte in a copy of `parakeet_vocab.json` under a scratch `LV_MODELS_DIR`: `assets verify` exits 4 | |
 | T1-9 unexpected file | add a file to a scratch copy: exit 5 | |
