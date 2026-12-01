@@ -42,15 +42,11 @@ func printError(_ message: String) {
     FileHandle.standardError.write(Data((message + "\n").utf8))
 }
 
-/// Manifest location: `--manifest <path>`, else `$LV_MANIFEST`, else `./Support/ModelManifest.json`.
+/// Manifest location: `--manifest <path>`, else `$LV_MANIFEST`, else the manifest bundled next to
+/// the executable (`LocalVoice.app/Contents/Resources/ModelManifest.json`), else
+/// `./Support/ModelManifest.json` (see `ModelAssetStore.toolManifestURL`).
 func resolveManifestURL(_ args: [String]) -> URL {
-    if let path = argValue(args, "--manifest") { return URL(fileURLWithPath: path) }
-    if let path = ProcessInfo.processInfo.environment["LV_MANIFEST"], !path.isEmpty {
-        return URL(fileURLWithPath: path)
-    }
-    return URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
-        .appendingPathComponent("Support", isDirectory: true)
-        .appendingPathComponent("ModelManifest.json")
+    ModelAssetStore.toolManifestURL(explicitPath: argValue(args, "--manifest"))
 }
 
 /// Loads the manifest (see `resolveManifestURL`) and builds a store over the default search roots.

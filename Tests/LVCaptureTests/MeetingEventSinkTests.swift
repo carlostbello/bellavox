@@ -114,6 +114,113 @@ import Testing
         #expect(end == nil)
     }
 
+    @Test func finishDeliversPendingGapsWhileTheAudioBufferIsCompletelyFull() async throws {
+        let (stream, sink) = MeetingEventSink.make(capacity: 2)
+        for i in 0..<5 { sink.yield(Self.chunk(i)) }                       // 0, 1 buffered; 2...4 dropped
+        for i in 0..<3 { sink.yield(Self.chunk(i, source: .systemAudio)) } // all dropped
+        #expect(sink.droppedCount(for: .microphone) == 3)
+        #expect(sink.droppedCount(for: .systemAudio) == 3)
+        sink.finish()                                                      // no slot was ever freed
+
+        var iterator = stream.makeAsyncIterator()
+        var events: [SourcedCaptureEvent] = []
+        while let event = await Self.next(&iterator) { events.append(event) }
+        #expect(events.count == 4)
+        guard events.count == 4 else { return }
+        guard case .audio = events[0].event, case .audio = events[1].event else {
+            Issue.record("buffered audio must come first")
+            return
+        }
+        guard case .gap(let micGap) = events[2].event, case .gap(let systemGap) = events[3].event else {
+            Issue.record("expected both overflow gaps before the end, got \(events)")
+            return
+        }
+        #expect(events[2].source == .microphone)
+        #expect(micGap.reason == .overflow)
+        #expect(micGap.start == Self.origin.adding(seconds: 0.02))
+        #expect(micGap.end == Self.origin.adding(seconds: 0.05))
+        #expect(events[3].source == .systemAudio)
+        #expect(systemGap.reason == .overflow)
+        #expect(systemGap.start == Self.origin)
+        #expect(systemGap.end == Self.origin.adding(seconds: 0.03))
+    }
+
+    @Test func failedIsDeliveredWhileTheAudioBufferIsCompletelyFull() async throws {
+        let (stream, sink) = MeetingEventSink.make(capacity: 2)
+        for i in 0..<4 { sink.yield(Self.chunk(i, source: .systemAudio)) }  // 0, 1 buffered; 2, 3 dropped
+        sink.yield(SourcedCaptureEvent(source: .systemAudio, event: .failed(.tapCreationFailed(status: -1))))
+        sink.yield(SourcedCaptureEvent(source: .microphone, event: .deviceChanged))
+        sink.yield(Self.chunk(9))                                           // still full: dropped
+        #expect(sink.droppedCount(for: .systemAudio) == 2)
+        #expect(sink.droppedCount(for: .microphone) == 1)
+
+        var iterator = stream.makeAsyncIterator()
+        _ = await Self.next(&iterator)
+        _ = await Self.next(&iterator)
+        // The system overflow gap is reported before the failure, then the failure itself.
+        let gapEvent = try #require(await Self.next(&iterator))
+        guard case .gap(let gap) = gapEvent.event else {
+            Issue.record("expected the overflow gap before .failed, got \(gapEvent.event)")
+            return
+        }
+        #expect(gapEvent.source == .systemAudio)
+        #expect(gap.reason == .overflow)
+        #expect(gap.start == Self.origin.adding(seconds: 0.02))
+        #expect(gap.end == Self.origin.adding(seconds: 0.04))
+        let failed = try #require(await Self.next(&iterator))
+        #expect(failed.source == .systemAudio)
+        guard case .failed(let error) = failed.event else {
+            Issue.record("expected .failed, got \(failed.event)")
+            return
+        }
+        #expect(error == .tapCreationFailed(status: -1))
+        let changed = try #require(await Self.next(&iterator))
+        #expect(changed.source == .microphone)
+        guard case .deviceChanged = changed.event else {
+            Issue.record("expected .deviceChanged, got \(changed.event)")
+            return
+        }
+
+        sink.finish()
+        guard case .gap(let micGap)? = await Self.next(&iterator)?.event else {
+            Issue.record("expected the microphone's overflow gap at finish")
+            return
+        }
+        #expect(micGap.start == Self.origin.adding(seconds: 0.09))
+        let end = await Self.next(&iterator)
+        #expect(end == nil)
+    }
+
+    @Test func aParkedConsumerIsWokenByLaterEvents() async throws {
+        let (stream, sink) = MeetingEventSink.make(capacity: 4)
+        let consumer = Task {
+            var count = 0
+            for await _ in stream { count += 1 }
+            return count
+        }
+        try await Task.sleep(for: .milliseconds(20))     // let the consumer park on an empty queue
+        for i in 0..<3 { sink.yield(Self.chunk(i)) }
+        sink.finish()
+        #expect(await consumer.value == 3)
+        sink.yield(Self.chunk(3))                         // after finish: ignored
+    }
+
+    @Test func cancellingTheConsumerEndsTheStream() async throws {
+        let (stream, sink) = MeetingEventSink.make(capacity: 4)
+        let consumer = Task {
+            var count = 0
+            for await _ in stream { count += 1 }
+            return count
+        }
+        sink.yield(Self.chunk(0))
+        try await Task.sleep(for: .milliseconds(20))
+        consumer.cancel()
+        let count = await consumer.value
+        #expect(count <= 1)
+        sink.yield(Self.chunk(1))                         // after termination: ignored, not counted as a drop
+        #expect(sink.droppedCount(for: .microphone) == 0)
+    }
+
     @Test func engineUsesABoundedBufferByDefault() async {
         #expect(MeetingCaptureEngine.defaultEventBufferCapacity == MeetingEventSink.defaultCapacity)
         #expect(MeetingCaptureEngine.defaultEventBufferCapacity > 0)
@@ -157,5 +264,77 @@ import Testing
         )
         token.block(1, &address)                       // the unknown device reads as no rate anyway
         #expect(token.initialRate == 48_000)
+    }
+}
+
+@Suite struct SystemRestartBackoffTests {
+    struct Transient: Error {}
+
+    /// Records requested sleeps instead of sleeping.
+    final class Sleeps: @unchecked Sendable {
+        var requested: [Duration] = []
+    }
+
+    @Test func defaultScheduleIsThreeRetries() {
+        #expect(SystemRestartBackoff.systemAudio.delays == [.milliseconds(250), .milliseconds(500), .milliseconds(1000)])
+        #expect(SystemRestartBackoff.systemAudio.maxAttempts == 4)
+    }
+
+    @Test func transientFailuresAreRetriedUntilSuccess() async {
+        let sleeps = Sleeps()
+        var calls = 0
+        let outcome = await SystemRestartBackoff.systemAudio.run(
+            sleep: { sleeps.requested.append($0) },
+            attempt: { () throws -> String in
+                calls += 1
+                if calls < 3 { throw Transient() }
+                return "tap"
+            }
+        )
+        guard case .succeeded(let value, let attempts) = outcome else {
+            Issue.record("expected success, got \(outcome)")
+            return
+        }
+        #expect(value == "tap")
+        #expect(attempts == 3)
+        #expect(sleeps.requested == [.milliseconds(250), .milliseconds(500)])
+    }
+
+    @Test func persistentFailureGivesUpAfterEveryRetryWithTheLastError() async {
+        let sleeps = Sleeps()
+        var calls = 0
+        let outcome = await SystemRestartBackoff.systemAudio.run(
+            sleep: { sleeps.requested.append($0) },
+            attempt: { () throws -> Int in
+                calls += 1
+                throw CaptureError.tapCreationFailed(status: OSStatus(calls))
+            }
+        )
+        guard case .failed(let error, let attempts) = outcome else {
+            Issue.record("expected failure, got \(outcome)")
+            return
+        }
+        #expect(attempts == 4)
+        #expect(calls == 4)
+        #expect(error as? CaptureError == .tapCreationFailed(status: 4))
+        #expect(sleeps.requested == [.milliseconds(250), .milliseconds(500), .milliseconds(1000)])
+    }
+
+    @Test func stopsRetryingOnceSuperseded() async {
+        var calls = 0
+        let outcome = await SystemRestartBackoff(delays: [.zero, .zero, .zero]).run(
+            shouldContinue: { calls < 2 },
+            sleep: { _ in },
+            attempt: { () throws -> Int in
+                calls += 1
+                throw Transient()
+            }
+        )
+        guard case .abandoned(let attempts) = outcome else {
+            Issue.record("expected abandonment, got \(outcome)")
+            return
+        }
+        #expect(attempts == 2)
+        #expect(calls == 2)
     }
 }

@@ -182,3 +182,81 @@ struct RetentionTests {
         #expect(RetentionManager.cutoff(days: 2, now: now) == Date(timeIntervalSince1970: 1_000_000 - 172_800))
     }
 }
+
+@Suite("Legacy meeting sidecars")
+struct LegacySidecarTests {
+    private struct Envelope<T: Encodable>: Encodable {
+        let schemaVersion: Int
+        let payload: T
+    }
+
+    private struct OldChapter: Encodable {
+        let title: String
+        let start: Double
+        let end: Double?
+    }
+
+    private func write<T: Encodable>(_ payload: T, to url: URL) throws {
+        try JSONEncoder().encode(Envelope(schemaVersion: 1, payload: payload)).write(to: url)
+    }
+
+    @Test func legacyNotesAndChaptersFillMissingHeaderFields() async throws {
+        let root = try TempRoot()
+        defer { root.cleanup() }
+        let store = FileMeetingStore(paths: root.paths)
+        let created = wholeSecondNow()
+        let header = MeetingHeader(title: "Weekly", createdAt: created, origin: HostTime(nanos: 1), sources: [.microphone],
+                                   endedAt: created.addingTimeInterval(600))
+        try await store.create(header)
+        let dir = root.paths.meetingDirectory(header.id)
+        try Data("# Ship plan\n\nDecided to ship Friday.\nAna owns QA.\n".utf8).write(to: dir.appendingPathComponent("notes.md"))
+        try write([OldChapter(title: "Hiring", start: 240, end: nil), OldChapter(title: "Intro", start: 0, end: nil)],
+                  to: dir.appendingPathComponent("chapters.json"))
+
+        let loaded = try await store.loadDocument(header.id).header
+        #expect(loaded.notes?.title == "Ship plan")
+        #expect(loaded.notes?.summary == "Decided to ship Friday.\nAna owns QA.")
+        #expect(loaded.notes?.isProvisional == false)
+        #expect(loaded.chapters?.map(\.title) == ["Intro", "Hiring"])
+        #expect(loaded.chapters?.map(\.endSeconds) == [240, 600])
+        #expect(loaded.chapters?.first?.id == MeetingChapter.stableID(startSeconds: 0))
+        // Listing sees the same fallback.
+        #expect(try await store.list().first?.notes?.title == "Ship plan")
+    }
+
+    @Test func populatedHeaderFieldsWinOverSidecars() async throws {
+        let root = try TempRoot()
+        defer { root.cleanup() }
+        let store = FileMeetingStore(paths: root.paths)
+        let notes = MeetingNotes(title: "Header notes", summary: "From the header.", generatedAt: wholeSecondNow(), isProvisional: false)
+        let chapters = [MeetingChapter(id: "chapter-0", title: "Header chapter", startSeconds: 0, endSeconds: 60)]
+        let header = MeetingHeader(title: "Weekly", origin: HostTime(nanos: 1), sources: [.microphone], notes: notes, chapters: chapters)
+        try await store.create(header)
+        let dir = root.paths.meetingDirectory(header.id)
+        try Data("Legacy notes".utf8).write(to: dir.appendingPathComponent("notes.md"))
+        try write([OldChapter(title: "Legacy", start: 0, end: 30)], to: dir.appendingPathComponent("chapters.json"))
+
+        let loaded = try await store.loadDocument(header.id).header
+        #expect(loaded.notes == notes)
+        #expect(loaded.chapters == chapters)
+    }
+
+    @Test func plainOrBlankOrCorruptSidecarsDegradeQuietly() async throws {
+        let root = try TempRoot()
+        defer { root.cleanup() }
+        let store = FileMeetingStore(paths: root.paths)
+        let header = MeetingHeader(title: "Weekly", origin: HostTime(nanos: 1), sources: [.microphone])
+        try await store.create(header)
+        let dir = root.paths.meetingDirectory(header.id)
+        try Data("Just some notes.".utf8).write(to: dir.appendingPathComponent("notes.md"))
+        try Data("not json".utf8).write(to: dir.appendingPathComponent("chapters.json"))
+        var loaded = try await store.loadDocument(header.id).header
+        #expect(loaded.notes?.title == "Weekly")
+        #expect(loaded.notes?.summary == "Just some notes.")
+        #expect(loaded.chapters == nil)
+
+        try Data("  \n".utf8).write(to: dir.appendingPathComponent("notes.md"))
+        loaded = try await store.loadDocument(header.id).header
+        #expect(loaded.notes == nil)
+    }
+}

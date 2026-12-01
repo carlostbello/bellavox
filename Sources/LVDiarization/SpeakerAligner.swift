@@ -48,46 +48,96 @@ public enum SpeakerAligner {
 
     public static func attribute(words: [TimedWord], diarization: DiarizationResult, source: CaptureSourceID,
                                  thresholds: Thresholds) -> [Attribution] {
-        words.map { word in
-            decide(scores(start: word.start, end: word.end, diarization: diarization), source: source, thresholds: thresholds)
+        // Slot count, sorted turns and their running max end are computed once per track, so
+        // each word costs O(log turns + overlapping turns) instead of a scan of every turn.
+        let index = Index(diarization)
+        return words.map { word in
+            decide(index.scores(start: word.start, end: word.end), source: source, thresholds: thresholds)
         }
     }
 
     /// Per-slot scores for the interval `[start, end)` in seconds relative to the diarized span.
     public static func scores(start: Double, end: Double, diarization: DiarizationResult) -> [SlotScore] {
-        let slotsFromFrames = diarization.frameProbabilities.map(\.count).max() ?? 0
-        let slotsFromTurns = (diarization.turns.map(\.speaker).max() ?? -1) + 1
-        let slots = max(slotsFromFrames, slotsFromTurns)
-        guard slots > 0 else { return [] }
-        let wordStart = start
-        let wordEnd = end > start ? end : start + minimumWordDuration
-        let duration = wordEnd - wordStart
+        Index(diarization).scores(start: start, end: end)
+    }
 
-        var integrals = [Double](repeating: 0, count: slots)
-        let period = diarization.framePeriod
-        let frameCount = diarization.frameProbabilities.count
-        if period > 0, frameCount > 0 {
-            let first = max(0, Int((wordStart / period).rounded(.down)))
-            let last = min(frameCount - 1, Int((wordEnd / period).rounded(.up)))
-            if first <= last {
-                for f in first...last {
-                    let overlap = intersection(wordStart, wordEnd, Double(f) * period, Double(f + 1) * period)
-                    guard overlap > 0 else { continue }
-                    let row = diarization.frameProbabilities[f]
-                    for s in 0..<min(slots, row.count) {
-                        integrals[s] += Double(row[s]) * overlap
-                    }
-                }
+    /// Per-track lookup structure: slot count plus turns sorted by start with a prefix maximum of
+    /// their ends, so the turns that can intersect a word are found by two binary searches.
+    struct Index {
+        let diarization: DiarizationResult
+        let slots: Int
+        /// Valid turns (speaker in `0..<slots`) sorted by start.
+        let turns: [SpeakerTurn]
+        /// `maxEnd[i]` = max end of `turns[0...i]` (non-decreasing).
+        let maxEnd: [Double]
+
+        init(_ diarization: DiarizationResult) {
+            self.diarization = diarization
+            let slotsFromFrames = diarization.frameProbabilities.map(\.count).max() ?? 0
+            let slotsFromTurns = (diarization.turns.map(\.speaker).max() ?? -1) + 1
+            let slots = max(slotsFromFrames, slotsFromTurns)
+            self.slots = slots
+            let sorted = diarization.turns
+                .filter { $0.speaker >= 0 && $0.speaker < slots && $0.end > $0.start }
+                .sorted { $0.start < $1.start }
+            turns = sorted
+            var running = -Double.infinity
+            maxEnd = sorted.map { turn in
+                running = max(running, turn.end)
+                return running
             }
         }
 
-        var covered = [Double](repeating: 0, count: slots)
-        for turn in diarization.turns where turn.speaker >= 0 && turn.speaker < slots {
-            covered[turn.speaker] += intersection(wordStart, wordEnd, turn.start, turn.end)
+        func scores(start: Double, end: Double) -> [SlotScore] {
+            guard slots > 0 else { return [] }
+            let wordStart = start
+            let wordEnd = end > start ? end : start + minimumWordDuration
+            let duration = wordEnd - wordStart
+
+            var integrals = [Double](repeating: 0, count: slots)
+            let period = diarization.framePeriod
+            let frameCount = diarization.frameProbabilities.count
+            if period > 0, frameCount > 0 {
+                let first = max(0, Int((wordStart / period).rounded(.down)))
+                let last = min(frameCount - 1, Int((wordEnd / period).rounded(.up)))
+                if first <= last {
+                    for f in first...last {
+                        let overlap = intersection(wordStart, wordEnd, Double(f) * period, Double(f + 1) * period)
+                        guard overlap > 0 else { continue }
+                        let row = diarization.frameProbabilities[f]
+                        for s in 0..<min(slots, row.count) {
+                            integrals[s] += Double(row[s]) * overlap
+                        }
+                    }
+                }
+            }
+
+            var covered = [Double](repeating: 0, count: slots)
+            // Turns before `lo` all end at or before the word starts; turns from `hi` on start at
+            // or after it ends. Only `lo..<hi` can intersect.
+            let lo = Self.firstIndex(in: maxEnd) { $0 > wordStart }
+            let hi = Self.firstIndex(in: turns) { $0.start >= wordEnd }
+            if lo < hi {
+                for i in lo..<hi {
+                    let turn = turns[i]
+                    covered[turn.speaker] += intersection(wordStart, wordEnd, turn.start, turn.end)
+                }
+            }
+
+            return (0..<slots).map { s in
+                SlotScore(slot: s, meanProbability: integrals[s] / duration, coverage: min(1, covered[s] / duration))
+            }
         }
 
-        return (0..<slots).map { s in
-            SlotScore(slot: s, meanProbability: integrals[s] / duration, coverage: min(1, covered[s] / duration))
+        /// First index whose element satisfies the monotone `predicate` (false...false true...true).
+        static func firstIndex<T>(in array: [T], where predicate: (T) -> Bool) -> Int {
+            var low = 0
+            var high = array.count
+            while low < high {
+                let mid = (low + high) / 2
+                if predicate(array[mid]) { high = mid } else { low = mid + 1 }
+            }
+            return low
         }
     }
 

@@ -67,7 +67,8 @@ public struct MeetingRecordingSummary: Sendable, Equatable {
 ///
 /// `start` creates the header, opens one `TrackWriting` per requested source, then consumes the
 /// capture stream (chunks and gaps go to the matching writer; gaps are also recorded in the
-/// header, which is persisted on each gap so a crash leaves a recoverable header). A source that
+/// header, which is persisted on each gap so a crash leaves a recoverable header; `.overflow`
+/// gaps persist it at most once per 5 s so a slow disk is not hammered further). A source that
 /// fails is recorded as an issue and the others continue. `stop` closes every writer and stores
 /// the final header; a source that failed without producing audio is dropped from
 /// `header.sources` (e.g. system audio denied -> mic-only meeting).
@@ -85,6 +86,8 @@ public actor MeetingSession {
     private var peaks: [CaptureSourceID: Float] = [:]
     private var lastSignal: [CaptureSourceID: HostTime] = [:]
     private var levelOrigin: HostTime?
+    /// When a gap last persisted the header (throttles `.overflow` gap writes).
+    private var lastHeaderPersist: HostTime?
     /// Whether the microphone is muted in the current recording (the timeline keeps running, so
     /// the tracks stay aligned; system audio is unaffected). Muted samples are zeroed by the
     /// capture when it conforms to `MeetingMicrophoneMuting` (sample-accurate, before any
@@ -157,6 +160,7 @@ public actor MeetingSession {
         peaks = [:]
         lastSignal = [:]
         levelOrigin = origin
+        lastHeaderPersist = nil
         microphoneMuted = false
 
         let stream: AsyncStream<SourcedCaptureEvent>
@@ -300,7 +304,13 @@ public actor MeetingSession {
             if var current = header {
                 current.gaps[source, default: []].append(gap)
                 header = current
-                try? await store.updateHeader(current)
+                // Overflow means the disk is already behind: persist those at most once per
+                // `overflowHeaderInterval` (stop always writes the final header). Other gaps
+                // (sleep, device change) are rare and persisted immediately.
+                if gap.reason != .overflow || shouldPersistOverflowHeader() {
+                    lastHeaderPersist = clock.now()
+                    try? await store.updateHeader(current)
+                }
             }
             do {
                 try await writer.mark(gap)
@@ -312,6 +322,14 @@ public actor MeetingSession {
         case .failed(let error):
             fail(source, issue: .captureFailed(source, error))
         }
+    }
+
+    /// Minimum spacing between header writes caused by `.overflow` gaps.
+    static let overflowHeaderInterval: Double = 5
+
+    private func shouldPersistOverflowHeader() -> Bool {
+        guard let last = lastHeaderPersist else { return true }
+        return clock.now().seconds(since: last) >= Self.overflowHeaderInterval
     }
 
     /// Whether the microphone was last set muted in this meeting.

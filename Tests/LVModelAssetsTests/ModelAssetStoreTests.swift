@@ -246,3 +246,35 @@ struct CommittedManifestTests {
         #expect(asrBytes == 464_413_247)
     }
 }
+
+@Suite("Tool manifest resolution")
+struct ToolManifestResolutionTests {
+    let app = URL(fileURLWithPath: "/Applications/LocalVoice.app/Contents/MacOS/lvtool")
+    let bundled = URL(fileURLWithPath: "/Applications/LocalVoice.app/Contents/Resources/ModelManifest.json")
+    let cwd = URL(fileURLWithPath: "/src/local-voice", isDirectory: true)
+
+    @Test func explicitThenEnvironmentWin() {
+        let explicit = ModelAssetStore.toolManifestURL(explicitPath: "/tmp/m.json", environment: ["LV_MANIFEST": "/env/m.json"],
+                                                       executableURL: app, currentDirectory: cwd, fileExists: { _ in true })
+        #expect(explicit.path == "/tmp/m.json")
+        let env = ModelAssetStore.toolManifestURL(explicitPath: nil, environment: ["LV_MANIFEST": "/env/m.json"],
+                                                  executableURL: app, currentDirectory: cwd, fileExists: { _ in true })
+        #expect(env.path == "/env/m.json")
+    }
+
+    @Test func bundledManifestNextToTheExecutable() {
+        let url = ModelAssetStore.toolManifestURL(explicitPath: nil, environment: ["LV_MANIFEST": ""],
+                                                  executableURL: app, currentDirectory: cwd, fileExists: { $0 == bundled })
+        #expect(url.path == bundled.path)
+    }
+
+    @Test func fallsBackToSupportInTheCurrentDirectory() {
+        let url = ModelAssetStore.toolManifestURL(explicitPath: nil, environment: [:],
+                                                  executableURL: URL(fileURLWithPath: "/src/local-voice/.build/debug/lvtool"),
+                                                  currentDirectory: cwd, fileExists: { _ in false })
+        #expect(url.path == "/src/local-voice/Support/ModelManifest.json")
+        let noExecutable = ModelAssetStore.toolManifestURL(explicitPath: nil, environment: [:], executableURL: nil,
+                                                           currentDirectory: cwd, fileExists: { _ in true })
+        #expect(noExecutable.path == "/src/local-voice/Support/ModelManifest.json")
+    }
+}

@@ -107,21 +107,41 @@ import Testing
         #expect(await store.tracks[header.id]?[.microphone]?.count == samples.count)
     }
 
-    @Test func otherDiarizerFailuresStillFailTheRun() async throws {
+    @Test(arguments: [
+        ModelError.loadFailed(component: "sortformer-v2", reason: "engine load error"),
+        ModelError.hashMismatch(component: "sortformer-v2", path: "SortformerNvidiaHigh_v2.mlmodelc/weights/weight.bin"),
+        ModelError.sizeMismatch(component: "sortformer-v2", path: "SortformerNvidiaHigh_v2.mlmodelc/weights/weight.bin", expected: 10, actual: 3),
+        ModelError.unexpectedFile(component: "sortformer-v2", path: "SortformerNvidiaHigh_v2.mlmodelc/extra.bin"),
+        ModelError.notProvisioned(component: "sortformer-v2"),
+    ])
+    func corruptOrUnloadableDiarizerFallsBackToUnattributedTranscript(failure: ModelError) async throws {
         let store = MemoryMeetingStore()
         let header = MeetingFixtures.header(sources: [.microphone])
         await store.seed(header: header, tracks: [.microphone: Signals.sine(frequency: 220, seconds: 2)])
-        let failure = ModelError.loadFailed(component: "sortformer-v2", reason: "engine load error")
         let scheduler = MissingDiarizerScheduler(diarizerError: failure)
+        let finalizer = MeetingFinalizer(
+            scheduler: scheduler, store: store, asrModel: MeetingFixtures.asrModel,
+            diarizerModel: MeetingFixtures.diarizerModel, attribute: MeetingFixtures.splitAttributor
+        )
+
+        let transcript = try await finalizer.finalize(header.id)
+        #expect(await scheduler.transcribeCalls == 1)
+        #expect(await store.publishCount == 1)
+        #expect(transcript.segments.map(\.text) == ["hello"])
+        #expect(transcript.segments.map(\.attribution) == [.unknown(.microphone)])
+        #expect(transcript.diarizerModel == nil)
+    }
+
+    @Test func nonModelDiarizerFailuresStillFailTheRun() async throws {
+        let store = MemoryMeetingStore()
+        let header = MeetingFixtures.header(sources: [.microphone])
+        await store.seed(header: header, tracks: [.microphone: Signals.sine(frequency: 220, seconds: 2)])
+        let scheduler = MissingDiarizerScheduler(diarizerError: CancellationError())
         let finalizer = MeetingFinalizer(scheduler: scheduler, store: store, attribute: MeetingFixtures.splitAttributor)
 
-        var thrown: ModelError?
-        do {
+        await #expect(throws: CancellationError.self) {
             try await finalizer.finalize(header.id)
-        } catch let error as ModelError {
-            thrown = error
         }
-        #expect(thrown == failure)
         #expect(await store.publishCount == 0)
         #expect(await scheduler.transcribeCalls == 0) // fails fast, before any ASR
     }
@@ -208,6 +228,59 @@ import Testing
         #expect(await system.chunks.isEmpty)
         #expect(await system.closed)
         #expect(await session.state == .idle)
+    }
+
+    @Test func overflowGapsPersistTheHeaderAtMostOncePerInterval() async throws {
+        let origin = MeetingFixtures.origin
+        func overflow(_ i: Int) -> SourcedCaptureEvent {
+            SourcedCaptureEvent(source: .microphone, event: .gap(TimelineGap(
+                start: origin.adding(seconds: Double(i)), end: origin.adding(seconds: Double(i) + 0.5), reason: .overflow)))
+        }
+        let deviceGap = TimelineGap(start: origin.adding(seconds: 20), end: origin.adding(seconds: 21), reason: .deviceChanged)
+        let store = MemoryMeetingStore()
+        let capture = ScriptedMeetingCapture(events: (0..<10).map(overflow))
+        let clock = ManualClock(start: origin)
+        let session = MeetingSession(store: store, capture: capture, clock: clock)
+        let id = try await session.start(title: "Slow disk", sources: [.microphone])
+
+        // Wait for the burst: ten overflow gaps at one instant -> a single header write.
+        let writer = try #require(await store.writers[.microphone])
+        try await Self.waitUntil { await writer.gaps.count == 10 }
+        #expect(await store.headerUpdates == 1)
+
+        // Within the interval: still throttled. A non-overflow gap always persists.
+        clock.advance(seconds: 2)
+        await capture.send([overflow(10), SourcedCaptureEvent(source: .microphone, event: .gap(deviceGap))])
+        try await Self.waitUntil { await writer.gaps.count == 12 }
+        #expect(await store.headerUpdates == 2)
+        #expect(await store.headers[id]?.gaps[.microphone]?.count == 12)
+
+        // The interval restarts at the last write; after it, the next overflow persists again.
+        clock.advance(seconds: 4)
+        await capture.send([overflow(11)])
+        try await Self.waitUntil { await writer.gaps.count == 13 }
+        #expect(await store.headerUpdates == 2)
+        clock.advance(seconds: 1.5)
+        await capture.send([overflow(12)])
+        try await Self.waitUntil { await writer.gaps.count == 14 }
+        #expect(await store.headerUpdates == 3)
+
+        // Stop always writes the final header with every gap.
+        let summary = try await session.stop()
+        #expect(await store.headerUpdates == 4)
+        #expect(summary.header.gaps[.microphone]?.count == 14)
+        #expect(await store.headers[id]?.gaps[.microphone]?.count == 14)
+    }
+
+    static func waitUntil(timeout: Duration = .seconds(5), _ condition: () async -> Bool) async throws {
+        let deadline = ContinuousClock.now + timeout
+        while !(await condition()) {
+            guard ContinuousClock.now < deadline else {
+                Issue.record("condition not met before timeout")
+                return
+            }
+            try await Task.sleep(for: .milliseconds(5))
+        }
     }
 
     @Test func doubleStartIsRejected() async throws {

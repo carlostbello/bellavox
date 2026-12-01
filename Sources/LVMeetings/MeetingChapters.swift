@@ -149,6 +149,50 @@ public struct MeetingChapterDetector: Sendable {
     }
 }
 
+// MARK: - Post-finalize
+
+extension MeetingChapterDetector {
+    /// Chapters for a finished transcript, without a live rolling transcript: feeds every line as
+    /// settled, judges each full window in order, then the trailing partial window, and closes the
+    /// last chapter at `endSeconds` (default: the latest line end). Same rules as the live path,
+    /// so a judge that is unavailable yields no chapters rather than invented ones.
+    public static func detectChapters(
+        from lines: [MeetingTranscriptLine],
+        judge: any MeetingTopicJudging,
+        configuration: Configuration = Configuration(),
+        endSeconds: Double? = nil
+    ) async -> [MeetingChapter] {
+        let visible = lines.filter { $0.end >= $0.start && !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        guard let latest = visible.map(\.end).max() else { return [] }
+        let end = max(endSeconds ?? latest, 0)
+        let tracker = LiveChapterTracker(judge: judge, configuration: configuration)
+        await tracker.ingest(visible, settledThrough: end)
+        return await tracker.finish(endSeconds: end)
+    }
+
+    /// Chapters for finalized derived segments (e.g. `DerivedTranscript.segments`).
+    public static func detectChapters(
+        from segments: [TranscriptSegment],
+        judge: any MeetingTopicJudging,
+        configuration: Configuration = Configuration(),
+        endSeconds: Double? = nil
+    ) async -> [MeetingChapter] {
+        await detectChapters(from: segments.map(MeetingTranscriptLine.init), judge: judge, configuration: configuration, endSeconds: endSeconds)
+    }
+
+    /// Chapters for the visible transcript of a document (user edits applied, deleted rows
+    /// excluded), e.g. `MeetingDocumentModel.rows`.
+    public static func detectChapters(
+        from rows: [MeetingRow],
+        judge: any MeetingTopicJudging,
+        configuration: Configuration = Configuration(),
+        endSeconds: Double? = nil
+    ) async -> [MeetingChapter] {
+        let lines = rows.map { MeetingTranscriptLine(start: $0.start, end: $0.end, text: $0.text) }
+        return await detectChapters(from: lines, judge: judge, configuration: configuration, endSeconds: endSeconds)
+    }
+}
+
 /// Drives a `MeetingChapterDetector` with a topic judge. Judgements run one at a time in window
 /// order; concurrent `ingest` calls only add lines and let the in-flight drain pick them up.
 public actor LiveChapterTracker {

@@ -351,8 +351,11 @@ extension MeetingCaptureEngine {
         }
     }
 
-    /// The default output device changed (e.g. headphones plugged in): rebuild the tap and its
-    /// aggregate device on the new device. The assembler records the host-time gap.
+    /// The default output device changed (e.g. headphones plugged in) or its sample rate did:
+    /// rebuild the tap and its aggregate device on the new device. The assembler records the
+    /// host-time gap. A rebuild that fails is retried with backoff (`SystemRestartBackoff`), since
+    /// a Bluetooth route switch can leave the device mid-transition for a moment; only when every
+    /// attempt fails does the system source emit a terminal `.failed`.
     private func restartSystemAudioOnce() async {
         guard let pipeline = systemPipeline, let old = systemTap else { return }
         LVLog.capture.info("system audio device changed; restarting system audio tap")
@@ -360,17 +363,35 @@ extension MeetingCaptureEngine {
         systemTap = nil
         pipeline.emit(.deviceChanged)
         let gen = generation
-        let tap = makeSystemTap(scope: systemAudioScope)
-        do {
-            let ring = try tap.start()
-            await pipeline.attach(ring)
-            guard gen == generation, systemPipeline === pipeline else {
-                tap.stop() // the meeting stopped (or restarted) while we were attaching
-                return
+        let outcome = await SystemRestartBackoff.systemAudio.run(
+            shouldContinue: { gen == self.generation && self.systemPipeline === pipeline },
+            attempt: { () throws -> Bool in
+                let tap = self.makeSystemTap(scope: self.systemAudioScope)
+                let ring: StampedSampleRing
+                do {
+                    ring = try tap.start()
+                } catch {
+                    tap.stop()
+                    throw error
+                }
+                await pipeline.attach(ring)
+                guard gen == self.generation, self.systemPipeline === pipeline else {
+                    tap.stop() // the meeting stopped (or restarted) while we were attaching
+                    return false
+                }
+                self.systemTap = tap
+                return true
             }
-            systemTap = tap
-        } catch {
-            tap.stop()
+        )
+        switch outcome {
+        case .succeeded(let installed, let attempts):
+            if installed && attempts > 1 {
+                LVLog.capture.info("system audio tap rebuilt after \(attempts, privacy: .public) attempts")
+            }
+        case .abandoned:
+            break // stopped or superseded meanwhile
+        case .failed(let error, let attempts):
+            LVLog.capture.error("system audio tap rebuild failed after \(attempts, privacy: .public) attempts")
             pipeline.emit(.failed((error as? CaptureError) ?? .tapCreationFailed(status: -1)))
         }
     }
@@ -506,5 +527,51 @@ final class MeetingSourcePipeline: @unchecked Sendable {
                 emit(.gap(gap))
             }
         }
+    }
+}
+
+/// Retry schedule for rebuilding a capture source after a device change: one immediate attempt,
+/// then one retry after each delay (default 250 ms, 500 ms, 1 s).
+struct SystemRestartBackoff: Sendable {
+    static let systemAudio = SystemRestartBackoff(delays: [.milliseconds(250), .milliseconds(500), .milliseconds(1000)])
+
+    let delays: [Duration]
+
+    enum Outcome<Value> {
+        case succeeded(Value, attempts: Int)
+        /// `shouldContinue` turned false (meeting stopped / superseded) or the task was cancelled.
+        case abandoned(attempts: Int)
+        /// Every attempt threw; carries the last error.
+        case failed(any Error, attempts: Int)
+    }
+
+    var maxAttempts: Int { delays.count + 1 }
+
+    /// Runs `attempt` until it returns without throwing, sleeping the next delay after each
+    /// failure. `shouldContinue` is checked before every retry (after the sleep).
+    func run<Value>(
+        isolation: isolated (any Actor)? = #isolation,
+        shouldContinue: () -> Bool = { true },
+        sleep: (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
+        attempt: () async throws -> Value
+    ) async -> Outcome<Value> {
+        var lastError: any Error = CaptureError.tapCreationFailed(status: -1)
+        for index in 0..<maxAttempts {
+            if index > 0 {
+                do {
+                    try await sleep(delays[index - 1])
+                } catch {
+                    return .abandoned(attempts: index)
+                }
+                guard shouldContinue(), !Task.isCancelled else { return .abandoned(attempts: index) }
+            }
+            do {
+                return .succeeded(try await attempt(), attempts: index + 1)
+            } catch {
+                lastError = error
+                LVLog.capture.warning("capture source rebuild attempt \(index + 1, privacy: .public) of \(maxAttempts, privacy: .public) failed")
+            }
+        }
+        return .failed(lastError, attempts: maxAttempts)
     }
 }

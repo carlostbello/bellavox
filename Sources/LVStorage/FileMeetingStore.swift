@@ -42,8 +42,80 @@ public actor FileMeetingStore: MeetingStoring {
         try AtomicFile.writeVersioned(header, schemaVersion: MeetingHeader.schemaVersion, to: headerFile)
     }
 
+    /// The stored header, with legacy sidecars (`notes.md`, `chapters.json`, written before notes
+    /// and chapters moved onto the header) filling `notes` / `chapters` only when the header's own
+    /// field is nil. Populated header fields always win; an unreadable sidecar is ignored.
     func loadHeader(_ id: MeetingID) throws -> MeetingHeader {
-        try AtomicFile.readVersioned(MeetingHeader.self, schemaVersion: MeetingHeader.schemaVersion, from: paths.meetingHeaderFile(id))
+        var header = try AtomicFile.readVersioned(MeetingHeader.self, schemaVersion: MeetingHeader.schemaVersion, from: paths.meetingHeaderFile(id))
+        if header.notes == nil { header.notes = legacyNotes(id, header: header) }
+        if header.chapters == nil { header.chapters = legacyChapters(id, header: header) }
+        return header
+    }
+
+    // MARK: - Legacy sidecars (read-only)
+
+    static let legacyNotesFileName = "notes.md"
+    static let legacyChaptersFileName = "chapters.json"
+    static let legacyChaptersSchemaVersion = 1
+
+    /// Pre-header chapter record (`{title, start, end?, summary?}`).
+    struct LegacyChapter: Decodable {
+        var title: String
+        var start: Double
+        var end: Double?
+        var summary: String?
+    }
+
+    /// `notes.md` as final notes: a leading `# Heading` line becomes the title (else the meeting
+    /// title) and the remaining text the summary. Nil when absent, unreadable or blank.
+    func legacyNotes(_ id: MeetingID, header: MeetingHeader) -> MeetingNotes? {
+        let url = paths.meetingDirectory(id).appendingPathComponent(Self.legacyNotesFileName)
+        guard FileManager.default.fileExists(atPath: url.path),
+              let data = try? AtomicFile.read(url),
+              let text = String(data: data, encoding: .utf8) else { return nil }
+        return Self.parseLegacyNotes(text, fallbackTitle: header.title, generatedAt: Self.modificationDate(url) ?? header.endedAt ?? header.createdAt)
+    }
+
+    static func parseLegacyNotes(_ text: String, fallbackTitle: String, generatedAt: Date) -> MeetingNotes? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        var lines = trimmed.components(separatedBy: .newlines)
+        var title = fallbackTitle
+        if let first = lines.first, first.hasPrefix("#") {
+            let heading = first.drop { $0 == "#" }.trimmingCharacters(in: .whitespaces)
+            if !heading.isEmpty {
+                title = heading
+                lines.removeFirst()
+            }
+        }
+        let summary = lines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        return MeetingNotes(title: title, summary: summary, generatedAt: generatedAt, isProvisional: false)
+    }
+
+    /// `chapters.json` (versioned envelope; legacy `{title, start, end?}` records or current
+    /// `MeetingChapter`s), sorted by start. A legacy chapter without an end closes at the next
+    /// chapter's start, or the meeting's end for the last one. Nil when absent or unreadable.
+    func legacyChapters(_ id: MeetingID, header: MeetingHeader) -> [MeetingChapter]? {
+        let url = paths.meetingDirectory(id).appendingPathComponent(Self.legacyChaptersFileName)
+        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
+        if let current = try? AtomicFile.readVersioned([MeetingChapter].self, schemaVersion: Self.legacyChaptersSchemaVersion, from: url) {
+            return current.sorted { $0.startSeconds < $1.startSeconds }
+        }
+        guard let legacy = try? AtomicFile.readVersioned([LegacyChapter].self, schemaVersion: Self.legacyChaptersSchemaVersion, from: url) else {
+            return nil
+        }
+        let sorted = legacy.sorted { $0.start < $1.start }
+        let meetingEnd = header.endedAt.map { $0.timeIntervalSince(header.createdAt) }
+        return sorted.enumerated().map { index, chapter in
+            let next = index + 1 < sorted.count ? sorted[index + 1].start : nil
+            let end = max(chapter.end ?? next ?? meetingEnd ?? chapter.start, chapter.start)
+            return MeetingChapter(id: MeetingChapter.stableID(startSeconds: chapter.start), title: chapter.title,
+                                  startSeconds: chapter.start, endSeconds: end, summary: chapter.summary)
+        }
+    }
+
+    private static func modificationDate(_ url: URL) -> Date? {
+        (try? FileManager.default.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date
     }
 
     // MARK: - Tracks

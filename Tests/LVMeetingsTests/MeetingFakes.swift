@@ -103,14 +103,19 @@ actor ScriptedMeetingCapture: MeetingCapturing {
         continuation?.finish()
         continuation = nil
     }
+
+    /// Yields more events into the running stream.
+    func send(_ more: [SourcedCaptureEvent]) {
+        for event in more { continuation?.yield(event) }
+    }
 }
 
 /// Scheduler whose diarizer fails with `diarizerError` (default: not provisioned).
 actor MissingDiarizerScheduler: InferenceScheduling {
-    let diarizerError: ModelError
+    let diarizerError: any Error
     private(set) var transcribeCalls = 0
     private(set) var diarizeCalls = 0
-    init(diarizerError: ModelError = .missingFile(component: "sortformer-v2", path: "SortformerNvidiaHigh_v2.mlmodelc/coremldata.bin")) {
+    init(diarizerError: any Error = ModelError.missingFile(component: "sortformer-v2", path: "SortformerNvidiaHigh_v2.mlmodelc/coremldata.bin")) {
         self.diarizerError = diarizerError
     }
     func transcribe(_ audio: AudioSpan, job: JobID, priority: InferencePriority, options: ASROptions) async throws -> ASRResult {

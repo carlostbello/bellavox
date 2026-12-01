@@ -155,4 +155,61 @@ struct SpeakerAlignerTests {
         #expect(renumbered.frameProbabilities[0] == [0.9, 0, 0, 0])
         #expect(renumbered.frameProbabilities[15] == [0, 0.9, 0, 0])
     }
+
+    /// Brute-force reference: scans every turn for the word (the pre-index algorithm).
+    private func referenceCoverage(_ w: TimedWord, _ d: DiarizationResult, slots: Int) -> [Double] {
+        let end = w.end > w.start ? w.end : w.start + SpeakerAligner.minimumWordDuration
+        var covered = [Double](repeating: 0, count: slots)
+        for t in d.turns where t.speaker >= 0 && t.speaker < slots {
+            covered[t.speaker] += SpeakerAligner.intersection(w.start, end, t.start, t.end)
+        }
+        return covered.map { min(1, $0 / (end - w.start)) }
+    }
+
+    @Test func alignsAOneHourMeetingQuicklyAndMatchesBruteForce() {
+        // 1 hour, ~1,000 turns (3.6 s each, rotating over 4 slots with some overlap), ~10,000 words.
+        let hour = 3600.0
+        let turnCount = 1000
+        let turnLength = hour / Double(turnCount)
+        var turns: [SpeakerTurn] = []
+        for i in 0..<turnCount {
+            let start = Double(i) * turnLength
+            // Every 7th turn overlaps the next speaker by 0.5 s; shuffled order exercises sorting.
+            let end = start + turnLength + (i % 7 == 0 ? 0.5 : 0)
+            turns.append(SpeakerTurn(speaker: i % 4, start: start, end: min(hour, end), meanProbability: 0.9))
+        }
+        turns.reverse()
+        let frameCount = Int(hour / period)
+        let probabilities: [[Float]] = (0..<frameCount).map { f in
+            let slot = min(turnCount - 1, Int(Double(f) * period / turnLength)) % 4
+            var row: [Float] = [0.02, 0.02, 0.02, 0.02]
+            row[slot] = 0.9
+            return row
+        }
+        let d = DiarizationResult(turns: turns, frameProbabilities: probabilities, framePeriod: period,
+                                  speakerCount: 4, saturated: true)
+        let words = (0..<10_000).map { i -> TimedWord in
+            let start = Double(i) * 0.36
+            return word(start, start + 0.3)
+        }
+
+        let clock = ContinuousClock()
+        var out: [Attribution] = []
+        let elapsed = clock.measure {
+            out = SpeakerAligner.attribute(words: words, diarization: d, source: source)
+        }
+        #expect(out.count == words.count)
+        // The old per-word scan of all turns was O(words x turns); the index keeps this well under a second.
+        #expect(elapsed < .seconds(2), "alignment took \(elapsed)")
+
+        // Spot-check coverage against the brute-force scan.
+        let index = SpeakerAligner.Index(d)
+        for i in stride(from: 0, to: words.count, by: 97) {
+            let fast = index.scores(start: words[i].start, end: words[i].end).map(\.coverage)
+            let reference = referenceCoverage(words[i], d, slots: 4)
+            #expect(zip(fast, reference).allSatisfy { abs($0 - $1) < 1e-9 }, "word \(i)")
+        }
+        // A word fully inside a single-speaker turn is attributed to that speaker.
+        #expect(out[5] == .speaker(SpeakerKey(source: source, slot: 1)))
+    }
 }

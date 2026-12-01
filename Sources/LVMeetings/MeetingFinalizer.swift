@@ -27,11 +27,12 @@ public enum MeetingFinalizeError: Error, Sendable, Equatable {
 /// Post-call pipeline: per track, diarize and transcribe the whole track at meeting priority,
 /// align words to speakers, build segments, merge sources, then publish atomically.
 ///
-/// - Speaker labels are never faked, but a missing diarizer does not cost the user their
-///   transcript: if diarization reports `ModelError.notProvisioned` (absent or unverifiable
-///   speaker model), finalize logs a warning, still transcribes every track with ASR, attributes
-///   every word as `Attribution.unknown(source)` and publishes with `diarizerModel: nil`. Any
-///   other diarizer error still fails the run. Raw tracks are never touched.
+/// - Speaker labels are never faked, but a broken diarizer does not cost the user their
+///   transcript: if diarization throws any `ModelError` (not provisioned, missing or corrupt
+///   files / hash mismatch, unexpected files, load failure, ...), finalize logs a warning, still
+///   transcribes every track with ASR, attributes every word as `Attribution.unknown(source)` and
+///   publishes with `diarizerModel: nil`. Other errors (cancellation, scheduler failures) still
+///   fail the run. Raw tracks are never touched.
 /// - Memory: only one track is decoded at a time, and only for the stages that need it whole
 ///   (diarization, echo energies, ASR unit planning). The full buffer is released before ASR,
 ///   which reads each ≤ 30 s unit back through `MeetingStoring.readTrack(_:source:frames:)`, so
@@ -96,7 +97,7 @@ public struct MeetingFinalizer: Sendable {
         let echoEnabled = echoSuppression.enabled && sources.contains(.microphone) && sources.contains(.systemAudio)
         var energies: [CaptureSourceID: EchoFrameEnergies] = [:]
 
-        // Set once diarization reports the speaker model missing; later tracks skip it.
+        // Set once diarization reports a speaker-model failure; later tracks skip it.
         var diarizerMissing = false
 
         for (index, source) in sources.enumerated() {
@@ -174,7 +175,7 @@ public struct MeetingFinalizer: Sendable {
 
     /// Output of the whole-track stages; holds no samples.
     struct PreparedTrack {
-        /// Nil when the diarizer is missing (words become `.unknown(source)`).
+        /// Nil when the diarizer is missing or broken (words become `.unknown(source)`).
         let diarization: DiarizationResult?
         let diarizerMissing: Bool
         let units: [Range<Int>]
@@ -210,22 +211,28 @@ public struct MeetingFinalizer: Sendable {
                     progress(min(max(p, 0), 1))
                 })
             } catch let error as ModelError {
-                let failure = Self.diarizerFailure(error)
-                guard case .notProvisioned = failure else { throw failure }
-                LVLog.meetings.warning("finalize: diarizer not provisioned; transcribing without speaker labels")
+                // Any model problem (absent, corrupt / hash mismatch, unexpected files, load
+                // failure, ...) degrades to an unattributed transcript instead of losing ASR.
+                LVLog.meetings.warning("finalize: diarizer unavailable (\(Self.describe(error), privacy: .public)); transcribing without speaker labels")
                 missing = true
             }
         }
         return PreparedTrack(diarization: diarization, diarizerMissing: missing, units: ASRUnitPlanner.units(samples: samples), energies: energies)
     }
 
-    /// A diarizer that is absent or fails verification is reported as not provisioned.
-    static func diarizerFailure(_ error: ModelError) -> ModelError {
+    /// Short, path-free description of a diarizer model failure for the log.
+    static func describe(_ error: ModelError) -> String {
         switch error {
-        case .notProvisioned(let component), .missingFile(let component, _):
-            return .notProvisioned(component: component)
-        default:
-            return error
+        case .manifestInvalid: return "manifestInvalid"
+        case .notProvisioned(let component): return "notProvisioned component=\(component)"
+        case .missingFile(let component, _): return "missingFile component=\(component)"
+        case .sizeMismatch(let component, _, _, _): return "sizeMismatch component=\(component)"
+        case .hashMismatch(let component, _): return "hashMismatch component=\(component)"
+        case .unexpectedFile(let component, _): return "unexpectedFile component=\(component)"
+        case .unsafePath(let component, _): return "unsafePath component=\(component)"
+        case .loadFailed(let component, _): return "loadFailed component=\(component)"
+        case .contractViolation(let component, _): return "contractViolation component=\(component)"
+        case .unavailable(let component, _): return "unavailable component=\(component)"
         }
     }
 }

@@ -266,3 +266,49 @@ private func lines(_ topic: String, from: Double, to: Double) -> [MeetingTranscr
         #expect(MeetingExcerpt.lines([MeetingTranscriptLine(start: 0, end: 1, text: String(repeating: "x", count: 500))], maxCharacters: 40).count <= 40)
     }
 }
+
+@Suite struct PostFinalizeChapterTests {
+    /// One finalized segment every 10 s, alternating sources, unsorted on purpose.
+    private func segments(_ topic: String, from: Double, to: Double) -> [TranscriptSegment] {
+        stride(from: from, to: to, by: 10).map { t in
+            let source: CaptureSourceID = Int(t / 10) % 2 == 0 ? .microphone : .systemAudio
+            return TranscriptSegment(id: "\(source.rawValue)-\(Int(t * 100))", source: source, attribution: .unknown(source),
+                                     start: t, end: t + 8, text: "We discuss \(topic) at \(Int(t)) seconds.", words: [])
+        }
+    }
+
+    @Test func detectsChaptersFromFinalizedSegmentsWithoutALiveTranscript() async {
+        let all = (segments("budget", from: 0, to: 360) + segments("hiring", from: 360, to: 600)).reversed()
+        let judge = ScriptedJudge([.newChapter(title: "Budget"), .continued, .newChapter(title: "Hiring"), .continued])
+        let chapters = await MeetingChapterDetector.detectChapters(from: Array(all), judge: judge)
+        // Windows 0-180, 180-360, 360-540, then the 540-598 tail (>= 45 s).
+        #expect(judge.calls == 4)
+        #expect(chapters.map(\.title) == ["Budget", "Hiring"])
+        #expect(chapters.first?.startSeconds == 0)
+        #expect(chapters.first?.endSeconds == 360)
+        #expect(chapters.last?.startSeconds == 360)
+        #expect(chapters.last?.endSeconds == 598)
+        #expect(judge.windows.first?.excerpt.contains("budget at 0 seconds") == true)
+    }
+
+    @Test func emptyOrJudgeUnavailableYieldsNoChapters() async {
+        #expect(await MeetingChapterDetector.detectChapters(from: [TranscriptSegment](), judge: ScriptedJudge([])).isEmpty)
+        let unavailable = ScriptedJudge([nil, nil, nil])
+        #expect(await MeetingChapterDetector.detectChapters(from: segments("budget", from: 0, to: 400), judge: unavailable).isEmpty)
+    }
+
+    @Test func visibleRowsHonourEditsAndDeletions() async {
+        let segs = segments("budget", from: 0, to: 200)
+        var edits = MeetingEdits()
+        edits.deletedSegments = Set(segs.filter { $0.start >= 100 }.map(\.id))
+        let model = MeetingDocumentModel(header: MeetingFixtures.header(sources: [.microphone, .systemAudio]),
+                                         derived: DerivedTranscript(asrModel: MeetingFixtures.asrModel, diarizerModel: nil, segments: segs, saturatedSources: []),
+                                         edits: edits)
+        let judge = ScriptedJudge([.newChapter(title: "Budget")])
+        let chapters = await MeetingChapterDetector.detectChapters(from: model.rows, judge: judge)
+        // Only the first 100 s are visible: one tail window 0-98.
+        #expect(chapters.map(\.title) == ["Budget"])
+        #expect(chapters.first?.endSeconds == 98)
+        #expect(judge.windows.first?.excerpt.contains("at 150 seconds") == false)
+    }
+}

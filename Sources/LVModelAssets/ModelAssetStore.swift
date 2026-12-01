@@ -74,6 +74,32 @@ public struct ModelAssetStore: ModelAssetProviding {
         return nil
     }
 
+    /// Manifest for a command-line tool (`lvtool`), in order:
+    /// 1. `explicitPath` (`--manifest`), used as given;
+    /// 2. `$LV_MANIFEST`, if set and non-empty, used as given;
+    /// 3. the manifest bundled next to the executable when it runs from inside the app
+    ///    (`LocalVoice.app/Contents/MacOS/lvtool` -> `Contents/Resources/ModelManifest.json`),
+    ///    if that file exists;
+    /// 4. `Support/ModelManifest.json` relative to the current directory (source checkout).
+    public static func toolManifestURL(
+        explicitPath: String?,
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        executableURL: URL? = Bundle.main.executableURL,
+        currentDirectory: URL = URL(fileURLWithPath: FileManager.default.currentDirectoryPath, isDirectory: true),
+        fileExists: (URL) -> Bool = { FileManager.default.fileExists(atPath: $0.path) }
+    ) -> URL {
+        if let explicitPath, !explicitPath.isEmpty { return URL(fileURLWithPath: explicitPath) }
+        if let path = environment["LV_MANIFEST"], !path.isEmpty { return URL(fileURLWithPath: path) }
+        if let executableURL {
+            let bundled = executableURL.resolvingSymlinksInPath().deletingLastPathComponent()
+                .appendingPathComponent("../Resources/\(manifestResourceName).json").standardizedFileURL
+            if fileExists(bundled) { return bundled }
+        }
+        return currentDirectory
+            .appendingPathComponent("Support", isDirectory: true)
+            .appendingPathComponent("\(manifestResourceName).json")
+    }
+
     /// `$LV_MODELS_DIR` (if set and non-empty), then `~/Library/Application Support/LocalVoice/Models`.
     public static func defaultSearchRoots() -> [URL] {
         var roots: [URL] = []
