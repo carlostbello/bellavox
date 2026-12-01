@@ -307,3 +307,72 @@ actor GatedEditsStore: MeetingStoring {
         #expect(await store.edits.deletedSegments == ["microphone-0", "systemAudio-2000"])
     }
 }
+
+/// Appends succeed immediately, but `close()` hangs forever (simulates a stalled final fsync).
+private actor HangOnCloseWriter: TrackWriting {
+    let source: CaptureSourceID
+    private(set) var appendedChunks = 0
+
+    init(source: CaptureSourceID) { self.source = source }
+
+    func append(_ chunk: PCMChunk) async throws { appendedChunks += 1 }
+    func mark(_ gap: TimelineGap) async throws {}
+    func close() async throws -> TrackSummary {
+        try await Task.sleep(for: .seconds(600))
+        return TrackSummary(source: source, sampleCount: 0, gaps: [])
+    }
+}
+
+private actor HangOnCloseStore: MeetingStoring {
+    private var headers: [MeetingID: MeetingHeader] = [:]
+    private(set) var writers: [CaptureSourceID: HangOnCloseWriter] = [:]
+    private(set) var updatedHeaders: [MeetingHeader] = []
+
+    func create(_ header: MeetingHeader) async throws { headers[header.id] = header }
+    func updateHeader(_ header: MeetingHeader) async throws {
+        headers[header.id] = header
+        updatedHeaders.append(header)
+    }
+    func trackWriter(_ id: MeetingID, source: CaptureSourceID, origin: HostTime) async throws -> any TrackWriting {
+        let w = HangOnCloseWriter(source: source)
+        writers[source] = w
+        return w
+    }
+    func readTrack(_ id: MeetingID, source: CaptureSourceID) async throws -> [Float] { [] }
+    func readTrack(_ id: MeetingID, source: CaptureSourceID, frames: Range<Int>) async throws -> [Float] { [] }
+    func publishDerived(_ transcript: DerivedTranscript, for id: MeetingID) async throws {}
+    func loadDocument(_ id: MeetingID) async throws -> MeetingDocument {
+        MeetingDocument(header: headers[id]!, derived: nil, edits: MeetingEdits(), trackURLs: [:])
+    }
+    func list() async throws -> [MeetingHeader] { Array(headers.values) }
+    func delete(_ id: MeetingID) async throws { headers[id] = nil }
+    func purge(olderThan: Date) async throws {}
+    func saveEdits(_ edits: MeetingEdits, for id: MeetingID) async throws {}
+}
+
+@Suite struct MeetingCloseTimeoutTests {
+    /// Astra P1: appends succeed and the stream drains cleanly, then `close()` hangs.
+    /// Stop must still return within `stopDrainTimeout`, save the final header, and report `.writeFailed`.
+    @Test func stopReportsWriteFailedWhenCloseHangsAfterSuccessfulAppends() async throws {
+        let store = HangOnCloseStore()
+        let clock = ManualClock()
+        let chunk = PCMChunk(samples: [Float](repeating: 0.25, count: 160), start: clock.now())
+        let capture = ScriptedMeetingCapture(events: [.init(source: .microphone, event: .audio(chunk))])
+        let session = MeetingSession(store: store, capture: capture, clock: clock, stopDrainTimeout: .milliseconds(80))
+
+        _ = try await session.start(title: "Hung Close", sources: [.microphone])
+        try await MeetingSessionTests.waitUntil {
+            await store.writers[.microphone]?.appendedChunks == 1
+        }
+
+        let startedStop = ContinuousClock.now
+        let summary = try await session.stop()
+        let elapsed = ContinuousClock.now - startedStop
+
+        #expect(elapsed < .seconds(2))
+        #expect(summary.issues.contains(.writeFailed(.microphone)))
+        #expect(summary.header.endedAt != nil)
+        #expect(await store.updatedHeaders.last?.endedAt != nil)
+        #expect(await session.state == MeetingSessionState.idle)
+    }
+}

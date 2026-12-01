@@ -226,9 +226,11 @@ public actor MeetingSession {
             throw error
         }
 
+        let startEpoch = recordingEpoch
         consumer = Task {
             for await event in stream {
-                await self.process(event)
+                if Task.isCancelled { break }
+                await self.process(event, epoch: startEpoch)
             }
         }
         LVLog.meetings.info("meeting started sources=\(ordered.count, privacy: .public)")
@@ -279,16 +281,11 @@ public actor MeetingSession {
         var summaries: [TrackSummary] = []
         for source in finished.sources {
             guard let writer = writers[source] else { continue }
-            if stalledSources.contains(source) {
-                // The writer may still be wedged: never let its close hang stop.
-                if let closed = await Self.close(writer, within: stopDrainTimeout) {
-                    summaries.append(closed)
-                }
-                continue
-            }
-            do {
-                summaries.append(try await writer.close())
-            } catch {
+            // Bound every writer close (not only stalled ones) so a hung final disk sync never
+            // wedges Stop or prevents saving the final header.
+            if let closed = await Self.close(writer, within: stopDrainTimeout) {
+                summaries.append(closed)
+            } else if !stalledSources.contains(source) {
                 issues.append(.writeFailed(source))
             }
         }
@@ -385,8 +382,8 @@ public actor MeetingSession {
     // MARK: - Events
 
     /// One consumed event; completing it counts as drain progress for the stop watchdog.
-    private func process(_ sourced: SourcedCaptureEvent) async {
-        let epoch = recordingEpoch
+    private func process(_ sourced: SourcedCaptureEvent, epoch: Int) async {
+        guard !Task.isCancelled, epoch == recordingEpoch else { return }
         eventsInFlight += 1
         await handle(sourced, epoch: epoch)
         guard epoch == recordingEpoch else { return }
