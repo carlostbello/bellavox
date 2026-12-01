@@ -1,5 +1,6 @@
 import Foundation
 import LVCore
+import LVDSP
 
 /// A closed time range in seconds from the meeting origin.
 public struct TimeRange: Sendable, Equatable, Hashable {
@@ -107,5 +108,43 @@ public enum SegmentBuilder {
             if oa != ob { return oa < ob }
             return a.id < b.id
         }
+    }
+}
+
+/// Cross-track echo / speaker-bleed suppression applied during meeting finalization.
+public struct EchoSuppression: Sendable, Equatable {
+    /// Default on: microphone segments classified as pure speaker bleed are dropped.
+    public var enabled: Bool
+    public var parameters: EchoBleedClassifier.Parameters
+
+    public init(enabled: Bool = true, parameters: EchoBleedClassifier.Parameters = .default) {
+        self.enabled = enabled
+        self.parameters = parameters
+    }
+
+    public static let disabled = EchoSuppression(enabled: false)
+}
+
+extension SegmentBuilder {
+    public struct BleedFilterResult: Sendable, Equatable {
+        public let kept: [TranscriptSegment]
+        /// Microphone segments classified as speaker bleed.
+        public let suppressed: [TranscriptSegment]
+    }
+
+    /// Drops microphone segments that `analysis` classifies as pure speaker bleed of the system
+    /// track. Segments from other sources are always kept; order is preserved.
+    public static func suppressingBleed(_ segments: [TranscriptSegment], analysis: EchoBleedAnalysis) -> BleedFilterResult {
+        var kept: [TranscriptSegment] = []
+        var suppressed: [TranscriptSegment] = []
+        kept.reserveCapacity(segments.count)
+        for segment in segments {
+            if segment.source == .microphone, analysis.classify(start: segment.start, end: segment.end).isBleed {
+                suppressed.append(segment)
+            } else {
+                kept.append(segment)
+            }
+        }
+        return BleedFilterResult(kept: kept, suppressed: suppressed)
     }
 }

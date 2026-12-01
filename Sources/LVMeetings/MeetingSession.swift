@@ -149,6 +149,7 @@ public actor MeetingSession {
         peaks = [:]
         lastSignal = [:]
         levelOrigin = origin
+        micMuted = false
 
         let stream: AsyncStream<SourcedCaptureEvent>
         do {
@@ -260,6 +261,25 @@ public actor MeetingSession {
         }
     }
 
+    /// Mutes or unmutes the microphone mid-meeting when the capture supports it. Returns false
+    /// when not recording, when the meeting has no microphone source, or when the capture
+    /// cannot mute. The system-audio track keeps recording either way.
+    @discardableResult
+    public func setMicMuted(_ muted: Bool) async -> Bool {
+        guard let current = header, state.isRecording, current.sources.contains(.microphone),
+              let muting = capture as? any MeetingMicrophoneMuting
+        else { return false }
+        await muting.setMicMuted(muted)
+        // A deliberate mute is not "no audio": restart the silence clock on unmute so the
+        // level warning does not fire for time spent muted.
+        if micMuted && !muted { lastSignal[.microphone] = clock.now() }
+        micMuted = muted
+        return true
+    }
+
+    /// Whether the microphone was last set muted in this meeting.
+    public private(set) var micMuted = false
+
     /// Below this peak a chunk counts as digital silence (≈ -100 dBFS).
     static let digitalSilenceFloor: Float = 1e-5
 
@@ -269,6 +289,9 @@ public actor MeetingSession {
         let now = clock.now()
         let origin = levelOrigin ?? current.origin
         return current.sources.filter { !failedSources.contains($0) }.map { source in
+            if source == .microphone && micMuted {
+                return MeetingSourceLevel(source: source, peak: 0, silentSeconds: 0)
+            }
             let since = lastSignal[source] ?? origin
             return MeetingSourceLevel(source: source, peak: peaks[source] ?? 0, silentSeconds: max(0, now.seconds(since: since)))
         }

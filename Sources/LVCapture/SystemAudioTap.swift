@@ -7,9 +7,159 @@ import LVCore
 /// `kAudioObjectUnknown` as an `AudioObjectID`.
 let unknownAudioObject = AudioObjectID(kAudioObjectUnknown)
 
-/// System audio via a Core Audio process tap (macOS 14.2+): a private, unmuted, stereo global
-/// tap that excludes this process, wrapped in a private aggregate device whose IOProc block
-/// copies into a `StampedSampleRing`.
+/// Which system audio a meeting records.
+public enum SystemAudioScope: Sendable, Equatable, Hashable, Codable {
+    /// Every process's output except Local Voice itself, clocked by the default output device
+    /// (the original behaviour and the default).
+    case everything
+    /// Only the given processes (e.g. one call app and its audio helpers). Each pid is translated
+    /// to its Core Audio process object (`kAudioHardwarePropertyTranslatePIDToProcessObject`);
+    /// pids without one (not running, or not yet producing audio) are skipped, and the tap fails
+    /// if none resolve. Re-resolved on every tap refresh.
+    case processes([pid_t])
+    /// Everything (except Local Voice) destined for one output device, by device UID.
+    case device(uid: String)
+
+    /// Whether the tap must be rebuilt when the default output device changes.
+    public var followsDefaultOutput: Bool {
+        switch self {
+        case .everything, .processes: return true
+        case .device: return false
+        }
+    }
+}
+
+/// What to build for a `SystemAudioScope`, resolved against the current HAL state. Pure, so the
+/// scope logic is unit-tested without Core Audio.
+struct SystemTapPlan: Equatable {
+    enum Kind: Equatable {
+        /// Stereo global tap excluding these process objects.
+        case globalExcluding([AudioObjectID])
+        /// Stereo mixdown of exactly these process objects.
+        case mixdown([AudioObjectID])
+        /// Tap of one device's stream 0, excluding these process objects.
+        case deviceExcluding([AudioObjectID], uid: String)
+    }
+
+    let kind: Kind
+    /// UID of the aggregate's main (clock) sub-device; nil builds a tap-only aggregate.
+    let clockDeviceUID: String?
+
+    /// Status thrown when a `.processes` scope resolves no process object.
+    static let noProcessStatus = Int32(bitPattern: UInt32(kAudioHardwareBadObjectError))
+    /// Status thrown for an empty device UID.
+    static let badDeviceStatus = Int32(bitPattern: UInt32(kAudioHardwareBadDeviceError))
+
+    static func make(
+        scope: SystemAudioScope,
+        ownPID: pid_t = getpid(),
+        ownProcess: AudioObjectID?,
+        defaultOutputUID: String?,
+        resolve: (pid_t) -> AudioObjectID?
+    ) throws -> SystemTapPlan {
+        let excluded = ownProcess.map { [$0] } ?? []
+        switch scope {
+        case .everything:
+            return SystemTapPlan(kind: .globalExcluding(excluded), clockDeviceUID: defaultOutputUID)
+        case .processes(let pids):
+            var objects: [AudioObjectID] = []
+            for pid in pids where pid > 0 && pid != ownPID {
+                guard let object = resolve(pid), object != unknownAudioObject, !objects.contains(object) else { continue }
+                objects.append(object)
+            }
+            guard !objects.isEmpty else { throw CaptureError.tapCreationFailed(status: noProcessStatus) }
+            return SystemTapPlan(kind: .mixdown(objects), clockDeviceUID: defaultOutputUID)
+        case .device(let uid):
+            guard !uid.isEmpty else { throw CaptureError.tapCreationFailed(status: badDeviceStatus) }
+            return SystemTapPlan(kind: .deviceExcluding(excluded, uid: uid), clockDeviceUID: uid)
+        }
+    }
+
+    func makeDescription() -> CATapDescription {
+        let description: CATapDescription
+        switch kind {
+        case .globalExcluding(let excluded):
+            description = CATapDescription(stereoGlobalTapButExcludeProcesses: excluded)
+            description.isExclusive = true // the process list is an exclusion list
+        case .mixdown(let included):
+            description = CATapDescription(stereoMixdownOfProcesses: included)
+            description.isExclusive = false // the process list is an inclusion list
+        case .deviceExcluding(let excluded, let uid):
+            description = CATapDescription(excludingProcesses: excluded, deviceUID: uid, stream: 0)
+            description.isExclusive = true
+        }
+        return description
+    }
+}
+
+/// Detects sustained digital silence on a source and says when to refresh its tap. A process tap
+/// can keep running yet deliver only zeros (route changes, a call app restarting its audio
+/// process, a `.processes` scope whose process object appeared later); rebuilding it in place
+/// recovers. Backs off exponentially while the silence persists, so a meeting where nothing is
+/// playing does not churn HAL devices. Pure value type; confine to one queue.
+public struct DigitalSilenceMonitor: Sendable, Equatable {
+    public struct Policy: Sendable, Equatable, Codable {
+        public var enabled: Bool
+        /// Silence that triggers the first refresh.
+        public var silenceSeconds: Double
+        /// Upper bound for the doubling interval between refreshes during one silence.
+        public var maxIntervalSeconds: Double
+        /// Peak at or below this counts as digital silence (≈ -100 dBFS).
+        public var floor: Float
+
+        public init(enabled: Bool = true, silenceSeconds: Double = 8, maxIntervalSeconds: Double = 120, floor: Float = 1e-5) {
+            self.enabled = enabled
+            self.silenceSeconds = max(0.1, silenceSeconds)
+            self.maxIntervalSeconds = max(self.silenceSeconds, maxIntervalSeconds)
+            self.floor = max(0, floor)
+        }
+
+        public static let disabled = Policy(enabled: false)
+    }
+
+    public let policy: Policy
+    /// Continuous digital silence observed since the last signal or refresh.
+    public private(set) var silentSeconds: Double = 0
+    /// Silence needed before the next refresh.
+    public private(set) var currentInterval: Double
+    public private(set) var refreshCount = 0
+
+    public init(policy: Policy = Policy()) {
+        self.policy = policy
+        self.currentInterval = policy.silenceSeconds
+    }
+
+    /// Feeds one canonical chunk. Returns true when the tap should be refreshed now.
+    public mutating func observe(_ samples: [Float], sampleRate: Double = CanonicalAudio.sampleRate) -> Bool {
+        guard policy.enabled, !samples.isEmpty, sampleRate > 0 else { return false }
+        var peak: Float = 0
+        for sample in samples {
+            let magnitude = abs(sample)
+            if magnitude.isFinite { peak = max(peak, magnitude) }
+        }
+        if peak > policy.floor {
+            silentSeconds = 0
+            currentInterval = policy.silenceSeconds
+            return false
+        }
+        silentSeconds += Double(samples.count) / sampleRate
+        // Tolerance: summing per-chunk durations accumulates rounding error.
+        guard silentSeconds + 1e-6 >= currentInterval else { return false }
+        silentSeconds = 0
+        currentInterval = min(currentInterval * 2, policy.maxIntervalSeconds)
+        refreshCount += 1
+        return true
+    }
+
+    public mutating func reset() {
+        silentSeconds = 0
+        currentInterval = policy.silenceSeconds
+    }
+}
+
+/// System audio via a Core Audio process tap (macOS 14.2+): a private, unmuted, stereo tap
+/// scoped by `SystemAudioScope` (default: global, excluding this process), wrapped in a private
+/// aggregate device whose IOProc block copies into a `StampedSampleRing`.
 ///
 /// Teardown (IOProc, aggregate device, tap) happens in `stop()` and again in `deinit`, so a
 /// private HAL device is never orphaned. Owned by one actor; not thread-safe.
@@ -26,8 +176,11 @@ final class SystemAudioTap {
     private var aggregateID = unknownAudioObject
     private var procID: AudioDeviceIOProcID?
     private var running = false
+    let scope: SystemAudioScope
 
-    init() {}
+    init(scope: SystemAudioScope = .everything) {
+        self.scope = scope
+    }
 
     deinit {
         teardown()
@@ -69,12 +222,16 @@ final class SystemAudioTap {
     }
 
     private func setUp() throws -> StampedSampleRing {
-        let excluded: [AudioObjectID] = Self.ownProcessObject().map { [$0] } ?? []
-        let description = CATapDescription(stereoGlobalTapButExcludeProcesses: excluded)
+        let plan = try SystemTapPlan.make(
+            scope: scope,
+            ownProcess: Self.ownProcessObject(),
+            defaultOutputUID: Self.defaultOutputDeviceUID(),
+            resolve: Self.processObject(for:)
+        )
+        let description = plan.makeDescription()
         description.uuid = UUID()
         description.name = "Local Voice System Audio"
         description.isPrivate = true
-        description.isExclusive = true // the process list is an exclusion list
         description.muteBehavior = .unmuted
 
         var newTap = unknownAudioObject
@@ -103,11 +260,12 @@ final class SystemAudioTap {
                 ] as [String: Any],
             ],
         ]
-        // Clock the aggregate from the default (main) output device, as Apple's tap sample does.
-        // If that device also has inputs (USB/Bluetooth headsets, displays, docks) its input
-        // streams come first in the IOProc buffer list; the IO block selects only the tap's
-        // trailing buffers, so a headset mic can never leak into the system track.
-        if let outputUID = Self.defaultOutputDeviceUID() {
+        // Clock the aggregate from the default (main) output device, as Apple's tap sample does
+        // (or from the tapped device for a `.device` scope). If that device also has inputs
+        // (USB/Bluetooth headsets, displays, docks) its input streams come first in the IOProc
+        // buffer list; the IO block selects only the tap's trailing buffers, so a headset mic can
+        // never leak into the system track.
+        if let outputUID = plan.clockDeviceUID {
             aggregate[kAudioAggregateDeviceMainSubDeviceKey] = outputUID
             aggregate[kAudioAggregateDeviceSubDeviceListKey] = [[kAudioSubDeviceUIDKey: outputUID] as [String: Any]]
         }
@@ -140,7 +298,7 @@ final class SystemAudioTap {
         status = AudioDeviceStart(newAggregate, newProc)
         guard status == noErr else { throw CaptureError.tapCreationFailed(status: status) }
         running = true
-        LVLog.capture.info("system audio tap started rate=\(ioRate, privacy: .public) channels=\(format.mChannelsPerFrame, privacy: .public)")
+        LVLog.capture.info("system audio tap started rate=\(ioRate, privacy: .public) channels=\(format.mChannelsPerFrame, privacy: .public) scope=\(Self.scopeKind(self.scope), privacy: .public)")
         return ring
     }
 
@@ -167,10 +325,24 @@ final class SystemAudioTap {
         AudioObjectPropertyAddress(mSelector: selector, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
     }
 
+    /// Content-free scope label for logs (never pids or device names).
+    static func scopeKind(_ scope: SystemAudioScope) -> String {
+        switch scope {
+        case .everything: return "everything"
+        case .processes(let pids): return "processes(\(pids.count))"
+        case .device: return "device"
+        }
+    }
+
     /// This process's Core Audio process object, if it has one (it may not until it plays audio).
     static func ownProcessObject() -> AudioObjectID? {
+        processObject(for: getpid())
+    }
+
+    /// The Core Audio process object for `pid`, if that process has one.
+    static func processObject(for pid: pid_t) -> AudioObjectID? {
         var address = globalAddress(kAudioHardwarePropertyTranslatePIDToProcessObject)
-        var pid = getpid()
+        var pid = pid
         var object = unknownAudioObject
         var size = UInt32(MemoryLayout<AudioObjectID>.size)
         let status = withUnsafeMutablePointer(to: &pid) { pidPtr in

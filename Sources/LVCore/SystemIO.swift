@@ -27,6 +27,13 @@ public protocol MeetingCapturing: Sendable {
     func stop() async
 }
 
+/// Optional capability of a `MeetingCapturing` implementation: mid-meeting microphone mute.
+/// While muted, microphone samples are replaced by digital silence before any consumer (the
+/// track timeline stays continuous) and the system-audio track keeps recording.
+public protocol MeetingMicrophoneMuting: Sendable {
+    func setMicMuted(_ muted: Bool) async
+}
+
 // MARK: - Input
 
 public enum DictationMode: String, Sendable, Codable, Equatable {

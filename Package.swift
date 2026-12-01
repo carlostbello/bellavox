@@ -39,7 +39,7 @@ let package = Package(
         .target(name: "LVText", dependencies: ["LVCore"], swiftSettings: strict),
         .target(name: "LVCleanup", dependencies: ["LVCore", "LVText"], swiftSettings: strict),
         .target(name: "LVDictation", dependencies: ["LVCore", "LVText"], swiftSettings: strict),
-        .target(name: "LVMeetings", dependencies: ["LVCore", "LVText", "LVDiarization"], swiftSettings: strict),
+        .target(name: "LVMeetings", dependencies: ["LVCore", "LVText", "LVDSP", "LVDiarization"], swiftSettings: strict),
         .executableTarget(
             name: "LocalVoice",
             dependencies: [
@@ -68,12 +68,12 @@ let package = Package(
         .testTarget(name: "LVInferenceTests", dependencies: ["LVInference", "LVTestSupport", "LVCore"]),
         .testTarget(name: "LVParakeetTests", dependencies: ["LVParakeet", "LVModelAssets", "LVTestSupport", "LVCore"]),
         .testTarget(name: "LVDiarizationTests", dependencies: ["LVDiarization", "LVModelAssets", "LVTestSupport", "LVCore", "LVDSP"]),
-        .testTarget(name: "LVCaptureTests", dependencies: ["LVCapture", "LVTestSupport", "LVCore"]),
+        .testTarget(name: "LVCaptureTests", dependencies: ["LVCapture", "LVStorage", "LVTestSupport", "LVCore"]),
         .testTarget(name: "LVInputTests", dependencies: ["LVInput", "LVTestSupport", "LVCore"]),
         .testTarget(name: "LVDeliveryTests", dependencies: ["LVDelivery", "LVTestSupport", "LVCore"]),
         .testTarget(name: "LVTextTests", dependencies: ["LVText", "LVCore"]),
         .testTarget(name: "LVCleanupTests", dependencies: ["LVCleanup", "LVTestSupport", "LVCore"]),
         .testTarget(name: "LVDictationTests", dependencies: ["LVDictation", "LVTestSupport", "LVCore"]),
-        .testTarget(name: "LVMeetingsTests", dependencies: ["LVMeetings", "LVTestSupport", "LVCore"]),
+        .testTarget(name: "LVMeetingsTests", dependencies: ["LVMeetings", "LVDSP", "LVTestSupport", "LVCore"]),
     ]
 )
