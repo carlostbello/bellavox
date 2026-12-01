@@ -197,10 +197,10 @@ struct MeetingCapsuleView: View {
                     .frame(width: 34, height: 14)
                 SourceHealthIndicator(source: .microphone, health: model.sourceHealth(.microphone))
                 SourceHealthIndicator(source: .systemAudio, health: model.sourceHealth(.systemAudio))
-                if model.systemAudioWarning != nil {
+                if model.captureHealthWarning != nil {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .foregroundStyle(.orange)
-                        .accessibilityLabel("System audio warning")
+                        .accessibilityLabel("Recording warning")
                 }
             }
             .contentShape(Rectangle())
@@ -208,7 +208,7 @@ struct MeetingCapsuleView: View {
             .accessibilityElement(children: .combine)
             .accessibilityLabel("Meeting recording, \(ElapsedFormat.string(model.meetingElapsed))")
 
-            if let warning = model.systemAudioWarning {
+            if let warning = model.captureHealthWarning {
                 // Always visible (not only when expanded): the other side may be going unrecorded.
                 Label(warning, systemImage: "speaker.slash.fill")
                     .font(.caption)

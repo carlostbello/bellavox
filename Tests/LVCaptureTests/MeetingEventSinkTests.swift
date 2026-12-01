@@ -191,6 +191,28 @@ import Testing
         #expect(end == nil)
     }
 
+    /// `finish()` never discards: a slow consumer still receives every queued chunk, the overflow
+    /// gap and the failure, however long it takes. Only cancelling the consumer drops the queue.
+    @Test func finishKeepsEverythingQueuedForASlowConsumer() async throws {
+        let (stream, sink) = MeetingEventSink.make(capacity: 64)
+        for i in 0..<70 { sink.yield(Self.chunk(i)) }                       // 64 queued, 6 dropped
+        sink.yield(SourcedCaptureEvent(source: .systemAudio, event: .failed(.tapCreationFailed(status: -1))))
+        sink.finish()
+        var audio = 0, gaps = 0, failures = 0
+        for await event in stream {
+            switch event.event {
+            case .audio: audio += 1
+            case .gap(let gap) where gap.reason == .overflow: gaps += 1
+            case .failed: failures += 1
+            default: break
+            }
+            if audio % 16 == 0 { try await Task.sleep(for: .milliseconds(2)) }   // slow writer
+        }
+        #expect(audio == 64)
+        #expect(gaps == 1)
+        #expect(failures == 1)
+    }
+
     @Test func aParkedConsumerIsWokenByLaterEvents() async throws {
         let (stream, sink) = MeetingEventSink.make(capacity: 4)
         let consumer = Task {

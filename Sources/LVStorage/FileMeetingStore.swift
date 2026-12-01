@@ -1,5 +1,6 @@
 import Foundation
 import LVCore
+import os
 
 /// File-backed `MeetingStoring` (layout in `AppPaths`).
 ///
@@ -40,6 +41,25 @@ public actor FileMeetingStore: MeetingStoring {
             throw StorageError.notFound("meeting")
         }
         try AtomicFile.writeVersioned(header, schemaVersion: MeetingHeader.schemaVersion, to: headerFile)
+        removeLegacySidecars(header.id)
+    }
+
+    /// Once a header has been saved it is the only source of truth for notes and chapters:
+    /// callers save headers they loaded (with any sidecar content already folded in by
+    /// `loadHeader`), so the sidecars are migrated and are deleted. Otherwise clearing
+    /// `notes` / `chapters` (e.g. after the user deleted transcript text) would let the old
+    /// sidecar resurrect them on the next load. Untouched pre-header meetings keep the fallback.
+    private func removeLegacySidecars(_ id: MeetingID) {
+        let dir = paths.meetingDirectory(id)
+        for name in [Self.legacyNotesFileName, Self.legacyChaptersFileName] {
+            let url = dir.appendingPathComponent(name)
+            guard FileManager.default.fileExists(atPath: url.path) else { continue }
+            do {
+                try FileManager.default.removeItem(at: url)
+            } catch {
+                LVLog.storage.error("legacy meeting sidecar could not be removed")
+            }
+        }
     }
 
     /// The stored header, with legacy sidecars (`notes.md`, `chapters.json`, written before notes

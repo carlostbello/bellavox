@@ -328,8 +328,10 @@ public actor MeetingEditor {
     /// Re-reads header and derived output from disk. Edits made through this editor stay
     /// authoritative: queued saves finish first, and an edit made during the read is kept.
     public func load() async throws -> MeetingDocumentModel {
-        await saveTail?.value
+        // Captured before waiting: an edit that lands while we wait for a queued save is newer
+        // than anything that read can return, so it must keep the in-memory edits.
         let revision = editRevision
+        await saveTail?.value
         let document = try await store.loadDocument(meeting)
         let loaded: MeetingDocumentModel
         if let model, revision != editRevision {

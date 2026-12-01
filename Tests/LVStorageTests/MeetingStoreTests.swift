@@ -241,6 +241,58 @@ struct LegacySidecarTests {
         #expect(loaded.chapters == chapters)
     }
 
+    /// Astra P1 #3: clearing notes/chapters (after the user deleted transcript text) must stick.
+    /// Saving any header folds the sidecars in and deletes them, so they can never resurrect.
+    @Test func clearingNotesAndChaptersDeletesLegacySidecarsSoTheyNeverResurrect() async throws {
+        let root = try TempRoot()
+        defer { root.cleanup() }
+        let store = FileMeetingStore(paths: root.paths)
+        let header = MeetingHeader(title: "Weekly", origin: HostTime(nanos: 1), sources: [.microphone])
+        try await store.create(header)
+        let dir = root.paths.meetingDirectory(header.id)
+        let notesFile = dir.appendingPathComponent("notes.md")
+        let chaptersFile = dir.appendingPathComponent("chapters.json")
+        try Data("# Secret plan\n\nThe deleted sentence.".utf8).write(to: notesFile)
+        try write([OldChapter(title: "Deleted topic", start: 0, end: 30)], to: chaptersFile)
+
+        var loaded = try await store.loadDocument(header.id).header
+        #expect(loaded.notes?.title == "Secret plan")
+        #expect(loaded.chapters?.map(\.title) == ["Deleted topic"])
+
+        loaded.notes = nil
+        loaded.chapters = nil
+        try await store.updateHeader(loaded)
+        #expect(!FileManager.default.fileExists(atPath: notesFile.path))
+        #expect(!FileManager.default.fileExists(atPath: chaptersFile.path))
+
+        let reloaded = try await store.loadDocument(header.id).header
+        #expect(reloaded.notes == nil)
+        #expect(reloaded.chapters == nil)
+        #expect(try await store.list().first?.notes == nil)
+    }
+
+    @Test func savingAnUnrelatedChangeMigratesSidecarsIntoTheHeader() async throws {
+        let root = try TempRoot()
+        defer { root.cleanup() }
+        let store = FileMeetingStore(paths: root.paths)
+        let header = MeetingHeader(title: "Weekly", origin: HostTime(nanos: 1), sources: [.microphone])
+        try await store.create(header)
+        let dir = root.paths.meetingDirectory(header.id)
+        try Data("Legacy notes".utf8).write(to: dir.appendingPathComponent("notes.md"))
+        try write([OldChapter(title: "Legacy", start: 0, end: 30)], to: dir.appendingPathComponent("chapters.json"))
+
+        var loaded = try await store.loadDocument(header.id).header
+        loaded.title = "Renamed"
+        try await store.updateHeader(loaded)
+        #expect(!FileManager.default.fileExists(atPath: dir.appendingPathComponent("notes.md").path))
+        #expect(!FileManager.default.fileExists(atPath: dir.appendingPathComponent("chapters.json").path))
+
+        let reloaded = try await store.loadDocument(header.id).header
+        #expect(reloaded.title == "Renamed")
+        #expect(reloaded.notes?.summary == "Legacy notes")
+        #expect(reloaded.chapters?.map(\.title) == ["Legacy"])
+    }
+
     @Test func plainOrBlankOrCorruptSidecarsDegradeQuietly() async throws {
         let root = try TempRoot()
         defer { root.cleanup() }

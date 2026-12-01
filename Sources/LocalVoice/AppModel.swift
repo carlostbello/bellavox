@@ -122,6 +122,14 @@ final class AppModel {
     @ObservationIgnored private var callMonitorRunning = false
     @ObservationIgnored private var callEventsTask: Task<Void, Never>?
     @ObservationIgnored private var notesTasks: [MeetingID: Task<Void, Never>] = [:]
+    /// Bumped on every transcript text edit/delete/restore and every finalize. A notes/chapters
+    /// run persists only if the generation it started from is still current, so a run that
+    /// read an older transcript can never publish over newer edits.
+    @ObservationIgnored private var intelligenceGeneration: [MeetingID: Int] = [:]
+    /// What the scheduled (not yet persisted) notes/chapters run for a meeting will produce.
+    @ObservationIgnored private var pendingIntelligence: [MeetingID: IntelligenceTargets] = [:]
+    /// The recording whose total source loss has already been handled (one stop per meeting).
+    @ObservationIgnored private var sourceLossHandled: MeetingID?
     /// System audio looked digitally silent at some point during the current recording.
     @ObservationIgnored private var systemAudioSilenceSeen = false
     /// Cached BM25 index over every meeting (titles, notes, chapters, visible edited rows).
@@ -808,28 +816,44 @@ final class AppModel {
         }
     }
 
-    func stopMeeting(finalizeAfter: Bool) async {
+    /// Stops the recording. `expecting` names the recording when the caller reacts to the
+    /// session stopping itself (every source failed): if that stop already finished, its summary
+    /// is taken from the session instead of reporting a failure.
+    func stopMeeting(finalizeAfter: Bool, expecting expected: MeetingID? = nil) async {
         let duration = meetingElapsed
         // Only a call that actually ended says "Call ended"; a manual stop says "Meeting saved".
         // Captured before `stop()`, whose `.idle` state resets the flag.
         let callEnded = callEndedWhileRecording
         let silenceSeen = systemAudioSilenceSeen
+        let summary: MeetingRecordingSummary
         do {
-            let summary = try await services.meetingSession.stop()
-            let warning = Self.captureWarning(summary, systemAudioSilenceSeen: silenceSeen)
-            lastMeetingMessage = warning
-            meetingChanged(summary.header.id)
-            if finalizeAfter { finalize(summary.header.id) }
-            capsule?.showFinished(summary.header.id, title: summary.header.title, duration: duration, callEnded: callEnded, warning: warning)
+            summary = try await services.meetingSession.stop()
+        } catch MeetingSessionError.notRecording {
+            guard let expected, let last = await services.meetingSession.lastStopSummary, last.header.id == expected else {
+                lastMeetingMessage = "The meeting could not be stopped cleanly."
+                return
+            }
+            summary = last
         } catch {
             lastMeetingMessage = "The meeting could not be stopped cleanly."
+            return
         }
+        let warning = Self.captureWarning(summary, systemAudioSilenceSeen: silenceSeen)
+        lastMeetingMessage = warning
+        meetingChanged(summary.header.id)
+        // A meeting that lost every source before producing audio has nothing to transcribe.
+        if finalizeAfter, !summary.header.sources.isEmpty { finalize(summary.header.id) }
+        capsule?.showFinished(summary.header.id, title: summary.header.title, duration: duration, callEnded: callEnded, warning: warning)
     }
+
+    /// Shown when every audio source failed and the session stopped itself.
+    static let noAudioSourcesMessage = "Recording stopped — no audio sources available."
 
     /// Partial or total source loss at stop, from every recorded issue (not only "system audio
     /// missing from the header"), plus a system track that went digitally silent.
     static func captureWarning(_ summary: MeetingRecordingSummary, systemAudioSilenceSeen: Bool) -> String? {
         var parts: [String] = []
+        if summary.stoppedForSourceLoss { parts.append(noAudioSourcesMessage) }
         let losses = summary.sourceLosses
         for loss in losses {
             switch loss {
@@ -860,27 +884,43 @@ final class AppModel {
         return .ok
     }
 
-    /// Amber warning for the capsule: system audio failed or is digitally silent while the
-    /// microphone still records.
-    var systemAudioWarning: String? {
+    /// Amber warning for the capsule: a source failed or system audio is digitally silent. It
+    /// only claims "microphone only" while the microphone really is still recording.
+    var captureHealthWarning: String? {
+        guard case .recording(_, let active, _) = meetingState else { return nil }
+        if active.isEmpty { return Self.noAudioSourcesMessage }
         switch sourceHealth(.systemAudio) {
-        case .failed: return "System audio stopped. Recording the microphone only."
-        case .silent: return "No system audio is reaching Local Voice."
-        default: return nil
+        case .failed:
+            return active.contains(.microphone) ? "System audio stopped. Recording the microphone only." : "System audio stopped."
+        case .silent:
+            return "No system audio is reaching Local Voice."
+        default:
+            break
         }
+        if sourceHealth(.microphone) == .failed, active.contains(.systemAudio) {
+            return "The microphone stopped. Recording system audio only."
+        }
+        return nil
     }
 
     private func meetingStateChanged(_ state: MeetingSessionState) {
         let wasIdle = meetingState == .idle
         meetingState = state
         switch state {
-        case .recording:
+        case .recording(let id, let active, _):
             if wasIdle || meetingStartedAt == nil {
                 meetingStartedAt = Date()
                 meetingElapsed = 0
             }
             capsule?.showRecording()
             startMeetingPoll()
+            if active.isEmpty, sourceLossHandled != id {
+                // Every source failed: the session is stopping itself. Surface it and show the
+                // finished card (with whatever audio was captured before) like a manual stop.
+                sourceLossHandled = id
+                lastMeetingMessage = Self.noAudioSourcesMessage
+                Task { await self.stopMeeting(finalizeAfter: true, expecting: id) }
+            }
         case .stopping:
             break
         case .idle:
@@ -1035,12 +1075,48 @@ final class AppModel {
         meetingSearchIndex = nil
         if operation.affectsTranscriptText {
             // Deleted or corrected text must not survive in generated notes or chapters.
-            let header = updated.header
-            if header.notes != nil || !(header.chapters ?? []).isEmpty {
-                refreshMeetingIntelligence(id, trigger: .edited, delay: .seconds(1.5))
-            }
+            await invalidateMeetingIntelligence(id, shown: updated.header)
         }
         return updated
+    }
+
+    /// After a transcript text change: stop any notes/chapters run (including a first-time run
+    /// after finalize, when the header has no notes yet), durably clear the stored notes and
+    /// chapters right away (quitting during the debounce must not leave deleted text in
+    /// `meeting.json` for search and MCP), then regenerate what existed after a short debounce.
+    private func invalidateMeetingIntelligence(_ id: MeetingID, shown: MeetingHeader) async {
+        intelligenceGeneration[id, default: 0] += 1
+        notesTasks[id]?.cancel()
+        notesTasks[id] = nil
+        let generation = intelligenceGeneration[id, default: 0]
+        var targets = pendingIntelligence[id] ?? IntelligenceTargets()
+        targets.include(shown)
+        pendingIntelligence[id] = targets
+        if targets.any { intelligencePending.insert(id) }
+
+        let store = services.meetingStore
+        if var stored = try? await store.loadDocument(id).header, stored.notes != nil || stored.chapters != nil {
+            targets.include(stored)
+            stored.notes = nil
+            stored.chapters = nil
+            do {
+                try await store.updateHeader(stored)
+                meetingChanged(id)
+            } catch {
+                LVLog.storage.error("meeting notes clear failed")
+            }
+        }
+        // A newer edit ran while this one was clearing: it schedules the regeneration.
+        guard intelligenceGeneration[id, default: 0] == generation else {
+            pendingIntelligence[id, default: IntelligenceTargets()].formUnion(targets)
+            return
+        }
+        guard targets.any else {
+            pendingIntelligence[id] = nil
+            intelligencePending.remove(id)
+            return
+        }
+        refreshMeetingIntelligence(id, trigger: .edited(targets), delay: .seconds(1.5))
     }
 
     func finalize(_ id: MeetingID) {
@@ -1055,6 +1131,8 @@ final class AppModel {
                     Task { @MainActor in self.finalizeStates[id]?.progress = progress }
                 })
                 self.finalizeStates[id] = nil
+                // A new transcript: anything generated from the previous one is stale.
+                self.intelligenceGeneration[id, default: 0] += 1
                 self.refreshMeetingIntelligence(id, trigger: .finalized)
             } catch is CancellationError {
                 self.finalizeStates[id] = FinalizeUIState(job: job, progress: nil, running: false, errorMessage: "Cancelled. The recording and any previous transcript are unchanged.")
@@ -1068,13 +1146,36 @@ final class AppModel {
         }
     }
 
+    /// Which meeting intelligence a run produces.
+    struct IntelligenceTargets: Equatable {
+        var notes = false
+        var chapters = false
+        var any: Bool { notes || chapters }
+        mutating func include(_ header: MeetingHeader) {
+            if header.notes != nil { notes = true }
+            if !(header.chapters ?? []).isEmpty { chapters = true }
+        }
+        mutating func formUnion(_ other: IntelligenceTargets) {
+            notes = notes || other.notes
+            chapters = chapters || other.chapters
+        }
+        static let all = IntelligenceTargets(notes: true, chapters: true)
+    }
+
     /// Why meeting intelligence is being (re)generated.
     enum IntelligenceTrigger {
         /// A transcript was just published: notes and chapters from scratch.
         case finalized
-        /// The user edited or deleted transcript text: regenerate only what exists, and clear
-        /// what cannot be regenerated, so removed text never lingers in notes, search or MCP.
-        case edited
+        /// The user edited or deleted transcript text (stored notes/chapters were already
+        /// cleared): regenerate `targets`, i.e. what the meeting had or was about to get.
+        case edited(IntelligenceTargets)
+
+        var targets: IntelligenceTargets {
+            switch self {
+            case .finalized: return .all
+            case .edited(let targets): return targets
+            }
+        }
     }
 
     /// Final title + summary (Apple Intelligence, when enabled and available) and chapters,
@@ -1083,18 +1184,24 @@ final class AppModel {
     /// Input is the *visible, edited* transcript (`MeetingDocumentModel.rows`): deleted segments
     /// are excluded and corrected text replaces the model's. Without a model, a calendar title is
     /// stored as fallback notes only if none exist yet (after finalize); after an edit, notes that
-    /// cannot be regenerated are replaced by the fallback (or cleared).
+    /// cannot be regenerated are replaced by the fallback (or stay cleared).
+    ///
+    /// The run captures `intelligenceGeneration[id]` and refuses to persist once it changed
+    /// (any later edit or finalize), even if it was not cancelled in time.
     private func refreshMeetingIntelligence(_ id: MeetingID, trigger: IntelligenceTrigger, delay: Duration = .zero) {
         notesTasks[id]?.cancel()
         let generator = services.notesGenerator
         let judge = services.chapterJudge
         let store = services.meetingStore
+        let generation = intelligenceGeneration[id, default: 0]
+        pendingIntelligence[id, default: IntelligenceTargets()].formUnion(trigger.targets)
         if case .edited = trigger { intelligencePending.insert(id) }
         notesTasks[id] = Task {
-            // A replaced (cancelled) run must not clear its successor's entry.
+            // A replaced (cancelled or superseded) run must not clear its successor's entries.
             defer {
-                if !Task.isCancelled {
+                if !Task.isCancelled, self.intelligenceGeneration[id, default: 0] == generation {
                     self.notesTasks[id] = nil
+                    self.pendingIntelligence[id] = nil
                     self.intelligencePending.remove(id)
                 }
             }
@@ -1102,21 +1209,18 @@ final class AppModel {
                 try? await Task.sleep(for: delay)
                 guard !Task.isCancelled else { return }
             }
+            // Read after the debounce: an edit that raced the clear may have widened it.
+            let targets = self.pendingIntelligence[id] ?? trigger.targets
             guard let document = try? await self.loadDocument(id) else { return }
             let before = document.header
-            if case .edited = trigger, before.notes == nil, (before.chapters ?? []).isEmpty { return }
             let lines = document.visibleTranscriptLines
-            let isEdit: Bool
-            if case .edited = trigger { isEdit = true } else { isEdit = false }
-            // After an edit, regenerate only what the meeting already had (each chapter window is
-            // a model call).
-            let wantNotes = !isEdit || before.notes != nil
-            let wantChapters = !isEdit || !(before.chapters ?? []).isEmpty
-            let outcome: MeetingNotesOutcome? = lines.isEmpty || !wantNotes ? nil : await generator.finalNotes(from: lines, calendar: before.calendar)
-            let chapters = lines.isEmpty || !wantChapters ? [] : await Self.chapters(for: lines, judge: judge)
-            guard !Task.isCancelled else { return }
+            let outcome: MeetingNotesOutcome? = lines.isEmpty || !targets.notes ? nil : await generator.finalNotes(from: lines, calendar: before.calendar)
+            let chapters = lines.isEmpty || !targets.chapters ? [] : await MeetingChapterDetector.detectChapters(from: lines, judge: judge)
+            guard !Task.isCancelled, self.intelligenceGeneration[id, default: 0] == generation else { return }
             // Re-read right before writing so a concurrent header change is not clobbered.
             guard var header = try? await store.loadDocument(id).header else { return }
+            // The transcript may have changed while generating: never publish stale output.
+            guard !Task.isCancelled, self.intelligenceGeneration[id, default: 0] == generation else { return }
             switch trigger {
             case .finalized:
                 if let notes = outcome?.notes {
@@ -1127,8 +1231,8 @@ final class AppModel {
                 if !chapters.isEmpty { header.chapters = chapters }
             case .edited:
                 // Generated or fallback (calendar title only, no transcript text), never stale.
-                if wantNotes { header.notes = outcome?.notes }
-                if wantChapters { header.chapters = chapters.isEmpty ? nil : chapters }
+                if targets.notes { header.notes = outcome?.notes }
+                if targets.chapters { header.chapters = chapters.isEmpty ? nil : chapters }
             }
             guard header != before else { return }
             do {
@@ -1138,15 +1242,6 @@ final class AppModel {
                 LVLog.storage.error("meeting notes save failed")
             }
         }
-    }
-
-    /// Post-finalize chapters with `MeetingChapterDetector` (via `LiveChapterTracker`). Empty when
-    /// Apple Intelligence is off or unavailable: chapters are never invented.
-    nonisolated static func chapters(for lines: [MeetingTranscriptLine], judge: any MeetingTopicJudging) async -> [MeetingChapter] {
-        guard let end = lines.map(\.end).max() else { return [] }
-        let tracker = LiveChapterTracker(judge: judge)
-        await tracker.ingest(lines, settledThrough: end)
-        return await tracker.finish(endSeconds: end)
     }
 
     /// Records that a meeting's stored content changed: its editor reloads, the list refreshes,
@@ -1167,8 +1262,10 @@ final class AppModel {
             lastMeetingMessage = "Stop recording and finalizing before deleting this meeting."
             return false
         }
+        intelligenceGeneration[id, default: 0] += 1
         notesTasks[id]?.cancel()
         notesTasks[id] = nil
+        pendingIntelligence[id] = nil
         intelligencePending.remove(id)
         do {
             try await services.meetingStore.delete(id)

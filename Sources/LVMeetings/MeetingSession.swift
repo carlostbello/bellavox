@@ -1,6 +1,7 @@
 import Foundation
 import LVCore
 import os
+import Synchronization
 
 public enum MeetingCaptureIssue: Sendable, Equatable {
     /// A source failed to start or stopped (e.g. system audio permission denied -> mic-only).
@@ -56,6 +57,16 @@ public struct MeetingRecordingSummary: Sendable, Equatable {
     public let header: MeetingHeader
     public let tracks: [TrackSummary]
     public let issues: [MeetingCaptureIssue]
+    /// The session stopped itself because every requested source failed (no audio source was
+    /// left to record), rather than because someone called `stop()`.
+    public let stoppedForSourceLoss: Bool
+
+    public init(header: MeetingHeader, tracks: [TrackSummary], issues: [MeetingCaptureIssue], stoppedForSourceLoss: Bool = false) {
+        self.header = header
+        self.tracks = tracks
+        self.issues = issues
+        self.stoppedForSourceLoss = stoppedForSourceLoss
+    }
 
     /// True when system audio was requested but not recorded (mic-only meeting).
     public var systemAudioUnavailable: Bool {
@@ -85,9 +96,17 @@ public enum MeetingSourceLoss: Sendable, Equatable {
 /// capture stream (chunks and gaps go to the matching writer; gaps are also recorded in the
 /// header, which is persisted on each gap so a crash leaves a recoverable header; `.overflow`
 /// gaps persist it at most once per 5 s so a slow disk is not hammered further). A source that
-/// fails is recorded as an issue and the others continue. `stop` closes every writer and stores
+/// fails is recorded as an issue and the others continue; when *every* source has failed the
+/// session stops itself (`MeetingRecordingSummary.stoppedForSourceLoss`, also kept in
+/// `lastStopSummary`) instead of "recording" nothing. `stop` closes every writer and stores
 /// the final header; a source that failed without producing audio is dropped from
 /// `header.sources` (e.g. system audio denied -> mic-only meeting).
+///
+/// Stop drains everything the capture already queued (audio, overflow gaps, failures). The
+/// drain watchdog is progress-based: it gives up only when no event completes for
+/// `stopDrainTimeout`, so a slow-but-moving writer is never truncated. If it does give up while
+/// an event is stuck in a writer, every still-active source gets a `.writeFailed` issue, so a
+/// truncated tail is never silent.
 public actor MeetingSession {
     private let store: any MeetingStoring
     private let capture: any MeetingCapturing
@@ -118,6 +137,17 @@ public actor MeetingSession {
     /// In-flight stop. Concurrent `stop()` callers await the same teardown instead of racing it,
     /// and `start` is rejected until it completes (Neon review 4, #2).
     private var stopTask: Task<MeetingRecordingSummary, any Error>?
+    /// Every source failed; a self-initiated stop is (or was) running for this recording.
+    private var stoppingForSourceLoss = false
+    /// The most recent stop's summary (manual or automatic), so a caller that learns about an
+    /// automatic stop from `stateUpdates()` can still read its issues.
+    public private(set) var lastStopSummary: MeetingRecordingSummary?
+    /// Drain bookkeeping for the progress-based stop watchdog.
+    private var lastDrainProgress = ContinuousClock.now
+    private var eventsInFlight = 0
+    /// Bumped per recording, so an event that a wedged writer releases after its recording was
+    /// torn down (and maybe a new one started) cannot touch the new recording's state.
+    private var recordingEpoch = 0
     public private(set) var state: MeetingSessionState = .idle
     private var observers: [UUID: AsyncStream<MeetingSessionState>.Continuation] = [:]
 
@@ -178,6 +208,9 @@ public actor MeetingSession {
         levelOrigin = origin
         lastHeaderPersist = nil
         microphoneMuted = false
+        stoppingForSourceLoss = false
+        eventsInFlight = 0
+        recordingEpoch &+= 1
 
         let stream: AsyncStream<SourcedCaptureEvent>
         do {
@@ -195,7 +228,7 @@ public actor MeetingSession {
 
         consumer = Task {
             for await event in stream {
-                await self.handle(event)
+                await self.process(event)
             }
         }
         LVLog.meetings.info("meeting started sources=\(ordered.count, privacy: .public)")
@@ -219,16 +252,26 @@ public actor MeetingSession {
         setState(.stopping(started.id))
 
         await capture.stop()
+        var stalledSources: Set<CaptureSourceID> = []
         if let consumer {
-            // The capture stream should finish on stop; never hang if it does not.
-            let timeout = stopDrainTimeout
-            let watchdog = Task {
-                try? await Task.sleep(for: timeout)
-                guard !Task.isCancelled else { return }
+            // Drain everything already queued. Give up only when the drain stops making progress.
+            let drained = await drain(consumer)
+            if !drained {
                 consumer.cancel()
+                // Only an event stuck in a writer means queued audio is being discarded. An idle
+                // consumer whose stream simply never finished loses nothing.
+                if eventsInFlight > 0, let current = header {
+                    for source in current.sources where !failedSources.contains(source) {
+                        stalledSources.insert(source)
+                        fail(source, issue: .writeFailed(source), publish: false)
+                    }
+                    LVLog.meetings.error("meeting stop drain stalled; tail discarded sources=\(stalledSources.count, privacy: .public)")
+                    // Whatever the wedged writer eventually returns belongs to a finished recording.
+                    recordingEpoch &+= 1
+                } else {
+                    LVLog.meetings.error("meeting capture stream did not finish after stop")
+                }
             }
-            await consumer.value
-            watchdog.cancel()
         }
         consumer = nil
 
@@ -236,6 +279,13 @@ public actor MeetingSession {
         var summaries: [TrackSummary] = []
         for source in finished.sources {
             guard let writer = writers[source] else { continue }
+            if stalledSources.contains(source) {
+                // The writer may still be wedged: never let its close hang stop.
+                if let closed = await Self.close(writer, within: stopDrainTimeout) {
+                    summaries.append(closed)
+                }
+                continue
+            }
             do {
                 summaries.append(try await writer.close())
             } catch {
@@ -245,14 +295,55 @@ public actor MeetingSession {
         finished.sources = finished.sources.filter { !failedSources.contains($0) || sourcesWithAudio.contains($0) }
         finished.endedAt = Date()
 
-        let summary = MeetingRecordingSummary(header: finished, tracks: summaries, issues: issues)
+        let summary = MeetingRecordingSummary(header: finished, tracks: summaries, issues: issues, stoppedForSourceLoss: stoppingForSourceLoss)
+        lastStopSummary = summary
         microphoneMuted = false
+        stoppingForSourceLoss = false
         header = nil
         writers = [:]
         setState(.idle)
         LVLog.meetings.info("meeting stopped tracks=\(summaries.count, privacy: .public) issues=\(summary.issues.count, privacy: .public)")
         try await store.updateHeader(finished)
         return summary
+    }
+
+    /// Waits for `consumer` to finish draining. Returns false when no event completed for
+    /// `stopDrainTimeout` (each processed event resets the deadline). Never awaits the consumer
+    /// past that point, so a writer that never returns cannot hang stop.
+    private func drain(_ consumer: Task<Void, Never>) async -> Bool {
+        lastDrainProgress = .now
+        let gate = OneShotGate<Bool>()
+        Task {
+            await consumer.value
+            gate.resolve(true)
+        }
+        let timeout = stopDrainTimeout
+        let watchdog = Task { [weak self] in
+            while let self {
+                let deadline = await self.lastDrainProgress + timeout
+                if ContinuousClock.now >= deadline {
+                    gate.resolve(false)
+                    return
+                }
+                do { try await Task.sleep(until: deadline) } catch { return }
+            }
+        }
+        let drained = await gate.wait()
+        watchdog.cancel()
+        return drained
+    }
+
+    /// Closes a writer that may be stuck, giving up (nil) after `timeout`.
+    private static func close(_ writer: any TrackWriting, within timeout: Duration) async -> TrackSummary? {
+        let gate = OneShotGate<TrackSummary?>()
+        Task { gate.resolve(try? await writer.close()) }
+        let timer = Task {
+            try? await Task.sleep(for: timeout)
+            gate.resolve(nil)
+        }
+        let result = await gate.wait()
+        timer.cancel()
+        return result
     }
 
     /// Stores live meeting intelligence (provisional notes, chapters) on the recording's header
@@ -293,7 +384,17 @@ public actor MeetingSession {
 
     // MARK: - Events
 
-    private func handle(_ sourced: SourcedCaptureEvent) async {
+    /// One consumed event; completing it counts as drain progress for the stop watchdog.
+    private func process(_ sourced: SourcedCaptureEvent) async {
+        let epoch = recordingEpoch
+        eventsInFlight += 1
+        await handle(sourced, epoch: epoch)
+        guard epoch == recordingEpoch else { return }
+        eventsInFlight -= 1
+        lastDrainProgress = .now
+    }
+
+    private func handle(_ sourced: SourcedCaptureEvent, epoch: Int) async {
         let source = sourced.source
         guard header != nil, let writer = writers[source], !failedSources.contains(source) else { return }
         switch sourced.event {
@@ -312,8 +413,10 @@ public actor MeetingSession {
             }
             do {
                 try await writer.append(chunk)
+                guard epoch == recordingEpoch else { return }
                 sourcesWithAudio.insert(source)
             } catch {
+                guard epoch == recordingEpoch else { return }
                 fail(source, issue: .writeFailed(source))
             }
         case .gap(let gap):
@@ -326,11 +429,13 @@ public actor MeetingSession {
                 if gap.reason != .overflow || shouldPersistOverflowHeader() {
                     lastHeaderPersist = clock.now()
                     try? await store.updateHeader(current)
+                    guard epoch == recordingEpoch else { return }
                 }
             }
             do {
                 try await writer.mark(gap)
             } catch {
+                guard epoch == recordingEpoch else { return }
                 fail(source, issue: .writeFailed(source))
             }
         case .deviceChanged:
@@ -368,11 +473,32 @@ public actor MeetingSession {
         }
     }
 
-    private func fail(_ source: CaptureSourceID, issue: MeetingCaptureIssue) {
-        failedSources.insert(source)
+    private func fail(_ source: CaptureSourceID, issue: MeetingCaptureIssue, publish: Bool = true) {
+        // A source is reported once: later events for it are ignored anyway.
+        guard failedSources.insert(source).inserted else { return }
         issues.append(issue)
         LVLog.meetings.error("meeting source failed source=\(source.rawValue, privacy: .public)")
+        guard publish else { return }
         publishRecordingState()
+        stopIfNoSourcesRemain()
+    }
+
+    /// With zero active sources nothing is being recorded: stop (closing the writers, keeping
+    /// any audio captured before the failures) instead of staying in `.recording`. Runs as a
+    /// separate task because the failing event is still being handled by the consumer that
+    /// `stop` drains.
+    private func stopIfNoSourcesRemain() {
+        guard let current = header, state.isRecording, stopTask == nil, !stoppingForSourceLoss,
+              current.sources.allSatisfy(failedSources.contains) else { return }
+        stoppingForSourceLoss = true
+        LVLog.meetings.error("meeting has no audio sources left; stopping")
+        Task {
+            do {
+                _ = try await self.stop()
+            } catch {
+                LVLog.meetings.error("automatic meeting stop failed")
+            }
+        }
     }
 
     private func publishRecordingState() {
@@ -388,5 +514,36 @@ public actor MeetingSession {
 
     private func removeObserver(_ id: UUID) {
         observers[id] = nil
+    }
+}
+
+/// Resolves once with the first value; later resolutions are ignored. Lets a caller wait for
+/// whichever of several unstructured tasks finishes first without awaiting the others.
+final class OneShotGate<Value: Sendable>: Sendable {
+    private struct State {
+        var value: Value?
+        var waiters: [CheckedContinuation<Value, Never>] = []
+    }
+    private let state = Mutex(State())
+
+    func resolve(_ value: Value) {
+        let waiters = state.withLock { st -> [CheckedContinuation<Value, Never>] in
+            guard st.value == nil else { return [] }
+            st.value = value
+            defer { st.waiters = [] }
+            return st.waiters
+        }
+        for waiter in waiters { waiter.resume(returning: value) }
+    }
+
+    func wait() async -> Value {
+        await withCheckedContinuation { continuation in
+            let ready = state.withLock { st -> Value? in
+                if let value = st.value { return value }
+                st.waiters.append(continuation)
+                return nil
+            }
+            if let ready { continuation.resume(returning: ready) }
+        }
     }
 }
