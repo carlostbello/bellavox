@@ -117,6 +117,29 @@ enum DocumentFixtures {
         let reloaded = MeetingDocumentModel(document: try await store.loadDocument(header.id))
         #expect(reloaded.rows[1].text == "Morning! Can you hear me?")
     }
+
+    /// Two rapid edits whose saves overlap must both survive, in memory and on disk.
+    @Test func concurrentEditsNeverOverwriteEachOther() async throws {
+        let store = SlowEditsStore()
+        let header = MeetingFixtures.header(sources: [.microphone, .systemAudio])
+        let derived = DerivedTranscript(asrModel: MeetingFixtures.asrModel, diarizerModel: nil, segments: DocumentFixtures.segments, saturatedSources: [])
+        await store.inner.seed(header: header, tracks: [:], derived: derived)
+        let editor = MeetingEditor(store: store, meeting: header.id)
+        _ = try await editor.load()
+
+        async let first = editor.perform(.editText(segmentID: "microphone-0", text: "Good morning, all."))
+        async let second = editor.perform(.deleteSegment(segmentID: "microphone-7000"))
+        _ = try await (first, second)
+
+        let saved = await store.inner.edits[header.id]
+        #expect(saved?.textOverrides["microphone-0"] == "Good morning, all.")
+        #expect(saved?.deletedSegments.contains("microphone-7000") == true)
+
+        // A reload after the saves keeps both edits.
+        let reloaded = try await editor.load()
+        #expect(reloaded.rows.first?.text == "Good morning, all.")
+        #expect(!reloaded.rows.contains { $0.id == "microphone-7000" })
+    }
 }
 
 @Suite struct TranscriptExporterTests {
@@ -162,4 +185,30 @@ enum DocumentFixtures {
         #expect(TranscriptExporter.srtTimestamp(.nan) == "00:00:00,000")
         #expect(TranscriptExportFormat.allCases.map(\.fileExtension) == ["md", "srt", "json"])
     }
+}
+
+/// Delegates to `MemoryMeetingStore`, but each edits save yields for a while so overlapping
+/// `MeetingEditor.perform` calls interleave at their suspension points.
+actor SlowEditsStore: MeetingStoring {
+    let inner = MemoryMeetingStore()
+    private var saves = 0
+
+    func create(_ header: MeetingHeader) async throws { try await inner.create(header) }
+    func updateHeader(_ header: MeetingHeader) async throws { try await inner.updateHeader(header) }
+    func trackWriter(_ id: MeetingID, source: CaptureSourceID, origin: HostTime) async throws -> any TrackWriting {
+        try await inner.trackWriter(id, source: source, origin: origin)
+    }
+    func readTrack(_ id: MeetingID, source: CaptureSourceID) async throws -> [Float] { try await inner.readTrack(id, source: source) }
+    func publishDerived(_ transcript: DerivedTranscript, for id: MeetingID) async throws { try await inner.publishDerived(transcript, for: id) }
+    func loadDocument(_ id: MeetingID) async throws -> MeetingDocument { try await inner.loadDocument(id) }
+    func saveEdits(_ edits: MeetingEdits, for id: MeetingID) async throws {
+        saves += 1
+        // The first save is the slowest, so an unserialized second save would land first.
+        let delay = saves == 1 ? 50 : 5
+        try await Task.sleep(for: .milliseconds(delay))
+        try await inner.saveEdits(edits, for: id)
+    }
+    func list() async throws -> [MeetingHeader] { try await inner.list() }
+    func delete(_ id: MeetingID) async throws { try await inner.delete(id) }
+    func purge(olderThan: Date) async throws { try await inner.purge(olderThan: olderThan) }
 }

@@ -99,10 +99,9 @@ struct SettingsView: View {
             }
 
             Section("Privacy and retention") {
-                Stepper("Keep dictation history for \(model.settings.historyRetentionDays) days", value: $model.settings.historyRetentionDays, in: 1...365)
-                Stepper("Keep meetings for \(model.settings.meetingRetentionDays) days", value: $model.settings.meetingRetentionDays, in: 1...3650)
-                Toggle("Retain dictation audio", isOn: $model.settings.retainDictationAudio)
-                Text("This build never stores dictation audio, whatever this setting says; it is saved for a later build.")
+                Stepper(Self.retentionLabel("Keep dictation history", days: model.settings.historyRetentionDays), value: $model.settings.historyRetentionDays, in: 0...365)
+                Stepper(Self.retentionLabel("Keep meetings", days: model.settings.meetingRetentionDays), value: $model.settings.meetingRetentionDays, in: 0...3650)
+                Text("Step down to 0 to keep forever. Dictation audio is never stored; only the text is kept.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -149,7 +148,7 @@ struct SettingsView: View {
             }
 
             Section("Per-app rules") {
-                Text("Override the dictation style for one app or website, add a signature line, or skip Apple Intelligence cleanup there. The first enabled rule that matches the target wins.")
+                Text("Override the dictation style for one app, add a signature line, or skip Apple Intelligence cleanup there. Most specific matching rule wins; when two rules match equally, the one higher in the list wins.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 ForEach($model.settings.output.appRules) { $rule in
@@ -193,6 +192,11 @@ struct SettingsView: View {
         } message: {
             Text("This cannot be undone.")
         }
+    }
+
+    /// "Keep meetings: Forever" for 0, otherwise "Keep meetings for 90 days".
+    static func retentionLabel(_ prefix: String, days: Int) -> String {
+        days <= 0 ? "\(prefix): Forever" : "\(prefix) for \(days) day\(days == 1 ? "" : "s")"
     }
 
     private var calendarStatus: String {
@@ -281,11 +285,6 @@ private struct AppRuleEditor: View {
                         .labelsHidden()
                 }
                 GridRow {
-                    Text("Website contains").font(.caption).foregroundStyle(.secondary)
-                    TextField("Website contains", text: Self.optional($rule.domainContains), prompt: Text("e.g. mail.google.com"))
-                        .labelsHidden()
-                }
-                GridRow {
                     Text("Style").font(.caption).foregroundStyle(.secondary)
                     Picker("Style", selection: $rule.style) {
                         Text("Default").tag(DictationStyle?.none)
@@ -303,6 +302,17 @@ private struct AppRuleEditor: View {
                 }
             }
             Toggle("Never use Apple Intelligence cleanup here", isOn: $rule.skipAICleanup)
+            if rule.domainContains != nil {
+                // Website matching needs the browser's current tab, which this build does not
+                // read, so a rule that requires a website never matches.
+                HStack {
+                    Text("This rule also requires a website, which this version cannot detect, so it never applies.")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                    Button("Remove Website") { rule.domainContains = nil }
+                        .controlSize(.small)
+                }
+            }
             if !rule.replacements.isEmpty {
                 Text("\(rule.replacements.count) rule-specific replacement(s)")
                     .font(.caption)

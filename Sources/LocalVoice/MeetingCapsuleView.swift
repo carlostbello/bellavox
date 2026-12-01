@@ -15,8 +15,9 @@ final class MeetingCapsuleState {
         case offer(app: String, event: String?)
         /// A meeting is recording (or stopping).
         case recording
-        /// The meeting just ended; quick open/copy actions until dismissed.
-        case finished(MeetingID, title: String, duration: TimeInterval, callEnded: Bool)
+        /// The meeting just ended; quick open/copy actions until dismissed. `callEnded` is true
+        /// only when the detected call ended while recording; `warning` reports source loss.
+        case finished(MeetingID, title: String, duration: TimeInterval, callEnded: Bool, warning: String?)
     }
 
     var mode: Mode = .hidden
@@ -57,8 +58,8 @@ final class MeetingCapsuleController {
         scheduleDismiss(after: .seconds(45))
     }
 
-    func showFinished(_ id: MeetingID, title: String, duration: TimeInterval, callEnded: Bool) {
-        state.mode = .finished(id, title: title, duration: duration, callEnded: callEnded)
+    func showFinished(_ id: MeetingID, title: String, duration: TimeInterval, callEnded: Bool, warning: String? = nil) {
+        state.mode = .finished(id, title: title, duration: duration, callEnded: callEnded, warning: warning)
         state.expanded = true
         present()
         scheduleDismiss(after: .seconds(90))
@@ -168,8 +169,8 @@ struct MeetingCapsuleView: View {
             recording
         case .offer(let app, let event):
             offer(app, event: event)
-        case .finished(let id, let title, let duration, let callEnded):
-            finished(id, title: title, duration: duration, callEnded: callEnded)
+        case .finished(let id, let title, let duration, let callEnded, let warning):
+            finished(id, title: title, duration: duration, callEnded: callEnded, warning: warning)
         }
     }
 
@@ -194,12 +195,28 @@ struct MeetingCapsuleView: View {
                 }
                 CapsuleLevelBars(level: model.meetingLevels.map(\.peak).max() ?? 0)
                     .frame(width: 34, height: 14)
+                SourceHealthIndicator(source: .microphone, health: model.sourceHealth(.microphone))
+                SourceHealthIndicator(source: .systemAudio, health: model.sourceHealth(.systemAudio))
+                if model.systemAudioWarning != nil {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                        .accessibilityLabel("System audio warning")
+                }
             }
             .contentShape(Rectangle())
             .onTapGesture { withAnimation(.snappy) { state.expanded.toggle() } }
             .accessibilityElement(children: .combine)
             .accessibilityLabel("Meeting recording, \(ElapsedFormat.string(model.meetingElapsed))")
 
+            if let warning = model.systemAudioWarning {
+                // Always visible (not only when expanded): the other side may be going unrecorded.
+                Label(warning, systemImage: "speaker.slash.fill")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Capsule().fill(Color.orange.opacity(0.15)))
+            }
             if state.expanded {
                 if model.callEndedWhileRecording {
                     Text("The call seems to have ended.").font(.caption).foregroundStyle(.secondary)
@@ -255,7 +272,7 @@ struct MeetingCapsuleView: View {
 
     // MARK: Finished
 
-    private func finished(_ id: MeetingID, title: String, duration: TimeInterval, callEnded: Bool) -> some View {
+    private func finished(_ id: MeetingID, title: String, duration: TimeInterval, callEnded: Bool, warning: String?) -> some View {
         let finalize = model.finalizeStates[id]
         let transcriptReady = finalize == nil && model.readyTranscripts.contains(id)
         return VStack(alignment: .leading, spacing: 8) {
@@ -270,6 +287,13 @@ struct MeetingCapsuleView: View {
                 Button { controller.hide() } label: { Image(systemName: "xmark") }
                     .buttonStyle(.borderless)
                     .accessibilityLabel("Dismiss")
+            }
+            if let warning {
+                Label(warning, systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                    .frame(maxWidth: 320, alignment: .leading)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             if let finalize, finalize.running {
                 HStack(spacing: 6) {
@@ -302,6 +326,52 @@ struct MeetingCapsuleView: View {
             }
         }
         .task(id: finalize?.running) { await model.refreshTranscriptReadiness(id) }
+    }
+}
+
+/// Mic / System indicator: green when audio flows, orange when digitally silent, red slash
+/// when the source failed, grey slash when muted. Hidden for a source not in this meeting.
+private struct SourceHealthIndicator: View {
+    let source: CaptureSourceID
+    let health: SourceHealth?
+
+    var body: some View {
+        if let health {
+            Image(systemName: symbol(health))
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(color(health))
+                .help(helpText(health))
+                .accessibilityLabel(helpText(health))
+        }
+    }
+
+    private var name: String { source == .microphone ? "Microphone" : "System audio" }
+
+    private func symbol(_ health: SourceHealth) -> String {
+        switch (source, health) {
+        case (.microphone, .failed), (.microphone, .muted): return "mic.slash.fill"
+        case (.microphone, _): return "mic.fill"
+        case (.systemAudio, .failed), (.systemAudio, .muted): return "speaker.slash.fill"
+        case (.systemAudio, _): return "speaker.wave.2.fill"
+        }
+    }
+
+    private func color(_ health: SourceHealth) -> Color {
+        switch health {
+        case .ok: return .green
+        case .silent: return .orange
+        case .failed: return .red
+        case .muted: return .secondary
+        }
+    }
+
+    private func helpText(_ health: SourceHealth) -> String {
+        switch health {
+        case .ok: return "\(name): recording"
+        case .silent: return "\(name): no sound for a while"
+        case .failed: return "\(name): stopped"
+        case .muted: return "\(name): muted"
+        }
     }
 }
 

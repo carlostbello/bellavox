@@ -7,10 +7,28 @@ struct MeetingsView: View {
     let model: AppModel
     @ViewState private var headers: [MeetingHeader] = []
     @ViewState private var selection: MeetingID?
+    @ViewState private var searchText = ""
+    /// BM25 matches for `searchText`; nil when not searching.
+    @ViewState private var searchMatches: [MeetingSearchMatch]?
+    @ViewState private var pendingDelete: MeetingHeader?
+    @ViewState private var renaming: MeetingHeader?
+    @ViewState private var renameDraft = ""
+
+    /// Headers shown in the sidebar: all meetings, or search matches in rank order.
+    private var visibleHeaders: [MeetingHeader] {
+        guard let searchMatches else { return headers }
+        let byID = Dictionary(headers.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        return searchMatches.compactMap { byID[$0.meetingID] }
+    }
+
+    private func snippet(for id: MeetingID) -> String? {
+        guard let match = searchMatches?.first(where: { $0.meetingID == id }), !match.snippet.isEmpty else { return nil }
+        return match.snippet
+    }
 
     var body: some View {
         NavigationSplitView {
-            List(headers, id: \.id, selection: $selection) { header in
+            List(visibleHeaders, id: \.id, selection: $selection) { header in
                 VStack(alignment: .leading, spacing: 2) {
                     Text(header.title).lineLimit(1)
                     HStack(spacing: 6) {
@@ -20,12 +38,32 @@ struct MeetingsView: View {
                     }
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                    if let snippet = snippet(for: header.id) {
+                        Text(snippet).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                    }
+                }
+                .contextMenu {
+                    Button("Rename…") { beginRename(header) }
+                        .disabled(!model.canModifyMeeting(header.id))
+                    Button("Delete…", role: .destructive) { pendingDelete = header }
+                        .disabled(!canDelete(header.id))
                 }
             }
             .navigationSplitViewColumnWidth(min: 220, ideal: 260)
+            .searchable(text: $searchText, placement: .sidebar, prompt: "Search meetings")
+            .onDeleteCommand {
+                if let selection, let header = headers.first(where: { $0.id == selection }), canDelete(selection) {
+                    pendingDelete = header
+                }
+            }
             .overlay {
                 if headers.isEmpty {
                     Text("No meetings yet. Start one from the menu bar, or import a recording.")
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                        .padding()
+                } else if searchMatches?.isEmpty == true {
+                    Text("No meetings match \u{201C}\(searchText)\u{201D}.")
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
                         .padding()
@@ -34,8 +72,13 @@ struct MeetingsView: View {
             .safeAreaInset(edge: .bottom) { importBar }
         } detail: {
             if let selection {
-                MeetingEditorView(model: model, meetingID: selection)
-                    .id(selection)
+                MeetingEditorView(
+                    model: model,
+                    meetingID: selection,
+                    onRename: { header in beginRename(header) },
+                    onDelete: { header in pendingDelete = header }
+                )
+                .id(selection)
             } else {
                 Text("Select a meeting").foregroundStyle(.secondary)
             }
@@ -46,12 +89,82 @@ struct MeetingsView: View {
                 selection = requested
                 model.meetingsSelectionRequest = nil
             }
+            if let current = selection, !headers.contains(where: { $0.id == current }) { selection = nil }
             if selection == nil { selection = headers.first?.id }
+            await runSearch()
+        }
+        .task(id: searchText) {
+            // Debounce typing; `.task(id:)` cancels the previous run.
+            try? await Task.sleep(for: .milliseconds(200))
+            guard !Task.isCancelled else { return }
+            await runSearch()
         }
         .onChange(of: model.meetingsSelectionRequest) { _, requested in
             guard let requested, headers.contains(where: { $0.id == requested }) else { return }
+            searchText = ""
             selection = requested
             model.meetingsSelectionRequest = nil
+        }
+        .alert("Delete \u{201C}\(pendingDelete?.title ?? "meeting")\u{201D}?", isPresented: deleteAlertShown, presenting: pendingDelete) { header in
+            Button("Delete", role: .destructive) { delete(header) }
+            Button("Cancel", role: .cancel) { pendingDelete = nil }
+        } message: { _ in
+            Text("The recording, transcript, edits and notes are removed from this Mac. This cannot be undone.")
+        }
+        .alert("Rename Meeting", isPresented: renameAlertShown, presenting: renaming) { header in
+            TextField("Title", text: $renameDraft)
+            Button("Rename") { commitRename(header) }
+                .disabled(renameDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            Button("Cancel", role: .cancel) { renaming = nil }
+        }
+    }
+
+    private var deleteAlertShown: Binding<Bool> {
+        Binding(get: { pendingDelete != nil }, set: { if !$0 { pendingDelete = nil } })
+    }
+
+    private var renameAlertShown: Binding<Bool> {
+        Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } })
+    }
+
+    private func canDelete(_ id: MeetingID) -> Bool {
+        model.canModifyMeeting(id) && model.finalizeStates[id]?.running != true
+    }
+
+    private func runSearch() async {
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else {
+            searchMatches = nil
+            return
+        }
+        let matches = await model.searchMeetings(query, in: headers)
+        // The query may have changed while the index was built.
+        guard query == searchText.trimmingCharacters(in: .whitespacesAndNewlines) else { return }
+        searchMatches = matches
+        if let current = selection, !matches.contains(where: { $0.meetingID == current }) {
+            selection = matches.first?.meetingID
+        } else if selection == nil {
+            selection = matches.first?.meetingID
+        }
+    }
+
+    private func beginRename(_ header: MeetingHeader) {
+        renameDraft = header.title
+        renaming = header
+    }
+
+    private func commitRename(_ header: MeetingHeader) {
+        let title = renameDraft
+        renaming = nil
+        Task { await model.renameMeeting(header.id, to: title) }
+    }
+
+    private func delete(_ header: MeetingHeader) {
+        pendingDelete = nil
+        Task {
+            if await model.deleteMeeting(header.id), selection == header.id {
+                selection = nil
+            }
         }
     }
 
@@ -82,9 +195,31 @@ struct MeetingsView: View {
     }
 }
 
+/// Runs async work one item at a time, in enqueue order, on the main actor. The editor routes
+/// every edit and reload through one queue so rapid edits never overwrite each other and a
+/// reload never lands between an optimistic edit and its save.
+@MainActor
+final class SerialTaskQueue {
+    private var tail: Task<Void, Never>?
+    /// Items enqueued and not yet finished (including the one running).
+    private(set) var pending = 0
+
+    func enqueue(_ work: @escaping @MainActor () async -> Void) {
+        let previous = tail
+        pending += 1
+        tail = Task { @MainActor in
+            await previous?.value
+            await work()
+            self.pending -= 1
+        }
+    }
+}
+
 struct MeetingEditorView: View {
     let model: AppModel
     let meetingID: MeetingID
+    var onRename: (MeetingHeader) -> Void = { _ in }
+    var onDelete: (MeetingHeader) -> Void = { _ in }
 
     @ViewState private var document: MeetingDocumentModel?
     @ViewState private var loadFailed = false
@@ -92,6 +227,7 @@ struct MeetingEditorView: View {
     @ViewState private var nameDrafts: [SpeakerKey: String] = [:]
     @ViewState private var player = SegmentPlayer()
     @ViewState private var message: String?
+    @ViewState private var editQueue = SerialTaskQueue()
     @FocusState private var focusedRow: String?
 
     var body: some View {
@@ -121,7 +257,11 @@ struct MeetingEditorView: View {
             }
             Spacer(minLength: 0)
         }
-        .task(id: model.meetingsRevision) { await reload() }
+        // Only this meeting's revision: another meeting finishing must not reload (or disturb)
+        // the one being edited.
+        .task(id: model.meetingRevisions[meetingID] ?? 0) {
+            editQueue.enqueue { await reload() }
+        }
         .onChange(of: focusedRow) { old, _ in
             if let old { commitText(old) }
         }
@@ -173,6 +313,22 @@ struct MeetingEditorView: View {
             }
             .fixedSize()
             .disabled(document?.hasTranscript != true)
+            Menu {
+                Button("Rename Meeting…") {
+                    if let header = document?.header { onRename(header) }
+                }
+                .disabled(isCurrentlyRecording || document == nil)
+                Divider()
+                Button("Delete Meeting…", role: .destructive) {
+                    if let header = document?.header { onDelete(header) }
+                }
+                .disabled(isCurrentlyRecording || finalizeState?.running == true || document == nil)
+            } label: {
+                Image(systemName: "ellipsis.circle")
+            }
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .accessibilityLabel("More actions")
         }
     }
 
@@ -210,9 +366,20 @@ struct MeetingEditorView: View {
     /// Generated notes and chapters, read from the meeting header (the same fields search and
     /// MCP read).
     @ViewBuilder private func intelligence(_ header: MeetingHeader) -> some View {
-        let chapters = (header.chapters ?? []).sorted { $0.startSeconds < $1.startSeconds }
-        let summary = header.notes?.summary.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        if !summary.isEmpty || !chapters.isEmpty || !(header.calendar?.attendees.isEmpty ?? true) {
+        // After a transcript edit the old notes may quote deleted text: hide them until they
+        // have been regenerated from the edited transcript.
+        let stale = model.intelligencePending.contains(meetingID)
+        let chapters = stale ? [] : (header.chapters ?? []).sorted { $0.startSeconds < $1.startSeconds }
+        let summary = stale ? "" : (header.notes?.summary.trimmingCharacters(in: .whitespacesAndNewlines) ?? "")
+        if stale {
+            HStack(spacing: 6) {
+                ProgressView().controlSize(.small)
+                Text("Updating notes and chapters for your edit…").font(.caption).foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            Divider()
+        } else if !summary.isEmpty || !chapters.isEmpty || !(header.calendar?.attendees.isEmpty ?? true) {
             VStack(alignment: .leading, spacing: 6) {
                 if let notes = header.notes, !summary.isEmpty {
                     if notes.title != header.title {
@@ -377,23 +544,33 @@ struct MeetingEditorView: View {
 
     // MARK: Actions
 
+    /// Reloads this meeting (runs on `editQueue`, so never between an edit and its save).
+    /// Unsaved drafts that still differ from the reloaded text are kept, not wiped.
     private func reload() async {
         do {
-            document = try await model.loadDocument(meetingID)
-            drafts = [:]
-            nameDrafts = [:]
+            let loaded = try await model.loadDocument(meetingID)
+            document = loaded
+            drafts = loaded.unsavedTextDrafts(drafts)
+            nameDrafts = loaded.unsavedNameDrafts(nameDrafts)
             loadFailed = false
         } catch {
             loadFailed = true
         }
     }
 
+    /// Applies the edit to the visible document immediately (optimistic), then saves it through
+    /// the serial queue. The saved model replaces the optimistic one only when no later edit is
+    /// still queued, so the screen never flickers back to an older state.
     private func apply(_ operation: MeetingEditOperation) {
-        Task {
+        document?.apply(operation)
+        let queue = editQueue
+        queue.enqueue {
             do {
-                document = try await model.applyEdit(operation, to: meetingID)
+                let saved = try await model.applyEdit(operation, to: meetingID)
+                if queue.pending == 1 { document = saved }
             } catch {
                 message = "That change could not be saved."
+                await reload()
             }
         }
     }

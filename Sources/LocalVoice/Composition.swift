@@ -66,6 +66,8 @@ final class AppServices {
     let calendarMonitor: CalendarMeetingMonitor
     /// Post-finalize meeting title + summary with Apple Intelligence (on device).
     let notesGenerator: MeetingNotesGenerator
+    /// Post-finalize chapter titles with Apple Intelligence (same toggle as notes).
+    let chapterJudge: any MeetingTopicJudging
 
     init() {
         let paths = AppPaths.default
@@ -145,6 +147,9 @@ final class AppServices {
         self.calendarMonitor = CalendarMeetingMonitor(provider: calendar)
         // Same toggle as dictation cleanup: Apple Intelligence is off unless the user enables it.
         self.notesGenerator = MeetingNotesGenerator(isEnabled: {
+            await settingsStore.loadSettings().appleIntelligenceCleanup
+        })
+        self.chapterJudge = FoundationModelsChapterJudge(isEnabled: {
             await settingsStore.loadSettings().appleIntelligenceCleanup
         })
         self.finalizer = MeetingFinalizer(
