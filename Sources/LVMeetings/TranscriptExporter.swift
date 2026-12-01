@@ -115,6 +115,39 @@ public enum TranscriptExporter {
         return try encoder.encode(document)
     }
 
+    // MARK: Plain text and agent prompt
+
+    /// One line per visible row: `[HH:MM:SS] Speaker (Source): text`.
+    public static func plainText(_ model: MeetingDocumentModel) -> String {
+        model.rows.map { row in
+            "[\(clock(row.start))] \(row.speakerLabel) (\(row.sourceBadge)): \(row.text.replacingOccurrences(of: "\n", with: " "))"
+        }.joined(separator: "\n")
+    }
+
+    /// A ready-to-paste prompt for an AI assistant: instructions, meeting metadata and the
+    /// transcript (deleted segments excluded, user edits applied). Built locally; nothing is sent.
+    public static func agentPrompt(_ model: MeetingDocumentModel) -> String {
+        let speakers = model.speakers.map { "\($0.label) (\($0.sourceBadge))" }.joined(separator: ", ")
+        var out = """
+        You are helping me follow up on a meeting. Below is a transcript that was recorded and \
+        transcribed on my Mac. Speaker labels are automatic estimates; "Mic" is my microphone and \
+        "System" is the other participants' audio.
+
+        Please:
+        1. Summarize the meeting in a few sentences.
+        2. List the decisions that were made.
+        3. List action items, with owners and due dates when they were stated.
+        4. List open questions or follow-ups.
+
+        Meeting: \(model.header.title)
+        Recorded: \(isoDate(model.header.createdAt))
+
+        """
+        if !speakers.isEmpty { out += "Speakers: \(speakers)\n" }
+        out += "\n<transcript>\n\(plainText(model))\n</transcript>\n"
+        return out
+    }
+
     // MARK: Formatting
 
     static func pad(_ value: Int, _ width: Int) -> String {

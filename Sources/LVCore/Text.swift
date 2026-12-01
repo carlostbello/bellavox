@@ -1,10 +1,14 @@
 import Foundation
 
+/// One vocabulary entry. In the UI `replacement` is "Spell as" and `heard` is "Misheard as
+/// (optional)". With `heard` empty the entry only fixes the spelling/casing of `replacement`
+/// itself (e.g. "iphone" -> "iPhone").
 public struct DictionaryEntry: Sendable, Codable, Hashable, Identifiable {
     public var id: UUID
     /// Phrase as the model tends to produce it (matched case-insensitively on word boundaries).
+    /// Empty means "match `replacement` case-insensitively".
     public var heard: String
-    /// Replacement text.
+    /// Replacement text (the exact spelling to produce).
     public var replacement: String
     public init(id: UUID = UUID(), heard: String, replacement: String) {
         self.id = id
@@ -16,9 +20,18 @@ public struct DictionaryEntry: Sendable, Codable, Hashable, Identifiable {
 public struct RuleContext: Sendable, Equatable {
     public var dictionary: [DictionaryEntry]
     public var targetBundleID: String?
-    public init(dictionary: [DictionaryEntry] = [], targetBundleID: String? = nil) {
+    public var style: DictationStyle
+    /// Remove standalone hesitation fillers. Off by default at this level; the app passes the
+    /// user's setting (ignored for `.verbatim`).
+    public var removeFillers: Bool
+    /// Turn spoken "new line" / "new paragraph" into line breaks (ignored for `.verbatim`).
+    public var spokenFormatting: Bool
+    public init(dictionary: [DictionaryEntry] = [], targetBundleID: String? = nil, style: DictationStyle = .polished, removeFillers: Bool = false, spokenFormatting: Bool = false) {
         self.dictionary = dictionary
         self.targetBundleID = targetBundleID
+        self.style = style
+        self.removeFillers = removeFillers
+        self.spokenFormatting = spokenFormatting
     }
 }
 

@@ -40,7 +40,16 @@ struct MeetingsView: View {
         }
         .task(id: model.meetingsRevision) {
             headers = await model.listMeetings()
+            if let requested = model.meetingsSelectionRequest, headers.contains(where: { $0.id == requested }) {
+                selection = requested
+                model.meetingsSelectionRequest = nil
+            }
             if selection == nil { selection = headers.first?.id }
+        }
+        .onChange(of: model.meetingsSelectionRequest) { _, requested in
+            guard let requested, headers.contains(where: { $0.id == requested }) else { return }
+            selection = requested
+            model.meetingsSelectionRequest = nil
         }
     }
 }
@@ -117,7 +126,16 @@ struct MeetingEditorView: View {
                 .disabled(model.asrStatus != .ready || isCurrentlyRecording || document == nil)
                 .help("Transcribe each track and label speakers on this Mac. The recording is never modified.")
             }
+            Button {
+                copyAgentPrompt()
+            } label: {
+                Label("Copy Agent Prompt", systemImage: "sparkles")
+            }
+            .help("Copy the transcript wrapped in a summarize / decisions / action-items prompt for an AI assistant. Nothing is sent anywhere.")
+            .disabled(document?.hasTranscript != true)
             Menu("Export") {
+                Button("Copy Transcript") { copyTranscript() }
+                Divider()
                 ForEach(TranscriptExportFormat.allCases) { format in
                     Button(format.displayName) { export(format) }
                 }
@@ -140,6 +158,12 @@ struct MeetingEditorView: View {
             if let document, !document.saturatedSources.isEmpty {
                 let names = document.saturatedSources.map(MeetingDocumentModel.sourceBadge).joined(separator: " and ")
                 Banner(symbol: "person.3", text: "The \(names) track used all 4 speaker slots. More people may have spoken than can be separated, so some may share a label.")
+            }
+            if let document, document.deletedSegmentCount > 0 {
+                HStack {
+                    Banner(symbol: "trash", text: "\(document.deletedSegmentCount) deleted segment(s) are hidden from the transcript and exports.")
+                    Button("Restore All") { apply(.restoreAllSegments) }
+                }
             }
             if let document, document.orphanedEditCount > 0 {
                 Banner(symbol: "pencil.slash", text: "\(document.orphanedEditCount) earlier edit(s) refer to segments that changed after reprocessing; they are kept but not shown.")
@@ -189,6 +213,16 @@ struct MeetingEditorView: View {
                     if row.isTextEdited {
                         Text("edited").font(.caption2).foregroundStyle(.secondary)
                     }
+                    Spacer()
+                    Button {
+                        deleteSegment(row)
+                    } label: {
+                        Image(systemName: "trash")
+                    }
+                    .buttonStyle(.borderless)
+                    .foregroundStyle(.secondary)
+                    .help("Delete this segment from the transcript. The recording is not changed; Restore All brings it back.")
+                    .accessibilityLabel("Delete segment")
                 }
                 TextField("Text", text: draftBinding(row), axis: .vertical)
                     .textFieldStyle(.plain)
@@ -196,6 +230,10 @@ struct MeetingEditorView: View {
                     .onSubmit { commitText(row.id) }
             }
             .padding(.vertical, 4)
+            .contextMenu {
+                Button("Copy Text") { Task { await model.copy(text: drafts[row.id] ?? row.text) } }
+                Button("Delete Segment", role: .destructive) { deleteSegment(row) }
+            }
         }
     }
 
@@ -316,6 +354,25 @@ struct MeetingEditorView: View {
         guard let draft = nameDrafts[speaker.key] else { return }
         nameDrafts[speaker.key] = nil
         apply(.renameSpeaker(speaker.key, name: draft))
+    }
+
+    private func deleteSegment(_ row: MeetingRow) {
+        drafts[row.id] = nil
+        if player.playingSegmentID == row.id { player.stop() }
+        apply(.deleteSegment(segmentID: row.id))
+        message = "Segment deleted. Use Restore All to bring it back."
+    }
+
+    private func copyAgentPrompt() {
+        guard let document, document.hasTranscript else { return }
+        Task { await model.copy(text: TranscriptExporter.agentPrompt(document)) }
+        message = "Agent prompt copied. Paste it into your AI assistant."
+    }
+
+    private func copyTranscript() {
+        guard let document, document.hasTranscript else { return }
+        Task { await model.copy(text: TranscriptExporter.plainText(document)) }
+        message = "Transcript copied."
     }
 
     private func export(_ format: TranscriptExportFormat) {

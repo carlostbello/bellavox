@@ -38,6 +38,10 @@ public enum MeetingEditOperation: Sendable, Equatable {
     case unmergeSpeaker(SpeakerKey)
     /// `nil` restores the model's attribution.
     case reassignSegment(segmentID: String, to: SpeakerKey?)
+    /// Hides a segment from the transcript and every export. The derived output is untouched.
+    case deleteSegment(segmentID: String)
+    case restoreSegment(segmentID: String)
+    case restoreAllSegments
 }
 
 /// Derived transcript + edits overlay. Pure value; `MeetingEditor` persists changes.
@@ -82,7 +86,13 @@ public struct MeetingDocumentModel: Sendable, Equatable {
         let ids = Set(segments.map(\.id))
         let text = edits.textOverrides.keys.filter { !ids.contains($0) }.count
         let reassigned = edits.segmentSpeaker.keys.filter { !ids.contains($0) }.count
-        return text + reassigned
+        let deleted = edits.deletedSegments.filter { !ids.contains($0) }.count
+        return text + reassigned + deleted
+    }
+
+    /// Segments the user deleted that still exist in the current derived output.
+    public var deletedSegmentCount: Int {
+        segments.filter { edits.deletedSegments.contains($0.id) }.count
     }
 
     // MARK: - Speakers
@@ -137,8 +147,9 @@ public struct MeetingDocumentModel: Sendable, Equatable {
 
     // MARK: - Rows
 
+    /// Visible rows: every derived segment except those the user deleted.
     public var rows: [MeetingRow] {
-        segments.map(row(for:))
+        segments.filter { !edits.deletedSegments.contains($0.id) }.map(row(for:))
     }
 
     public func row(for segment: TranscriptSegment) -> MeetingRow {
@@ -221,6 +232,14 @@ public struct MeetingDocumentModel: Sendable, Equatable {
             } else {
                 edits.segmentSpeaker[id] = nil
             }
+        case .deleteSegment(let id):
+            guard segments.contains(where: { $0.id == id }) else { return }
+            edits.deletedSegments.insert(id)
+        case .restoreSegment(let id):
+            edits.deletedSegments.remove(id)
+        case .restoreAllSegments:
+            let ids = Set(segments.map(\.id))
+            edits.deletedSegments = edits.deletedSegments.filter { !ids.contains($0) }
         }
     }
 

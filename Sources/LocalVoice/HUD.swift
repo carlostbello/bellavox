@@ -17,6 +17,8 @@ final class HUDPanel: NSPanel {
 final class HUDViewModel {
     var state: DictationState = .idle
     var level: Float = 0
+    /// Short instruction shown instead of the title (e.g. the long-dictation cancel confirmation).
+    var hint: String?
 }
 
 enum HUDText {
@@ -74,6 +76,7 @@ final class HUDController {
     private let viewModel: HUDViewModel
     private let level: @Sendable () -> Float
     private var levelTask: Task<Void, Never>?
+    private var hintTask: Task<Void, Never>?
 
     init(level: @escaping @Sendable () -> Float, model: AppModel) {
         self.level = level
@@ -102,11 +105,37 @@ final class HUDController {
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
         panel.ignoresMouseEvents = true
         panel.isReleasedWhenClosed = false
+        // Excluded from screen sharing until settings say otherwise (default on).
+        panel.sharingType = .none
         panel.contentView = hosting
+    }
+
+    /// Settings › Hide overlays from screen shares.
+    func applyPrivacy(_ hidden: Bool) {
+        panel.sharingType = hidden ? .none : .readOnly
+    }
+
+    /// Shows `text` in place of the title while dictation is recording, for the confirmation
+    /// window of a long-dictation cancel.
+    func showHint(_ text: String) {
+        guard viewModel.state.isRecording else { return }
+        viewModel.hint = text
+        show()
+        hintTask?.cancel()
+        hintTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(HotkeyConfiguration.cancelConfirmWindowSeconds))
+            guard !Task.isCancelled, let self else { return }
+            self.viewModel.hint = nil
+            if self.viewModel.state != .idle { self.show() }
+        }
     }
 
     func update(_ state: DictationState) {
         viewModel.state = state
+        if !state.isRecording {
+            hintTask?.cancel()
+            viewModel.hint = nil
+        }
         if case .idle = state {
             hide()
             return
@@ -170,8 +199,9 @@ struct HUDView: View {
         HStack(spacing: 10) {
             Image(systemName: HUDText.symbol(viewModel.state))
                 .foregroundStyle(iconColor)
-            Text(HUDText.title(viewModel.state))
+            Text(viewModel.hint ?? HUDText.title(viewModel.state))
                 .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(viewModel.hint == nil ? Color.primary : Color.orange)
                 .lineLimit(1)
             if case .recording(_, false) = viewModel.state {
                 HUDLevelMeter(level: viewModel.level)

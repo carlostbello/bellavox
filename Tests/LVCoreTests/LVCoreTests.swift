@@ -108,4 +108,49 @@ struct ContractTypeTests {
         let back = try JSONDecoder().decode([Attribution].self, from: JSONEncoder().encode(values))
         #expect(back == values)
     }
+
+    @Test func settingsFromOlderFileKeepValuesAndDefaultNewKeys() throws {
+        let json = """
+        {"hotkey":{"trigger":"rightCommand","holdThresholdSeconds":0.4,"tapTogglesHandsFree":false,"holdSpaceToMute":true,"escapeCancels":true},
+         "appleIntelligenceCleanup":true,"retainDictationAudio":false,"historyRetentionDays":7,"meetingRetentionDays":30,
+         "pasteSettleMilliseconds":200,"restoreClipboard":false}
+        """
+        let settings = try JSONDecoder().decode(AppSettings.self, from: Data(json.utf8))
+        #expect(settings.hotkey.trigger == .rightCommand)
+        #expect(settings.hotkey.holdThresholdSeconds == 0.4)
+        #expect(settings.hotkey.confirmLongCancel)
+        #expect(settings.hotkey.pasteLastPickerShortcut)
+        #expect(settings.appleIntelligenceCleanup && settings.historyRetentionDays == 7 && !settings.restoreClipboard)
+        #expect(settings.dictationStyle == .polished)
+        #expect(settings.removeFillerWords && settings.spokenFormatting)
+        #expect(settings.hideOverlaysFromScreenSharing && settings.offerToRecordCalls)
+    }
+
+    @Test func settingsRoundTripAndUnknownStyleFallsBack() throws {
+        var settings = AppSettings()
+        settings.dictationStyle = .notes
+        settings.hideOverlaysFromScreenSharing = false
+        settings.hotkey.confirmLongCancel = false
+        let back = try JSONDecoder().decode(AppSettings.self, from: JSONEncoder().encode(settings))
+        #expect(back == settings)
+        let future = try JSONDecoder().decode(AppSettings.self, from: Data(#"{"dictationStyle":"shouty"}"#.utf8))
+        #expect(future.dictationStyle == .polished)
+    }
+
+    @Test func historyEntryWithoutTargetDecodes() throws {
+        let json = #"{"id":"6F9619FF-8B86-D011-B42D-00C04FC964FF","createdAt":0,"rawText":"a","finalText":"A","cleanupApplied":false,"outcome":"pasted","durationSeconds":1}"#
+        let entry = try JSONDecoder().decode(DictationEntry.self, from: Data(json.utf8))
+        #expect(entry.targetBundleID == nil)
+        let withTarget = DictationEntry(rawText: "a", finalText: "A", cleanupApplied: false, outcome: "pasted", durationSeconds: 1, targetBundleID: "com.example.notes")
+        #expect(try JSONDecoder().decode(DictationEntry.self, from: JSONEncoder().encode(withTarget)) == withTarget)
+    }
+
+    @Test func editsWithoutDeletedSegmentsDecode() throws {
+        let json = #"{"textOverrides":{"s1":"hi"},"speakerNames":[],"speakerMerges":[],"segmentSpeaker":{}}"#
+        let edits = try JSONDecoder().decode(MeetingEdits.self, from: Data(json.utf8))
+        #expect(edits.textOverrides == ["s1": "hi"])
+        #expect(edits.deletedSegments.isEmpty)
+        let deleted = MeetingEdits(deletedSegments: ["s2"])
+        #expect(try JSONDecoder().decode(MeetingEdits.self, from: JSONEncoder().encode(deleted)) == deleted)
+    }
 }

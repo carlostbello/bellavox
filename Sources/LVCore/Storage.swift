@@ -2,6 +2,18 @@ import Foundation
 
 // MARK: - Settings and history
 
+/// How dictated text is shaped before it is pasted.
+public enum DictationStyle: String, Sendable, Codable, CaseIterable {
+    /// Punctuated, capitalized sentences (optional Apple Intelligence cleanup applies).
+    case polished
+    /// Relaxed: no forced capitalization of the first word, no trailing period.
+    case casual
+    /// Each sentence becomes a "- " bullet line.
+    case notes
+    /// As transcribed: dictionary only, no filler removal, formatting commands or cleanup.
+    case verbatim
+}
+
 public struct AppSettings: Sendable, Codable, Equatable {
     public static let schemaVersion = 1
     public var hotkey: HotkeyConfiguration
@@ -11,7 +23,16 @@ public struct AppSettings: Sendable, Codable, Equatable {
     public var meetingRetentionDays: Int
     public var pasteSettleMilliseconds: Int
     public var restoreClipboard: Bool
-    public init(hotkey: HotkeyConfiguration = HotkeyConfiguration(), appleIntelligenceCleanup: Bool = false, retainDictationAudio: Bool = false, historyRetentionDays: Int = 30, meetingRetentionDays: Int = 90, pasteSettleMilliseconds: Int = 180, restoreClipboard: Bool = true) {
+    public var dictationStyle: DictationStyle
+    /// Drop standalone hesitation fillers ("um", "uh", "erm"...).
+    public var removeFillerWords: Bool
+    /// Spoken commands such as "new line" and "new paragraph" become line breaks.
+    public var spokenFormatting: Bool
+    /// Sets `NSWindow.sharingType = .none` on every floating overlay (HUD, capsule, picker).
+    public var hideOverlaysFromScreenSharing: Bool
+    /// Offer to record when a call app starts using the microphone.
+    public var offerToRecordCalls: Bool
+    public init(hotkey: HotkeyConfiguration = HotkeyConfiguration(), appleIntelligenceCleanup: Bool = false, retainDictationAudio: Bool = false, historyRetentionDays: Int = 30, meetingRetentionDays: Int = 90, pasteSettleMilliseconds: Int = 180, restoreClipboard: Bool = true, dictationStyle: DictationStyle = .polished, removeFillerWords: Bool = true, spokenFormatting: Bool = true, hideOverlaysFromScreenSharing: Bool = true, offerToRecordCalls: Bool = true) {
         self.hotkey = hotkey
         self.appleIntelligenceCleanup = appleIntelligenceCleanup
         self.retainDictationAudio = retainDictationAudio
@@ -19,6 +40,36 @@ public struct AppSettings: Sendable, Codable, Equatable {
         self.meetingRetentionDays = meetingRetentionDays
         self.pasteSettleMilliseconds = pasteSettleMilliseconds
         self.restoreClipboard = restoreClipboard
+        self.dictationStyle = dictationStyle
+        self.removeFillerWords = removeFillerWords
+        self.spokenFormatting = spokenFormatting
+        self.hideOverlaysFromScreenSharing = hideOverlaysFromScreenSharing
+        self.offerToRecordCalls = offerToRecordCalls
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case hotkey, appleIntelligenceCleanup, retainDictationAudio, historyRetentionDays, meetingRetentionDays
+        case pasteSettleMilliseconds, restoreClipboard, dictationStyle, removeFillerWords, spokenFormatting
+        case hideOverlaysFromScreenSharing, offerToRecordCalls
+    }
+
+    /// Tolerant decoding: a key missing from an older settings file takes its default, so adding
+    /// a setting never resets the user's existing ones.
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let d = AppSettings()
+        hotkey = try c.decodeIfPresent(HotkeyConfiguration.self, forKey: .hotkey) ?? d.hotkey
+        appleIntelligenceCleanup = try c.decodeIfPresent(Bool.self, forKey: .appleIntelligenceCleanup) ?? d.appleIntelligenceCleanup
+        retainDictationAudio = try c.decodeIfPresent(Bool.self, forKey: .retainDictationAudio) ?? d.retainDictationAudio
+        historyRetentionDays = try c.decodeIfPresent(Int.self, forKey: .historyRetentionDays) ?? d.historyRetentionDays
+        meetingRetentionDays = try c.decodeIfPresent(Int.self, forKey: .meetingRetentionDays) ?? d.meetingRetentionDays
+        pasteSettleMilliseconds = try c.decodeIfPresent(Int.self, forKey: .pasteSettleMilliseconds) ?? d.pasteSettleMilliseconds
+        restoreClipboard = try c.decodeIfPresent(Bool.self, forKey: .restoreClipboard) ?? d.restoreClipboard
+        dictationStyle = (try? c.decodeIfPresent(DictationStyle.self, forKey: .dictationStyle)) ?? d.dictationStyle
+        removeFillerWords = try c.decodeIfPresent(Bool.self, forKey: .removeFillerWords) ?? d.removeFillerWords
+        spokenFormatting = try c.decodeIfPresent(Bool.self, forKey: .spokenFormatting) ?? d.spokenFormatting
+        hideOverlaysFromScreenSharing = try c.decodeIfPresent(Bool.self, forKey: .hideOverlaysFromScreenSharing) ?? d.hideOverlaysFromScreenSharing
+        offerToRecordCalls = try c.decodeIfPresent(Bool.self, forKey: .offerToRecordCalls) ?? d.offerToRecordCalls
     }
 }
 
@@ -30,7 +81,10 @@ public struct DictationEntry: Sendable, Codable, Equatable, Identifiable {
     public let cleanupApplied: Bool
     public let outcome: String
     public let durationSeconds: Double
-    public init(id: UUID = UUID(), createdAt: Date = Date(), rawText: String, finalText: String, cleanupApplied: Bool, outcome: String, durationSeconds: Double) {
+    /// Bundle identifier of the app that was frontmost when dictation started (nil for entries
+    /// written before this field existed, or when no target was captured).
+    public let targetBundleID: String?
+    public init(id: UUID = UUID(), createdAt: Date = Date(), rawText: String, finalText: String, cleanupApplied: Bool, outcome: String, durationSeconds: Double, targetBundleID: String? = nil) {
         self.id = id
         self.createdAt = createdAt
         self.rawText = rawText
@@ -38,6 +92,7 @@ public struct DictationEntry: Sendable, Codable, Equatable, Identifiable {
         self.cleanupApplied = cleanupApplied
         self.outcome = outcome
         self.durationSeconds = durationSeconds
+        self.targetBundleID = targetBundleID
     }
 }
 
@@ -153,11 +208,29 @@ public struct MeetingEdits: Sendable, Codable, Equatable {
     public var speakerMerges: [SpeakerKey: SpeakerKey]
     /// Segment id -> reassigned speaker.
     public var segmentSpeaker: [String: SpeakerKey]
-    public init(textOverrides: [String: String] = [:], speakerNames: [SpeakerKey: String] = [:], speakerMerges: [SpeakerKey: SpeakerKey] = [:], segmentSpeaker: [String: SpeakerKey] = [:]) {
+    /// Segment ids the user removed from the transcript. The derived output is never modified,
+    /// so a deleted segment can always be restored.
+    public var deletedSegments: Set<String>
+    public init(textOverrides: [String: String] = [:], speakerNames: [SpeakerKey: String] = [:], speakerMerges: [SpeakerKey: SpeakerKey] = [:], segmentSpeaker: [String: SpeakerKey] = [:], deletedSegments: Set<String> = []) {
         self.textOverrides = textOverrides
         self.speakerNames = speakerNames
         self.speakerMerges = speakerMerges
         self.segmentSpeaker = segmentSpeaker
+        self.deletedSegments = deletedSegments
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case textOverrides, speakerNames, speakerMerges, segmentSpeaker, deletedSegments
+    }
+
+    /// `deletedSegments` is optional on disk so edits written by earlier builds still load.
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        textOverrides = try c.decode([String: String].self, forKey: .textOverrides)
+        speakerNames = try c.decode([SpeakerKey: String].self, forKey: .speakerNames)
+        speakerMerges = try c.decode([SpeakerKey: SpeakerKey].self, forKey: .speakerMerges)
+        segmentSpeaker = try c.decode([String: SpeakerKey].self, forKey: .segmentSpeaker)
+        deletedSegments = try c.decodeIfPresent(Set<String>.self, forKey: .deletedSegments) ?? []
     }
 }
 

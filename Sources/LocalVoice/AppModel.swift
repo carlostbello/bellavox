@@ -21,6 +21,8 @@ final class AppModel {
     @ObservationIgnored let services: AppServices
     @ObservationIgnored let windows = WindowManager()
     @ObservationIgnored private(set) var hud: HUDController?
+    @ObservationIgnored private(set) var pasteLastPicker: PasteLastPickerController?
+    @ObservationIgnored private(set) var capsule: MeetingCapsuleController?
 
     var dictationState: DictationState = .idle
     var meetingState: MeetingSessionState = .idle
@@ -49,6 +51,20 @@ final class AppModel {
     var importMessage: String?
     var importing: Set<ModelKind> = []
 
+    /// Wall-clock start of the current meeting recording (for the live elapsed timer).
+    var meetingStartedAt: Date?
+    /// Whole seconds since `meetingStartedAt`; ticks once per second while recording.
+    var meetingElapsed: TimeInterval = 0
+    var meetingMicMuted = false
+    /// The call app that triggered "Call detected" stopped using the microphone mid-recording.
+    var callEndedWhileRecording = false
+    /// Meetings known to have a finalized transcript (enables the capsule's copy actions).
+    var readyTranscripts: Set<MeetingID> = []
+    /// A meeting the Meetings window should select when it next appears.
+    var meetingsSelectionRequest: MeetingID?
+    @ObservationIgnored private var detectedCallApp: String?
+    @ObservationIgnored private var meetingFromCallOffer = false
+
     @ObservationIgnored private var intentTask: Task<Void, Never>?
     @ObservationIgnored private var finalizeTasks: [MeetingID: Task<Void, Never>] = [:]
     @ObservationIgnored private var editors: [MeetingID: MeetingEditor] = [:]
@@ -65,6 +81,8 @@ final class AppModel {
     func start() {
         let recorder = services.recorder
         hud = HUDController(level: { recorder.currentLevel() }, model: self)
+        pasteLastPicker = PasteLastPickerController(model: self)
+        capsule = MeetingCapsuleController(model: self)
         refreshModelStatus()
 
         Task {
@@ -77,17 +95,30 @@ final class AppModel {
         }
         Task {
             for await state in await services.meetingSession.stateUpdates() {
-                self.meetingState = state
-                if !state.isRecording { self.meetingLevels = [] }
+                self.meetingStateChanged(state)
             }
         }
         Task {
-            // Level poll: makes a silently-denied system audio tap visible (plan §8.1 #10).
+            // Level poll: makes a silently-denied system audio tap visible (plan §8.1 #10) and
+            // drives the capsule's level bars and the elapsed timers.
             while !Task.isCancelled {
-                try? await Task.sleep(for: .milliseconds(500))
+                try? await Task.sleep(for: .milliseconds(200))
                 if self.meetingState.isRecording {
                     self.meetingLevels = await self.services.meetingSession.sourceLevels()
                 }
+                if let started = self.meetingStartedAt {
+                    let elapsed = Date().timeIntervalSince(started).rounded(.down)
+                    if elapsed != self.meetingElapsed { self.meetingElapsed = elapsed }
+                }
+            }
+        }
+        Task {
+            // Call detection (Core Audio process list, off the main thread) every 3 s.
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(3))
+                let wanted = self.settings.offerToRecordCalls || self.meetingFromCallOffer
+                let app = wanted ? await Task.detached { CallDetector.activeCallApp() }.value : nil
+                self.callDetectionChanged(app)
             }
         }
         Task {
@@ -102,6 +133,12 @@ final class AppModel {
     }
 
     // MARK: - Status
+
+    /// Live `MM:SS` shown beside the menu bar icon while a meeting records.
+    var menuBarElapsedText: String? {
+        guard meetingStartedAt != nil, meetingState != .idle else { return nil }
+        return ElapsedFormat.string(meetingElapsed)
+    }
 
     var menuBarSymbol: String {
         if meetingState.isRecording { return "record.circle" }
@@ -159,6 +196,22 @@ final class AppModel {
         await services.coordinator.pasteLast()
     }
 
+    /// Pastes an earlier dictation chosen in the Paste Last picker, through the same guarded
+    /// delivery as Paste Last.
+    func paste(text: String) async {
+        // Let the picker panel resign so focus is back on the user's app.
+        try? await Task.sleep(for: .milliseconds(150))
+        await services.coordinator.paste(text)
+    }
+
+    func copy(text: String) async {
+        await services.coordinator.copy(text)
+    }
+
+    func openPasteLastPicker() {
+        pasteLastPicker?.toggle()
+    }
+
     func copyLast() async {
         await services.coordinator.copyLast()
     }
@@ -174,8 +227,18 @@ final class AppModel {
             let intents = try services.hotkeys.start(settings.hotkey)
             hotkeyActive = true
             let coordinator = services.coordinator
-            intentTask = Task.detached {
-                await coordinator.run(intents)
+            intentTask = Task.detached { [weak self] in
+                for await intent in intents {
+                    switch intent {
+                    case .cancelArmed:
+                        await self?.hud?.showHint("Press Esc again to discard")
+                    case .openPasteLastPicker:
+                        await self?.openPasteLastPicker()
+                    default:
+                        break
+                    }
+                    await coordinator.handle(intent)
+                }
             }
         } catch {
             hotkeyActive = false
@@ -280,6 +343,7 @@ final class AppModel {
         settings = await services.settingsStore.loadSettings()
         dictionary = await services.settingsStore.loadDictionary()
         settingsLoaded = true
+        applyOverlayPrivacy()
         await services.applySettings(settings)
         await refreshCleanupAvailability()
         await reloadHistory()
@@ -287,6 +351,7 @@ final class AppModel {
 
     func persistSettings() {
         guard settingsLoaded else { return }
+        applyOverlayPrivacy()
         let snapshot = settings
         let store = services.settingsStore
         Task {
@@ -322,12 +387,24 @@ final class AppModel {
     }
 
     func reloadHistory() async {
-        history = (try? await services.historyStore.recent(limit: 100)) ?? []
+        history = (try? await services.historyStore.recent(limit: 1_000)) ?? []
     }
 
     func deleteHistoryEntry(_ id: UUID) async {
         try? await services.historyStore.delete(id)
         await reloadHistory()
+    }
+
+    func deleteHistoryEntries(_ ids: Set<UUID>) async {
+        for id in ids { try? await services.historyStore.delete(id) }
+        await reloadHistory()
+    }
+
+    /// `NSWindow.sharingType = .none` on every overlay while the setting is on.
+    func applyOverlayPrivacy() {
+        let hidden = settings.hideOverlaysFromScreenSharing
+        hud?.applyPrivacy(hidden)
+        capsule?.applyPrivacy(hidden)
     }
 
     func deleteAllHistory() async {
@@ -355,7 +432,7 @@ final class AppModel {
         }
     }
 
-    func startMeeting() async {
+    func startMeeting(title: String? = nil) async {
         // Ignore overlapping Start clicks (e.g. while the permission dialog is up).
         guard !startingMeeting else { return }
         startingMeeting = true
@@ -368,7 +445,7 @@ final class AppModel {
                 return
             }
         }
-        let title = "Meeting " + Date().formatted(date: .abbreviated, time: .shortened)
+        let title = (title ?? "Meeting") + " " + Date().formatted(date: .abbreviated, time: .shortened)
         do {
             try await services.meetingSession.start(title: title)
             lastMeetingMessage = nil
@@ -379,6 +456,8 @@ final class AppModel {
     }
 
     func stopMeeting(finalizeAfter: Bool) async {
+        let duration = meetingElapsed
+        let fromCall = meetingFromCallOffer
         do {
             let summary = try await services.meetingSession.stop()
             lastMeetingMessage = summary.systemAudioUnavailable
@@ -386,9 +465,90 @@ final class AppModel {
                 : nil
             meetingsRevision += 1
             if finalizeAfter { finalize(summary.header.id) }
+            capsule?.showFinished(summary.header.id, title: summary.header.title, duration: duration, callEnded: fromCall)
         } catch {
             lastMeetingMessage = "The meeting could not be stopped cleanly."
         }
+    }
+
+    private func meetingStateChanged(_ state: MeetingSessionState) {
+        let wasIdle = meetingState == .idle
+        meetingState = state
+        switch state {
+        case .recording:
+            if wasIdle || meetingStartedAt == nil {
+                meetingStartedAt = Date()
+                meetingElapsed = 0
+            }
+            capsule?.showRecording()
+        case .stopping:
+            break
+        case .idle:
+            meetingLevels = []
+            meetingStartedAt = nil
+            meetingMicMuted = false
+            callEndedWhileRecording = false
+            meetingFromCallOffer = false
+            if capsule?.state.mode == .recording { capsule?.hide() }
+        }
+    }
+
+    func toggleMeetingMute() async {
+        meetingMicMuted = await services.meetingSession.setMicrophoneMuted(!meetingMicMuted)
+    }
+
+    // MARK: - Call detection
+
+    private func callDetectionChanged(_ app: String?) {
+        let previous = detectedCallApp
+        detectedCallApp = app
+        if meetingLifecycleBusy {
+            if meetingFromCallOffer, previous != nil, app == nil, isMeetingRecording {
+                callEndedWhileRecording = true
+                capsule?.state.expanded = true
+            }
+            return
+        }
+        if let app, previous == nil, settings.offerToRecordCalls {
+            capsule?.showOffer(app: app)
+        } else if app == nil {
+            capsule?.withdrawOffer()
+        }
+    }
+
+    func startMeetingFromOffer() async {
+        let app = detectedCallApp
+        meetingFromCallOffer = true
+        await startMeeting(title: app.map { "\($0) call" })
+        if !isMeetingRecording, meetingState == .idle {
+            meetingFromCallOffer = false
+            capsule?.hide()
+        }
+    }
+
+    func dismissCallOffer() {
+        capsule?.hide()
+    }
+
+    // MARK: - Meeting transcript actions
+
+    func refreshTranscriptReadiness(_ id: MeetingID) async {
+        guard finalizeStates[id]?.running != true else { return }
+        if let document = try? await loadDocument(id), document.hasTranscript {
+            readyTranscripts.insert(id)
+        }
+    }
+
+    func copyMeetingTranscript(_ id: MeetingID) async -> Bool {
+        guard let document = try? await loadDocument(id), document.hasTranscript else { return false }
+        await copy(text: TranscriptExporter.plainText(document))
+        return true
+    }
+
+    func copyMeetingAgentPrompt(_ id: MeetingID) async -> Bool {
+        guard let document = try? await loadDocument(id), document.hasTranscript else { return false }
+        await copy(text: TranscriptExporter.agentPrompt(document))
+        return true
     }
 
     func listMeetings() async -> [MeetingHeader] {
@@ -475,9 +635,17 @@ final class AppModel {
         Task { await loadSettings() }
     }
 
-    func openMeetings() {
+    func openMeetings(selecting id: MeetingID? = nil) {
+        if let id { meetingsSelectionRequest = id }
         windows.show(id: "meetings", title: "Meetings", size: NSSize(width: 980, height: 680)) {
             MeetingsView(model: self)
         }
+    }
+
+    func openHistory() {
+        windows.show(id: "history", title: "Dictation History", size: NSSize(width: 940, height: 620)) {
+            HistoryView(model: self)
+        }
+        Task { await reloadHistory() }
     }
 }

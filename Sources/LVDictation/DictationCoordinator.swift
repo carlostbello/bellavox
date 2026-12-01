@@ -137,6 +137,9 @@ public actor DictationCoordinator {
             await cancel(at: at, discard: discard)
         case .mute(let muted, let at):
             await mute(muted, at: at)
+        case .cancelArmed, .openPasteLastPicker:
+            // UI signals carried on the intent stream; the app layer reacts to them.
+            break
         }
     }
 
@@ -154,6 +157,14 @@ public actor DictationCoordinator {
     @discardableResult
     public func pasteLast() async -> DeliveryOutcome? {
         guard let text = await recoverableText() else { return nil }
+        return await paste(text)
+    }
+
+    /// Pastes an earlier dictation (Paste Last picker) into the current frontmost app after the
+    /// same safety gates as Paste Last. A refused guard surfaces as `.held` in the HUD.
+    @discardableResult
+    public func paste(_ text: String) async -> DeliveryOutcome? {
+        guard !text.isEmpty else { return nil }
         let outcome = await delivery.pasteLast(text)
         if case .held(let reason) = outcome, recording == nil, !state.isBusy {
             setState(.held(reason), transient: configuration.heldStateDuration)
@@ -167,6 +178,12 @@ public actor DictationCoordinator {
         guard let text = await recoverableText() else { return false }
         await delivery.copyForRecovery(text)
         return true
+    }
+
+    /// Copies arbitrary earlier text (Paste Last picker, history) as an explicit user action.
+    public func copy(_ text: String) async {
+        guard !text.isEmpty else { return }
+        await delivery.copyForRecovery(text)
     }
 
     public func hasRecoverableResult() async -> Bool {
@@ -389,7 +406,14 @@ public actor DictationCoordinator {
         }
 
         // 3. Deterministic rules (pure).
-        let ruleContext = RuleContext(dictionary: await dictionary(), targetBundleID: target?.bundleID)
+        let currentSettings = await settings()
+        let ruleContext = RuleContext(
+            dictionary: await dictionary(),
+            targetBundleID: target?.bundleID,
+            style: currentSettings.dictationStyle,
+            removeFillers: currentSettings.removeFillerWords,
+            spokenFormatting: currentSettings.spokenFormatting
+        )
         guard !tombstones.contains(job) else { return }
         let deterministic = rules.apply(result.text, context: ruleContext)
         if deterministic.isEmpty {
@@ -399,14 +423,16 @@ public actor DictationCoordinator {
 
         let duration = span.duration
         guard isCurrent(job) else {
-            await record(job: job, sequence: sequence, raw: result.text, finalText: deterministic, cleanupApplied: false, outcome: DictationOutcomeCode.superseded, duration: duration)
+            await record(job: job, sequence: sequence, target: target, raw: result.text, finalText: deterministic, cleanupApplied: false, outcome: DictationOutcomeCode.superseded, duration: duration)
             return
         }
 
         // 4. Optional cleanup; any non-cleaned outcome keeps the deterministic text.
         var finalText = deterministic
         var cleanupApplied = false
-        if await settings().appleIntelligenceCleanup, isCurrent(job) {
+        // Model cleanup produces polished prose, so it runs for the Polished style only: Casual and
+        // Notes are shaped by the deterministic rules, and Verbatim is never rewritten.
+        if currentSettings.appleIntelligenceCleanup, currentSettings.dictationStyle == .polished, isCurrent(job) {
             setState(.cleaning)
             let deadline = ContinuousClock.now.advanced(by: configuration.cleanupTimeout)
             let outcome = await cleaner.clean(deterministic, context: ruleContext, deadline: deadline)
@@ -417,13 +443,13 @@ public actor DictationCoordinator {
         }
         guard !tombstones.contains(job) else { return }
         guard isCurrent(job) else {
-            await record(job: job, sequence: sequence, raw: result.text, finalText: finalText, cleanupApplied: cleanupApplied, outcome: DictationOutcomeCode.superseded, duration: duration)
+            await record(job: job, sequence: sequence, target: target, raw: result.text, finalText: finalText, cleanupApplied: cleanupApplied, outcome: DictationOutcomeCode.superseded, duration: duration)
             return
         }
 
         // 5. Guarded delivery.
         guard let target else {
-            await record(job: job, sequence: sequence, raw: result.text, finalText: finalText, cleanupApplied: cleanupApplied, outcome: DictationOutcomeCode.held(.targetGone), duration: duration)
+            await record(job: job, sequence: sequence, target: target, raw: result.text, finalText: finalText, cleanupApplied: cleanupApplied, outcome: DictationOutcomeCode.held(.targetGone), duration: duration)
             if isCurrent(job) { setState(.held(.targetGone), transient: configuration.heldStateDuration) }
             return
         }
@@ -435,26 +461,26 @@ public actor DictationCoordinator {
 
         switch outcome {
         case .pasted:
-            await record(job: job, sequence: sequence, raw: result.text, finalText: finalText, cleanupApplied: cleanupApplied, outcome: DictationOutcomeCode.pasted, duration: duration)
+            await record(job: job, sequence: sequence, target: target, raw: result.text, finalText: finalText, cleanupApplied: cleanupApplied, outcome: DictationOutcomeCode.pasted, duration: duration)
             if isCurrent(job) { setState(.idle) }
         case .held(let reason):
-            await record(job: job, sequence: sequence, raw: result.text, finalText: finalText, cleanupApplied: cleanupApplied, outcome: DictationOutcomeCode.held(reason), duration: duration)
+            await record(job: job, sequence: sequence, target: target, raw: result.text, finalText: finalText, cleanupApplied: cleanupApplied, outcome: DictationOutcomeCode.held(reason), duration: duration)
             if isCurrent(job) { setState(.held(reason), transient: configuration.heldStateDuration) }
         case .cancelled:
             if tombstones.contains(job) { return }
             // Superseded between the fence checks: keep for Paste Last, never paste.
-            await record(job: job, sequence: sequence, raw: result.text, finalText: finalText, cleanupApplied: cleanupApplied, outcome: DictationOutcomeCode.superseded, duration: duration)
+            await record(job: job, sequence: sequence, target: target, raw: result.text, finalText: finalText, cleanupApplied: cleanupApplied, outcome: DictationOutcomeCode.superseded, duration: duration)
         }
         LVLog.app.info("dictation done job=\(job.description, privacy: .public)")
     }
 
-    private func record(job: JobID, sequence: Int, raw: String, finalText: String, cleanupApplied: Bool, outcome: String, duration: Double) async {
+    private func record(job: JobID, sequence: Int, target: DeliveryTarget?, raw: String, finalText: String, cleanupApplied: Bool, outcome: String, duration: Double) async {
         // Only the newest job's result is offered by Paste Last.
         if sequence > lastResultSequence {
             lastResultSequence = sequence
             lastResult = DictationResultRecord(job: job, rawText: raw, finalText: finalText, cleanupApplied: cleanupApplied, outcome: outcome)
         }
-        let entry = DictationEntry(rawText: raw, finalText: finalText, cleanupApplied: cleanupApplied, outcome: outcome, durationSeconds: duration)
+        let entry = DictationEntry(rawText: raw, finalText: finalText, cleanupApplied: cleanupApplied, outcome: outcome, durationSeconds: duration, targetBundleID: target?.bundleID)
         do {
             try await history.append(entry)
         } catch {

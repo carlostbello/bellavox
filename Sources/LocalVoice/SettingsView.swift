@@ -25,11 +25,47 @@ struct SettingsView: View {
                 Toggle("Quick tap starts hands-free mode", isOn: $model.settings.hotkey.tapTogglesHandsFree)
                 Toggle("Hold Space to mute while hands-free", isOn: $model.settings.hotkey.holdSpaceToMute)
                 Toggle("Esc cancels dictation", isOn: $model.settings.hotkey.escapeCancels)
+                Toggle("Confirm before discarding long dictations", isOn: $model.settings.hotkey.confirmLongCancel)
+                    .disabled(!model.settings.hotkey.escapeCancels)
+                    .help("Dictations longer than \(Int(HotkeyConfiguration.longDictationSeconds)) s need a second Esc within \(Int(HotkeyConfiguration.cancelConfirmWindowSeconds)) s.")
+                Toggle("⌥⇧V opens the Paste Last picker", isOn: $model.settings.hotkey.pasteLastPickerShortcut)
+            }
+
+            Section("Dictation style") {
+                Picker("Style", selection: $model.settings.dictationStyle) {
+                    ForEach(DictationStyle.allCases, id: \.self) { style in
+                        Text(Self.styleName(style)).tag(style)
+                    }
+                }
+                .pickerStyle(.segmented)
+                Text(Self.styleDescription(model.settings.dictationStyle))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Toggle("Remove filler words (um, uh, erm)", isOn: $model.settings.removeFillerWords)
+                    .disabled(model.settings.dictationStyle == .verbatim)
+                Toggle("Spoken formatting (\u{201C}new line\u{201D}, \u{201C}new paragraph\u{201D})", isOn: $model.settings.spokenFormatting)
+                    .disabled(model.settings.dictationStyle == .verbatim)
             }
 
             Section("Cleanup") {
                 Toggle("Clean up with Apple Intelligence (on device)", isOn: $model.settings.appleIntelligenceCleanup)
                 Text(cleanupStatus)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                if model.settings.appleIntelligenceCleanup && model.settings.dictationStyle != .polished {
+                    Text("Cleanup runs only with the Polished style.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            Section("Overlays and meetings") {
+                Toggle("Hide overlays from screen shares", isOn: $model.settings.hideOverlaysFromScreenSharing)
+                Text("The dictation HUD, meeting capsule and Paste Last picker are left out of screen sharing, recordings and screenshots.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Toggle("Offer to record when a call starts", isOn: $model.settings.offerToRecordCalls)
+                Text("Shows a \u{201C}Call detected\u{201D} capsule when an app such as Zoom, Teams or FaceTime starts using the microphone. Nothing records until you click Start Recording.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -47,53 +83,46 @@ struct SettingsView: View {
                     .foregroundStyle(.secondary)
             }
 
-            Section("Dictionary") {
-                Text("Replace words the model tends to mishear. Matching ignores case and whole words only.")
+            Section("Vocabulary") {
+                Text("Teach Local Voice names and terms. \u{201C}Spell as\u{201D} is the exact spelling to use. Add \u{201C}Misheard as\u{201D} when the model hears it as something else; leave it empty to only fix spelling and capitalization. Matching ignores case and whole words only.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                ForEach($model.dictionary) { $entry in
-                    HStack {
-                        TextField("Heard as", text: $entry.heard)
-                        Image(systemName: "arrow.right").foregroundStyle(.secondary)
-                        TextField("Replace with", text: $entry.replacement)
-                        Button {
-                            model.dictionary.removeAll { $0.id == entry.id }
-                        } label: {
-                            Image(systemName: "minus.circle")
+                Grid(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 6) {
+                    GridRow {
+                        Text("Spell as").font(.caption.weight(.semibold))
+                        Text("Misheard as (optional)").font(.caption.weight(.semibold))
+                        Color.clear.frame(width: 16, height: 1)
+                    }
+                    .foregroundStyle(.secondary)
+                    ForEach($model.dictionary) { $entry in
+                        GridRow {
+                            TextField("Spell as", text: $entry.replacement, prompt: Text("e.g. Kubernetes"))
+                                .labelsHidden()
+                            TextField("Misheard as (optional)", text: $entry.heard, prompt: Text("e.g. cooper netties"))
+                                .labelsHidden()
+                            Button {
+                                model.dictionary.removeAll { $0.id == entry.id }
+                            } label: {
+                                Image(systemName: "minus.circle")
+                            }
+                            .buttonStyle(.borderless)
+                            .accessibilityLabel("Remove entry")
                         }
-                        .buttonStyle(.borderless)
-                        .accessibilityLabel("Remove entry")
                     }
                 }
-                Button("Add Entry") {
+                Button("Add Word") {
                     model.dictionary.append(DictionaryEntry(heard: "", replacement: ""))
                 }
             }
 
             Section("History") {
-                if model.history.isEmpty {
-                    Text("No dictations yet.").foregroundStyle(.secondary)
-                }
-                ForEach(model.history) { entry in
-                    HStack(alignment: .top) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(entry.finalText).lineLimit(2)
-                            Text("\(entry.createdAt.formatted(date: .abbreviated, time: .shortened)) · \(entry.outcome)")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                        Spacer()
-                        Button {
-                            Task { await model.deleteHistoryEntry(entry.id) }
-                        } label: {
-                            Image(systemName: "trash")
-                        }
-                        .buttonStyle(.borderless)
-                        .accessibilityLabel("Delete entry")
+                LabeledContent("\(model.history.count) dictation(s) stored") {
+                    HStack {
+                        Button("Open History…") { model.openHistory() }
+                        Button("Delete All…", role: .destructive) { confirmPurge = true }
+                            .disabled(model.history.isEmpty)
                     }
                 }
-                Button("Delete All History…", role: .destructive) { confirmPurge = true }
-                    .disabled(model.history.isEmpty)
             }
         }
         .formStyle(.grouped)
@@ -112,6 +141,24 @@ struct SettingsView: View {
         case .available: return "Available. If cleanup is slow, fails or changes your words, the original text is pasted."
         case .disabledByUser: return "Off. Dictation uses the built-in text rules only."
         case .unavailable(let reason): return "Unavailable on this Mac (\(reason)). Dictation still works without it."
+        }
+    }
+
+    static func styleName(_ style: DictationStyle) -> String {
+        switch style {
+        case .polished: return "Polished"
+        case .casual: return "Casual"
+        case .notes: return "Notes"
+        case .verbatim: return "Verbatim"
+        }
+    }
+
+    static func styleDescription(_ style: DictationStyle) -> String {
+        switch style {
+        case .polished: return "Capitalized sentences; optional Apple Intelligence cleanup fixes punctuation."
+        case .casual: return "Relaxed messages: no forced capital at the start and no final period."
+        case .notes: return "Each sentence becomes a \u{201C}- \u{201D} bullet line."
+        case .verbatim: return "Exactly as transcribed: only your vocabulary is applied."
         }
     }
 
