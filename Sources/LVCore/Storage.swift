@@ -11,7 +11,9 @@ public struct AppSettings: Sendable, Codable, Equatable {
     public var meetingRetentionDays: Int
     public var pasteSettleMilliseconds: Int
     public var restoreClipboard: Bool
-    public init(hotkey: HotkeyConfiguration = HotkeyConfiguration(), appleIntelligenceCleanup: Bool = false, retainDictationAudio: Bool = false, historyRetentionDays: Int = 30, meetingRetentionDays: Int = 90, pasteSettleMilliseconds: Int = 180, restoreClipboard: Bool = true) {
+    /// Dictation styles, per-app rules and output transforms. Absent in older files (defaults).
+    public var output: DictationOutputSettings
+    public init(hotkey: HotkeyConfiguration = HotkeyConfiguration(), appleIntelligenceCleanup: Bool = false, retainDictationAudio: Bool = false, historyRetentionDays: Int = 30, meetingRetentionDays: Int = 90, pasteSettleMilliseconds: Int = 180, restoreClipboard: Bool = true, output: DictationOutputSettings = DictationOutputSettings()) {
         self.hotkey = hotkey
         self.appleIntelligenceCleanup = appleIntelligenceCleanup
         self.retainDictationAudio = retainDictationAudio
@@ -19,6 +21,25 @@ public struct AppSettings: Sendable, Codable, Equatable {
         self.meetingRetentionDays = meetingRetentionDays
         self.pasteSettleMilliseconds = pasteSettleMilliseconds
         self.restoreClipboard = restoreClipboard
+        self.output = output
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case hotkey, appleIntelligenceCleanup, retainDictationAudio, historyRetentionDays, meetingRetentionDays, pasteSettleMilliseconds, restoreClipboard, output
+    }
+
+    /// Every field falls back to its default, so files written by older builds still load.
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let d = AppSettings()
+        hotkey = try c.decodeIfPresent(HotkeyConfiguration.self, forKey: .hotkey) ?? d.hotkey
+        appleIntelligenceCleanup = try c.decodeIfPresent(Bool.self, forKey: .appleIntelligenceCleanup) ?? d.appleIntelligenceCleanup
+        retainDictationAudio = try c.decodeIfPresent(Bool.self, forKey: .retainDictationAudio) ?? d.retainDictationAudio
+        historyRetentionDays = try c.decodeIfPresent(Int.self, forKey: .historyRetentionDays) ?? d.historyRetentionDays
+        meetingRetentionDays = try c.decodeIfPresent(Int.self, forKey: .meetingRetentionDays) ?? d.meetingRetentionDays
+        pasteSettleMilliseconds = try c.decodeIfPresent(Int.self, forKey: .pasteSettleMilliseconds) ?? d.pasteSettleMilliseconds
+        restoreClipboard = try c.decodeIfPresent(Bool.self, forKey: .restoreClipboard) ?? d.restoreClipboard
+        output = try c.decodeIfPresent(DictationOutputSettings.self, forKey: .output) ?? d.output
     }
 }
 

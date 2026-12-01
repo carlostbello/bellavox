@@ -91,7 +91,7 @@ final class AppServices {
         // Starts with defaults; `applySettings` pushes the stored settings once loaded.
         let delivery = PasteboardDelivery(settings: AppSettings())
         let probe = FrontmostTargetProbe()
-        let rules = DeterministicRules()
+        let rules = DictationPipeline()
         let cleaner = FoundationModelsCleaner(isEnabled: {
             await settingsStore.loadSettings().appleIntelligenceCleanup
         })
@@ -120,7 +120,8 @@ final class AppServices {
             clock: SystemHostClock(),
             modelAvailable: { assetsForStatus?.quickStatus(.asr) == .ready },
             onSessionEnded: { hotkeys.sessionEnded() },
-            onPipelineEnded: { hotkeys.finalizingEnded() }
+            onPipelineEnded: { hotkeys.finalizingEnded() },
+            clipboardText: { await SystemPasteboard.currentPlainText() }
         )
         self.meetingSession = MeetingSession(store: meetingStore, capture: meetingCapture)
         self.finalizer = MeetingFinalizer(
