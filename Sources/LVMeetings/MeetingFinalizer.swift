@@ -1,5 +1,6 @@
 import Foundation
 import LVCore
+import LVDSP
 import os
 
 public struct FinalizeProgress: Sendable, Equatable {
@@ -35,9 +36,12 @@ public enum MeetingFinalizeError: Error, Sendable, Equatable {
 ///   job waits at most one unit. Diarization is one call per track, but the scheduler runs queued
 ///   dictation ASR between Sortformer chunks (`InferenceScheduler.diarize`).
 ///
-/// Known limitation: no cross-track echo handling. When the microphone picks up the speakers,
-/// a system-track segment can be duplicated by an overlapping mic segment with nearly identical
-/// text. Both are kept as-is; the editor lets the user reassign or edit them.
+/// Cross-track echo: when the microphone picks up the speakers, the far end would otherwise be
+/// transcribed twice. With `echoSuppression` enabled (the default) and both tracks present, each
+/// microphone segment is classified against the system track by `EchoBleedClassifier` (frame
+/// energies, lag, bleed gain and a reverberation tail) and segments that are pure speaker bleed
+/// are dropped from the derived transcript. Double-talk survives: any segment with enough frames
+/// louder than the predicted bleed is kept. Raw tracks are never modified.
 public struct MeetingFinalizer: Sendable {
     private let scheduler: any InferenceScheduling
     private let store: any MeetingStoring
@@ -45,6 +49,7 @@ public struct MeetingFinalizer: Sendable {
     private let diarizerModel: ModelDescriptor?
     private let attribute: WordAttributor
     private let segmentation: SegmentBuilder.Options
+    private let echoSuppression: EchoSuppression
 
     public init(
         scheduler: any InferenceScheduling,
@@ -52,7 +57,8 @@ public struct MeetingFinalizer: Sendable {
         asrModel: ModelDescriptor = ModelDescriptor(kind: .asr, assetSetId: "unknown", componentId: "asr", revision: "unknown"),
         diarizerModel: ModelDescriptor? = nil,
         attribute: @escaping WordAttributor = DiarizationAlignment.sortformer,
-        segmentation: SegmentBuilder.Options = SegmentBuilder.Options()
+        segmentation: SegmentBuilder.Options = SegmentBuilder.Options(),
+        echoSuppression: EchoSuppression = EchoSuppression()
     ) {
         self.scheduler = scheduler
         self.store = store
@@ -60,6 +66,7 @@ public struct MeetingFinalizer: Sendable {
         self.diarizerModel = diarizerModel
         self.attribute = attribute
         self.segmentation = segmentation
+        self.echoSuppression = echoSuppression
     }
 
     /// Cancels scheduler work for a finalize job (also cancel the task running `finalize`).
@@ -78,6 +85,9 @@ public struct MeetingFinalizer: Sendable {
         var segments: [TranscriptSegment] = []
         var saturated: [CaptureSourceID] = []
         let count = Double(sources.count)
+        // Frame energies (one Float per 20 ms) for the echo classifier; samples are not retained.
+        let echoEnabled = echoSuppression.enabled && sources.contains(.microphone) && sources.contains(.systemAudio)
+        var energies: [CaptureSourceID: EchoFrameEnergies] = [:]
 
         for (index, source) in sources.enumerated() {
             try Task.checkCancellation()
@@ -87,6 +97,9 @@ public struct MeetingFinalizer: Sendable {
 
             let samples = try await store.readTrack(id, source: source)
             if samples.isEmpty { continue }
+            if echoEnabled {
+                energies[source] = EchoFrameEnergies.compute(samples: samples, sampleRate: CanonicalAudio.sampleRate, parameters: echoSuppression.parameters)
+            }
             let gaps = header.gaps[source] ?? []
             let span = AudioSpan(samples: samples, start: header.origin, gaps: gaps)
 
@@ -126,6 +139,16 @@ public struct MeetingFinalizer: Sendable {
             }
             segments += SegmentBuilder.build(words: words, attributions: attributions, source: source, gaps: gapRanges, options: segmentation)
             if diarization.saturated { saturated.append(source) }
+        }
+
+        try Task.checkCancellation()
+        if echoEnabled, let mic = energies[.microphone], let system = energies[.systemAudio] {
+            let analysis = EchoBleedAnalysis(microphone: mic, system: system, parameters: echoSuppression.parameters)
+            let filtered = SegmentBuilder.suppressingBleed(segments, analysis: analysis)
+            segments = filtered.kept
+            if !filtered.suppressed.isEmpty {
+                LVLog.meetings.info("finalize suppressed bleed segments=\(filtered.suppressed.count, privacy: .public)")
+            }
         }
 
         try Task.checkCancellation()

@@ -9,8 +9,28 @@ import LVCore
 /// mono and emitted as `SourcedCaptureEvent`s.
 ///
 /// A source that fails to start yields `.failed(...)` for that source; the other continues
-/// (e.g. mic-only when the tap cannot be created). Meetings have no mute in this build.
-public actor MeetingCaptureEngine: MeetingCapturing {
+/// (e.g. mic-only when the tap cannot be created).
+///
+/// - System audio scope: `SystemAudioScope` selects everything (default), specific processes
+///   (one call app) or one output device. Changing it mid-meeting rebuilds the tap in place.
+/// - Silence refresh: sustained digital silence on the system track (`DigitalSilenceMonitor`)
+///   rebuilds the tap in place, make-before-break: the new tap is running before the old one is
+///   stopped, so no audio is dropped (any overlap is trimmed by track placement).
+/// - Microphone mute: `setMicMuted(_:)` zeroes microphone samples from the mute instant on
+///   (sample-accurate, `MeetingMuteGate`) while the system track keeps recording and the
+///   timeline stays continuous.
+public actor MeetingCaptureEngine: MeetingCapturing, MeetingMicrophoneMuting {
+    private enum SystemRefresh: Equatable {
+        /// Default output changed: the old tap is dead; rebuild break-before-make.
+        case deviceChanged
+        /// Silence or scope change: rebuild make-before-break.
+        case inPlace
+
+        func merged(with other: SystemRefresh?) -> SystemRefresh {
+            (self == .deviceChanged || other == .deviceChanged) ? .deviceChanged : .inPlace
+        }
+    }
+
     private let clock: any HostClock
     private var continuation: AsyncStream<SourcedCaptureEvent>.Continuation?
     private var micHost: MicrophoneEngineHost?
@@ -23,15 +43,29 @@ public actor MeetingCaptureEngine: MeetingCapturing {
     /// start/stop discards the producer it built instead of storing it (Neon re-review #4).
     private var generation: UInt64 = 0
     private var systemRestartInFlight = false
-    private var systemRestartPending = false
+    private var pendingSystemRefresh: SystemRefresh?
     private let halQueue = DispatchQueue(label: "app.localvoice.capture.hal")
 
+    /// Scope of the system-audio tap (applies to the next tap built).
+    public private(set) var systemAudioScope: SystemAudioScope
+    public let silenceRefreshPolicy: DigitalSilenceMonitor.Policy
+    /// Microphone mute state, applied on the capture queue.
+    private let micMuteGate = MeetingMuteGate()
+    /// Number of in-place system tap refreshes in the current session (diagnostics/tests).
+    public private(set) var systemTapRefreshCount = 0
+
     public init() {
-        self.clock = SystemHostClock()
+        self.init(clock: SystemHostClock(), systemAudioScope: .everything)
     }
 
     public init(clock: any HostClock) {
+        self.init(clock: clock, systemAudioScope: .everything)
+    }
+
+    public init(clock: any HostClock = SystemHostClock(), systemAudioScope: SystemAudioScope, silenceRefresh: DigitalSilenceMonitor.Policy = DigitalSilenceMonitor.Policy()) {
         self.clock = clock
+        self.systemAudioScope = systemAudioScope
+        self.silenceRefreshPolicy = silenceRefresh
     }
 
     public func start(sources: Set<CaptureSourceID>) async throws -> AsyncStream<SourcedCaptureEvent> {
@@ -46,6 +80,8 @@ public actor MeetingCaptureEngine: MeetingCapturing {
             return stream
         }
         self.continuation = continuation
+        micMuteGate.reset() // every meeting starts unmuted
+        systemTapRefreshCount = 0
         // Every step re-checks `gen` after suspending: a stop() or newer start() that ran meanwhile
         // wins, and the producer built here is torn down instead of stored (Neon review 3, #1).
         if sources.contains(.microphone) {
@@ -63,6 +99,48 @@ public actor MeetingCaptureEngine: MeetingCapturing {
         await stopCurrent()
     }
 
+    // MARK: Microphone mute
+
+    /// Mutes or unmutes the microphone track now. While muted, microphone samples are replaced by
+    /// digital silence before any consumer; the system track keeps recording.
+    public func setMicMuted(_ muted: Bool) {
+        if micMuteGate.setMuted(muted, clock: clock) {
+            LVLog.capture.info("meeting microphone muted=\(muted, privacy: .public)")
+        }
+    }
+
+    /// Mutes or unmutes at an explicit host time (e.g. the key-down timestamp). Only samples not
+    /// yet emitted are affected.
+    public func setMicMuted(_ muted: Bool, at time: HostTime) {
+        if micMuteGate.setMuted(muted, at: time) {
+            LVLog.capture.info("meeting microphone muted=\(muted, privacy: .public)")
+        }
+    }
+
+    public var isMicMuted: Bool { micMuteGate.isMuted }
+
+    /// Mute ranges of the current meeting (an open mute is closed at now). Metadata only.
+    public func micMuteRanges() -> [MuteRange] {
+        micMuteGate.ranges(closingAt: clock.now())
+    }
+
+    // MARK: System audio scope / refresh
+
+    /// Changes the system-audio scope. While system audio is recording, the tap is rebuilt in
+    /// place with the new scope; if that fails the previous tap keeps running.
+    public func setSystemAudioScope(_ scope: SystemAudioScope) async {
+        guard scope != systemAudioScope else { return }
+        systemAudioScope = scope
+        guard systemTap != nil else { return }
+        await requestSystemRefresh(.inPlace)
+    }
+
+    /// Rebuilds the system tap in place (make-before-break) without dropping audio.
+    public func refreshSystemAudio() async {
+        guard systemTap != nil else { return }
+        await requestSystemRefresh(.inPlace)
+    }
+
     /// Tears down the current session. All shared state is detached synchronously before the
     /// first suspension, so a concurrent start() can never have its new producers or stream
     /// cleared by an older teardown that resumes later (Neon review 4, #1).
@@ -71,7 +149,7 @@ public actor MeetingCaptureEngine: MeetingCapturing {
         micObserver = nil
         micHost?.stop()
         micHost = nil
-        systemRestartPending = false
+        pendingSystemRefresh = nil
         if let outputListener { SystemAudioTap.removeDefaultOutputListener(outputListener) }
         outputListener = nil
         systemTap?.stop()
@@ -96,7 +174,7 @@ public actor MeetingCaptureEngine: MeetingCapturing {
             guard gen == generation else { return }
             let host = MicrophoneEngineHost()
             let ring = try host.start()
-            let pipeline = MeetingSourcePipeline(source: .microphone, continuation: continuation, clock: clock)
+            let pipeline = MeetingSourcePipeline(source: .microphone, continuation: continuation, clock: clock, muteGate: micMuteGate)
             await pipeline.attach(ring)
             guard gen == generation, micHost == nil else {
                 host.stop()
@@ -155,10 +233,18 @@ public actor MeetingCaptureEngine: MeetingCapturing {
     // MARK: System audio
 
     private func startSystemAudio(_ continuation: AsyncStream<SourcedCaptureEvent>.Continuation, generation gen: UInt64) async {
-        let tap = SystemAudioTap()
+        let scope = systemAudioScope
+        let tap = SystemAudioTap(scope: scope)
         do {
             let ring = try tap.start()
-            let pipeline = MeetingSourcePipeline(source: .systemAudio, continuation: continuation, clock: clock)
+            let pipeline = MeetingSourcePipeline(
+                source: .systemAudio, continuation: continuation, clock: clock,
+                silencePolicy: silenceRefreshPolicy,
+                onSustainedSilence: { [weak self] in
+                    guard let self else { return }
+                    Task { await self.sustainedSilenceDetected() }
+                }
+            )
             await pipeline.attach(ring)
             guard gen == generation, systemTap == nil else {
                 tap.stop()
@@ -168,10 +254,7 @@ public actor MeetingCaptureEngine: MeetingCapturing {
             }
             systemTap = tap
             systemPipeline = pipeline
-            outputListener = SystemAudioTap.addDefaultOutputListener(queue: halQueue) { [weak self] in
-                guard let self else { return }
-                Task { await self.restartSystemAudio() }
-            }
+            updateOutputListener(for: scope)
         } catch {
             tap.stop()
             guard gen == generation else { return }
@@ -180,23 +263,56 @@ public actor MeetingCaptureEngine: MeetingCapturing {
             LVLog.capture.error("system audio tap failed: \(String(describing: captureError), privacy: .public)")
         }
     }
+
+    /// Installs (or removes) the default-output listener to match the scope.
+    private func updateOutputListener(for scope: SystemAudioScope) {
+        if scope.followsDefaultOutput {
+            guard outputListener == nil else { return }
+            outputListener = SystemAudioTap.addDefaultOutputListener(queue: halQueue) { [weak self] in
+                guard let self else { return }
+                Task { await self.defaultOutputChanged() }
+            }
+        } else if let outputListener {
+            SystemAudioTap.removeDefaultOutputListener(outputListener)
+            self.outputListener = nil
+        }
+    }
 }
 
 extension MeetingCaptureEngine {
-    /// The default output device changed (e.g. headphones plugged in): rebuild the tap and its
-    /// aggregate device on the new device. The assembler records the host-time gap.
-    fileprivate func restartSystemAudio() async {
-        // Coalesce bursts of route-change notifications: one restart at a time, re-run once if
-        // more changes arrived meanwhile.
-        if systemRestartInFlight { systemRestartPending = true; return }
-        systemRestartInFlight = true
-        defer { systemRestartInFlight = false }
-        repeat {
-            systemRestartPending = false
-            await restartSystemAudioOnce()
-        } while systemRestartPending
+    fileprivate func defaultOutputChanged() async {
+        await requestSystemRefresh(.deviceChanged)
     }
 
+    fileprivate func sustainedSilenceDetected() async {
+        guard systemTap != nil else { return }
+        LVLog.capture.info("system audio digitally silent; refreshing tap in place")
+        await requestSystemRefresh(.inPlace)
+    }
+
+    /// Coalesces bursts of refresh requests (route changes, silence, scope changes): one rebuild
+    /// at a time, re-run once if more requests arrived meanwhile. A pending device change wins
+    /// over an in-place refresh.
+    private func requestSystemRefresh(_ kind: SystemRefresh) async {
+        if systemRestartInFlight {
+            pendingSystemRefresh = kind.merged(with: pendingSystemRefresh)
+            return
+        }
+        systemRestartInFlight = true
+        defer { systemRestartInFlight = false }
+        var next: SystemRefresh? = kind
+        while let current = next {
+            pendingSystemRefresh = nil
+            switch current {
+            case .deviceChanged: await restartSystemAudioOnce()
+            case .inPlace: await refreshSystemAudioInPlaceOnce()
+            }
+            next = pendingSystemRefresh
+        }
+    }
+
+    /// The default output device changed (e.g. headphones plugged in): rebuild the tap and its
+    /// aggregate device on the new device. The assembler records the host-time gap.
     private func restartSystemAudioOnce() async {
         guard let pipeline = systemPipeline, let old = systemTap else { return }
         LVLog.capture.info("default output device changed; restarting system audio tap")
@@ -204,7 +320,7 @@ extension MeetingCaptureEngine {
         systemTap = nil
         pipeline.emit(.deviceChanged)
         let gen = generation
-        let tap = SystemAudioTap()
+        let tap = SystemAudioTap(scope: systemAudioScope)
         do {
             let ring = try tap.start()
             await pipeline.attach(ring)
@@ -218,6 +334,30 @@ extension MeetingCaptureEngine {
             pipeline.emit(.failed((error as? CaptureError) ?? .tapCreationFailed(status: -1)))
         }
     }
+
+    /// Make-before-break rebuild: start the new tap, switch the pipeline to its ring (draining
+    /// the old ring first), then stop the old tap. The old tap keeps running if the new one fails.
+    private func refreshSystemAudioInPlaceOnce() async {
+        guard let pipeline = systemPipeline, let old = systemTap else { return }
+        let gen = generation
+        let scope = systemAudioScope
+        let tap = SystemAudioTap(scope: scope)
+        do {
+            let ring = try tap.start()
+            await pipeline.attach(ring)
+            guard gen == generation, systemPipeline === pipeline, systemTap === old else {
+                tap.stop() // stopped, restarted or rebuilt by a device change meanwhile
+                return
+            }
+            systemTap = tap
+            old.stop()
+            systemTapRefreshCount += 1
+            updateOutputListener(for: scope)
+        } catch {
+            tap.stop()
+            LVLog.capture.error("system audio in-place refresh failed; keeping the current tap")
+        }
+    }
 }
 
 /// Consumer for one meeting source: drains its ring every 10 ms on a private queue, resamples,
@@ -228,13 +368,27 @@ final class MeetingSourcePipeline: @unchecked Sendable {
     private let continuation: AsyncStream<SourcedCaptureEvent>.Continuation
     private let clock: any HostClock
     private let assembler = CanonicalStreamAssembler()
+    private let muteGate: MeetingMuteGate?
+    private var silenceMonitor: DigitalSilenceMonitor?
+    private let onSustainedSilence: (@Sendable () -> Void)?
     private var ring: StampedSampleRing?
     private var timer: (any DispatchSourceTimer)?
+    private var stopped = false
 
-    init(source: CaptureSourceID, continuation: AsyncStream<SourcedCaptureEvent>.Continuation, clock: any HostClock) {
+    init(
+        source: CaptureSourceID,
+        continuation: AsyncStream<SourcedCaptureEvent>.Continuation,
+        clock: any HostClock,
+        muteGate: MeetingMuteGate? = nil,
+        silencePolicy: DigitalSilenceMonitor.Policy = .disabled,
+        onSustainedSilence: (@Sendable () -> Void)? = nil
+    ) {
         self.source = source
         self.continuation = continuation
         self.clock = clock
+        self.muteGate = muteGate
+        self.silenceMonitor = silencePolicy.enabled && onSustainedSilence != nil ? DigitalSilenceMonitor(policy: silencePolicy) : nil
+        self.onSustainedSilence = onSustainedSilence
         self.queue = DispatchQueue(label: "app.localvoice.capture.meeting.\(source.rawValue)", qos: .userInitiated)
     }
 
@@ -247,9 +401,14 @@ final class MeetingSourcePipeline: @unchecked Sendable {
     }
 
     /// Switches to a new producer ring (after draining the old one) and starts draining.
+    /// A no-op after `stop()`, so a late restart can never revive a stopped pipeline's timer.
     func attach(_ newRing: StampedSampleRing) async {
         await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
             queue.async { [self] in
+                guard !self.stopped else {
+                    done.resume()
+                    return
+                }
                 self.drainOnQueue()
                 self.ring = newRing
                 if self.timer == nil {
@@ -277,6 +436,7 @@ final class MeetingSourcePipeline: @unchecked Sendable {
                 self.timer?.cancel()
                 self.timer = nil
                 self.ring = nil
+                self.stopped = true
                 done.resume()
             }
         }
@@ -297,7 +457,11 @@ final class MeetingSourcePipeline: @unchecked Sendable {
         for event in events {
             switch event {
             case .samples(let samples, let start, _):
-                emit(.audio(PCMChunk(samples: samples, start: start)))
+                let gated = muteGate?.apply(samples, start: start) ?? samples
+                emit(.audio(PCMChunk(samples: gated, start: start)))
+                if silenceMonitor?.observe(samples) == true {
+                    onSustainedSilence?()
+                }
             case .gap(let gap):
                 emit(.gap(gap))
             }
