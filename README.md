@@ -76,6 +76,18 @@ LV_ALLOW_CANDIDATE_ASSETS=1 open build/LocalVoice.app
 
 > **Note on signing:** Ad-hoc signatures change on every rebuild, causing macOS to re-prompt for Microphone, Accessibility, and System Audio Recording permissions. Create a self-signed code-signing certificate (e.g. `"Local Voice Verification"`) in Keychain Access and pass it to `Scripts/make-app.sh release "Local Voice Verification"`.
 
+### 4. Search meetings and history, or expose them to an MCP client
+
+`lvtool search` runs a stemmed, typo-tolerant, BM25-ranked search over meeting titles, notes, chapters, transcript segments and dictation history. `lvtool mcp` serves the same data read-only to an MCP client over **stdin/stdout only** (no sockets, no HTTP):
+
+```sh
+swift run lvtool search "kubernetes migration" --since 7d --limit 10
+swift run lvtool search budget --meeting <meeting-uuid> --json
+# MCP client config: { "command": "/path/to/lvtool", "args": ["mcp"] }
+```
+
+Tools: `list_meetings`, `search_transcripts`, `get_transcript`, `get_meeting_notes`, `get_chapters`; resources: `localvoice-meeting://<meeting_id>` (Markdown). Both commands read `~/Library/Application Support/LocalVoice` (override with `--root <dir>` or `LV_DATA_DIR`) and never write to it.
+
 ## Architecture & Package Layout
 
 Local Voice is structured as a single SwiftPM package ([`Package.swift`](Package.swift)) with strict module boundaries:
@@ -84,7 +96,7 @@ Local Voice is structured as a single SwiftPM package ([`Package.swift`](Package
 | --- | --- |
 | `LVCore` | Value types, cross-module protocols, typed errors |
 | `LVModelAssets` | Manifest validation, streaming SHA-256 verification, atomic local import |
-| `LVStorage` | `0700`/`0600` Application Support layout, atomic JSON (`F_FULLFSYNC`), CAF tracks, retention |
+| `LVStorage` | `0700`/`0600` Application Support layout, atomic JSON (`F_FULLFSYNC`), CAF tracks, retention, BM25 search index, history stats, transport-free MCP handler |
 | `LVDSP` | Accelerate log-mel frontend (Sortformer), RMS silence gate, pause finder |
 | `LVInference` | Single-owner scheduler actor with dedicated engine thread, priority preemption, cancellation |
 | `LVParakeet` | First-party TDT greedy decoder, vocabulary, window stitcher, Core ML ASR adapter |

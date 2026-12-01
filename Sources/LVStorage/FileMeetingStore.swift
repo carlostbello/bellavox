@@ -184,3 +184,47 @@ public actor FileMeetingStore: MeetingStoring {
         }
     }
 }
+
+// MARK: - Optional sidecars: notes and chapters
+
+extension FileMeetingStore {
+    /// Meeting notes (`notes.md`), or nil when none were written.
+    public func loadNotes(_ id: MeetingID) throws -> String? {
+        let url = paths.notesFile(id)
+        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
+        guard let text = String(data: try AtomicFile.read(url), encoding: .utf8) else {
+            throw StorageError.corrupt("notes not UTF-8")
+        }
+        return text
+    }
+
+    /// Writes (or, for nil / blank text, removes) the meeting notes.
+    public func saveNotes(_ notes: String?, for id: MeetingID) throws {
+        guard FileManager.default.fileExists(atPath: paths.meetingHeaderFile(id).path) else {
+            throw StorageError.notFound("meeting")
+        }
+        let url = paths.notesFile(id)
+        guard let notes, !notes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            if FileManager.default.fileExists(atPath: url.path) {
+                do { try FileManager.default.removeItem(at: url) } catch { throw StorageError.ioFailure("delete notes failed") }
+            }
+            return
+        }
+        try AtomicFile.write(Data(notes.utf8), to: url)
+    }
+
+    /// Chapters (`chapters.json`) ordered by start, or empty when none were written.
+    public func loadChapters(_ id: MeetingID) throws -> [MeetingChapter] {
+        let url = paths.chaptersFile(id)
+        guard FileManager.default.fileExists(atPath: url.path) else { return [] }
+        return try AtomicFile.readVersioned([MeetingChapter].self, schemaVersion: MeetingChapter.schemaVersion, from: url)
+            .sorted { $0.start < $1.start }
+    }
+
+    public func saveChapters(_ chapters: [MeetingChapter], for id: MeetingID) throws {
+        guard FileManager.default.fileExists(atPath: paths.meetingHeaderFile(id).path) else {
+            throw StorageError.notFound("meeting")
+        }
+        try AtomicFile.writeVersioned(chapters, schemaVersion: MeetingChapter.schemaVersion, to: paths.chaptersFile(id))
+    }
+}

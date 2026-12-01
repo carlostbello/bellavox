@@ -30,7 +30,10 @@ public struct DictationEntry: Sendable, Codable, Equatable, Identifiable {
     public let cleanupApplied: Bool
     public let outcome: String
     public let durationSeconds: Double
-    public init(id: UUID = UUID(), createdAt: Date = Date(), rawText: String, finalText: String, cleanupApplied: Bool, outcome: String, durationSeconds: Double) {
+    /// Bundle identifier of the app the dictation targeted, when known. Optional and absent in
+    /// entries written before it existed (decodes as nil), so the history schema is unchanged.
+    public let targetBundleID: String?
+    public init(id: UUID = UUID(), createdAt: Date = Date(), rawText: String, finalText: String, cleanupApplied: Bool, outcome: String, durationSeconds: Double, targetBundleID: String? = nil) {
         self.id = id
         self.createdAt = createdAt
         self.rawText = rawText
@@ -38,6 +41,7 @@ public struct DictationEntry: Sendable, Codable, Equatable, Identifiable {
         self.cleanupApplied = cleanupApplied
         self.outcome = outcome
         self.durationSeconds = durationSeconds
+        self.targetBundleID = targetBundleID
     }
 }
 
@@ -53,8 +57,17 @@ public protocol HistoryStoring: Sendable {
     func last() async throws -> DictationEntry?
     func recent(limit: Int) async throws -> [DictationEntry]
     func delete(_ id: UUID) async throws
+    /// Deletes every entry whose id is in `ids` (unknown ids are ignored).
+    func delete(ids: Set<UUID>) async throws
     func purge(olderThan: Date) async throws
     func deleteAll() async throws
+}
+
+extension HistoryStoring {
+    /// Default: one `delete(_:)` per id. Stores should override with a single write.
+    public func delete(ids: Set<UUID>) async throws {
+        for id in ids { try await delete(id) }
+    }
 }
 
 // MARK: - Meetings

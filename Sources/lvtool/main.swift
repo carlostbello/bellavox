@@ -18,10 +18,13 @@ commands:
   transcribe    <audio> [options]      (see `lvtool transcribe --help`)
   diarize       <audio> [options]      (see `lvtool diarize --help`)
   bench         [options]              (see `lvtool bench --help`)
+  search        <query> [options]      (see `lvtool search --help`)
+  mcp           [--root <dir>]         read-only MCP server on stdin/stdout (see `lvtool mcp --help`)
 
 environment:
   LV_MODELS_DIR  model root searched first (then ~/Library/Application Support/LocalVoice/Models)
   LV_MANIFEST    manifest path when --manifest is not given (default ./Support/ModelManifest.json)
+  LV_DATA_DIR    data root for search / mcp (default ~/Library/Application Support/LocalVoice)
 
 exit codes: 0 pass, 2 assertion failed, 3 model missing, 4 hash/size mismatch,
             5 unexpected file, 6 model failed to load, 64 usage
@@ -40,6 +43,10 @@ case "bench":
     exitStatus = await BenchCommand.run(subcommandArguments)
 case "diarize":
     exitStatus = await DiarizeCommand.run(subcommandArguments)
+case "search":
+    exitStatus = await SearchCommand.run(subcommandArguments)
+case "mcp":
+    exitStatus = await MCPCommand.run(subcommandArguments)
 case "help", "-h", "--help":
     print(usageText)
     exitStatus = 0

@@ -399,7 +399,7 @@ public actor DictationCoordinator {
 
         let duration = span.duration
         guard isCurrent(job) else {
-            await record(job: job, sequence: sequence, raw: result.text, finalText: deterministic, cleanupApplied: false, outcome: DictationOutcomeCode.superseded, duration: duration)
+            await record(job: job, sequence: sequence, raw: result.text, finalText: deterministic, cleanupApplied: false, outcome: DictationOutcomeCode.superseded, duration: duration, targetBundleID: target?.bundleID)
             return
         }
 
@@ -417,13 +417,13 @@ public actor DictationCoordinator {
         }
         guard !tombstones.contains(job) else { return }
         guard isCurrent(job) else {
-            await record(job: job, sequence: sequence, raw: result.text, finalText: finalText, cleanupApplied: cleanupApplied, outcome: DictationOutcomeCode.superseded, duration: duration)
+            await record(job: job, sequence: sequence, raw: result.text, finalText: finalText, cleanupApplied: cleanupApplied, outcome: DictationOutcomeCode.superseded, duration: duration, targetBundleID: target?.bundleID)
             return
         }
 
         // 5. Guarded delivery.
         guard let target else {
-            await record(job: job, sequence: sequence, raw: result.text, finalText: finalText, cleanupApplied: cleanupApplied, outcome: DictationOutcomeCode.held(.targetGone), duration: duration)
+            await record(job: job, sequence: sequence, raw: result.text, finalText: finalText, cleanupApplied: cleanupApplied, outcome: DictationOutcomeCode.held(.targetGone), duration: duration, targetBundleID: target?.bundleID)
             if isCurrent(job) { setState(.held(.targetGone), transient: configuration.heldStateDuration) }
             return
         }
@@ -435,26 +435,26 @@ public actor DictationCoordinator {
 
         switch outcome {
         case .pasted:
-            await record(job: job, sequence: sequence, raw: result.text, finalText: finalText, cleanupApplied: cleanupApplied, outcome: DictationOutcomeCode.pasted, duration: duration)
+            await record(job: job, sequence: sequence, raw: result.text, finalText: finalText, cleanupApplied: cleanupApplied, outcome: DictationOutcomeCode.pasted, duration: duration, targetBundleID: target.bundleID)
             if isCurrent(job) { setState(.idle) }
         case .held(let reason):
-            await record(job: job, sequence: sequence, raw: result.text, finalText: finalText, cleanupApplied: cleanupApplied, outcome: DictationOutcomeCode.held(reason), duration: duration)
+            await record(job: job, sequence: sequence, raw: result.text, finalText: finalText, cleanupApplied: cleanupApplied, outcome: DictationOutcomeCode.held(reason), duration: duration, targetBundleID: target.bundleID)
             if isCurrent(job) { setState(.held(reason), transient: configuration.heldStateDuration) }
         case .cancelled:
             if tombstones.contains(job) { return }
             // Superseded between the fence checks: keep for Paste Last, never paste.
-            await record(job: job, sequence: sequence, raw: result.text, finalText: finalText, cleanupApplied: cleanupApplied, outcome: DictationOutcomeCode.superseded, duration: duration)
+            await record(job: job, sequence: sequence, raw: result.text, finalText: finalText, cleanupApplied: cleanupApplied, outcome: DictationOutcomeCode.superseded, duration: duration, targetBundleID: target.bundleID)
         }
         LVLog.app.info("dictation done job=\(job.description, privacy: .public)")
     }
 
-    private func record(job: JobID, sequence: Int, raw: String, finalText: String, cleanupApplied: Bool, outcome: String, duration: Double) async {
+    private func record(job: JobID, sequence: Int, raw: String, finalText: String, cleanupApplied: Bool, outcome: String, duration: Double, targetBundleID: String?) async {
         // Only the newest job's result is offered by Paste Last.
         if sequence > lastResultSequence {
             lastResultSequence = sequence
             lastResult = DictationResultRecord(job: job, rawText: raw, finalText: finalText, cleanupApplied: cleanupApplied, outcome: outcome)
         }
-        let entry = DictationEntry(rawText: raw, finalText: finalText, cleanupApplied: cleanupApplied, outcome: outcome, durationSeconds: duration)
+        let entry = DictationEntry(rawText: raw, finalText: finalText, cleanupApplied: cleanupApplied, outcome: outcome, durationSeconds: duration, targetBundleID: targetBundleID)
         do {
             try await history.append(entry)
         } catch {

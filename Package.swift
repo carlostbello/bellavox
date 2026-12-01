@@ -55,7 +55,7 @@ let package = Package(
             name: "lvtool",
             dependencies: [
                 "LVCore", "LVModelAssets", "LVDSP", "LVInference", "LVParakeet", "LVDiarization",
-                "LVText", "LVCapture",
+                "LVText", "LVCapture", "LVStorage", "LVMeetings",
             ],
             swiftSettings: strict
         ),
