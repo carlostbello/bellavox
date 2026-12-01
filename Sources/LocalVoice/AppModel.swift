@@ -72,8 +72,6 @@ final class AppModel {
     var readyTranscripts: Set<MeetingID> = []
     /// A meeting the Meetings window should select when it next appears.
     var meetingsSelectionRequest: MeetingID?
-    /// Calendar authorization (read without prompting; Settings offers the request).
-    var calendarAccess: CalendarAccess = .notDetermined
     /// Audio/video files being imported as meetings.
     var importingMeetingFiles = 0
     /// Index over dictation history (BM25, stemmed, typo-tolerant); rebuilt when history reloads.
