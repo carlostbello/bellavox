@@ -190,16 +190,16 @@ import Testing
     }
 
     @Test func micMuteSilencesSamplesWhileTimelineContinues() async {
-        let (stream, continuation) = AsyncStream<SourcedCaptureEvent>.makeStream()
+        let (stream, sink) = MeetingEventSink.make()
         let gate = MeetingMuteGate()
-        let pipeline = MeetingSourcePipeline(source: .microphone, continuation: continuation, clock: ManualClock(start: origin), muteGate: gate)
+        let pipeline = MeetingSourcePipeline(source: .microphone, sink: sink, clock: ManualClock(start: origin), muteGate: gate)
         let ring = StampedSampleRing(sampleCapacity: 16_384, blockCapacity: 64)
         push(ring, value: 0.5, blocks: 20, from: origin) // 200 ms
         gate.setMuted(true, at: origin.adding(seconds: 0.050))
         gate.setMuted(false, at: origin.adding(seconds: 0.120))
         await pipeline.attach(ring)
         await pipeline.stop()
-        continuation.finish()
+        sink.finish()
         let samples = await collect(stream)
         #expect(samples.count == 3_200)
         #expect(samples[0..<800].allSatisfy { $0 == 0.5 })
@@ -208,10 +208,10 @@ import Testing
     }
 
     @Test func sustainedSilenceInvokesRefreshHandler() async {
-        let (stream, continuation) = AsyncStream<SourcedCaptureEvent>.makeStream()
+        let (stream, sink) = MeetingEventSink.make()
         let calls = Mutex(0)
         let pipeline = MeetingSourcePipeline(
-            source: .systemAudio, continuation: continuation, clock: ManualClock(start: origin),
+            source: .systemAudio, sink: sink, clock: ManualClock(start: origin),
             silencePolicy: .init(silenceSeconds: 0.1, maxIntervalSeconds: 10),
             onSustainedSilence: { calls.withLock { $0 += 1 } }
         )
@@ -219,7 +219,7 @@ import Testing
         push(ring, value: 0, blocks: 30, from: origin) // 300 ms of zeros: fires at 0.1 s and 0.3 s
         await pipeline.attach(ring)
         await pipeline.stop()
-        continuation.finish()
+        sink.finish()
         let samples = await collect(stream)
         #expect(samples.count == 4_800)
         let count = calls.withLock { $0 }
@@ -227,14 +227,14 @@ import Testing
     }
 
     @Test func attachAfterStopIsInert() async {
-        let (stream, continuation) = AsyncStream<SourcedCaptureEvent>.makeStream()
-        let pipeline = MeetingSourcePipeline(source: .systemAudio, continuation: continuation, clock: ManualClock(start: origin))
+        let (stream, sink) = MeetingEventSink.make()
+        let pipeline = MeetingSourcePipeline(source: .systemAudio, sink: sink, clock: ManualClock(start: origin))
         await pipeline.stop()
         let ring = StampedSampleRing(sampleCapacity: 4_096, blockCapacity: 8)
         push(ring, value: 0.3, blocks: 2, from: origin)
         await pipeline.attach(ring) // a late restart must not revive the drain timer
         try? await Task.sleep(for: .milliseconds(40))
-        continuation.finish()
+        sink.finish()
         #expect(await collect(stream).isEmpty)
     }
 }

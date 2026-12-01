@@ -50,4 +50,11 @@ public protocol InferenceScheduling: Sendable {
     func prewarm(_ kinds: Set<ModelKind>) async
     func statusUpdates() -> AsyncStream<SchedulerStatus>
     func shutdown() async
+    /// Releases the diarizer engine if it is resident and idle; the next diarization reloads it.
+    func unloadDiarizer() async
+}
+
+extension InferenceScheduling {
+    /// Default: nothing to release (test doubles and schedulers without a resident diarizer).
+    public func unloadDiarizer() async {}
 }

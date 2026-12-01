@@ -3,6 +3,7 @@ import AudioToolbox
 import CoreAudio
 import Foundation
 import LVCore
+import Synchronization
 
 /// `kAudioObjectUnknown` as an `AudioObjectID`.
 let unknownAudioObject = AudioObjectID(kAudioObjectUnknown)
@@ -161,8 +162,17 @@ public struct DigitalSilenceMonitor: Sendable, Equatable {
 /// scoped by `SystemAudioScope` (default: global, excluding this process), wrapped in a private
 /// aggregate device whose IOProc block copies into a `StampedSampleRing`.
 ///
-/// Teardown (IOProc, aggregate device, tap) happens in `stop()` and again in `deinit`, so a
-/// private HAL device is never orphaned. Owned by one actor; not thread-safe.
+/// Teardown (IOProc, aggregate device, tap, sample-rate listeners) happens in `stop()` and again
+/// in `deinit`, so a private HAL device or listener is never orphaned. Owned by one actor; not
+/// thread-safe.
+///
+/// Sample-rate changes: once running, the tap listens for `kAudioDevicePropertyNominalSampleRate`
+/// on its clock device (the tapped output device) and on its aggregate. A Bluetooth headset that
+/// drops from A2DP (44.1/48 kHz) to HFP (16/24 kHz) when a call opens its mic changes the rate of
+/// the *same* device, which the default-output listener never sees; the IOProc would keep
+/// stamping blocks with the stale rate and skew every timestamp. `onSampleRateChange` fires (on
+/// `listenerQueue`, with this tap's `id`) when a rate differs from the one captured at start, so
+/// the owner can rebuild the tap.
 ///
 /// COMPILER/RUNTIME CONFIRMATION NEEDED (no build was run):
 /// - `CATapDescription(stereoGlobalTapButExcludeProcesses:)` is assumed to take `[AudioObjectID]`
@@ -176,10 +186,19 @@ final class SystemAudioTap {
     private var aggregateID = unknownAudioObject
     private var procID: AudioDeviceIOProcID?
     private var running = false
+    private var rateListeners: [SampleRateListenerToken] = []
     let scope: SystemAudioScope
+    /// Identity passed to `onSampleRateChange`, so a late callback from a replaced tap is ignored.
+    let id = UUID()
+    private let listenerQueue: DispatchQueue
+    private let onSampleRateChange: (@Sendable (UUID) -> Void)?
 
-    init(scope: SystemAudioScope = .everything) {
+    static let defaultListenerQueue = DispatchQueue(label: "app.localvoice.capture.tap-listeners")
+
+    init(scope: SystemAudioScope = .everything, listenerQueue: DispatchQueue = SystemAudioTap.defaultListenerQueue, onSampleRateChange: (@Sendable (UUID) -> Void)? = nil) {
         self.scope = scope
+        self.listenerQueue = listenerQueue
+        self.onSampleRateChange = onSampleRateChange
     }
 
     deinit {
@@ -218,6 +237,21 @@ final class SystemAudioTap {
         if status != noErr {
             // Surfaces a block-identity mismatch (leaked listener) during runner verification.
             LVLog.capture.error("default output listener removal failed status=\(status, privacy: .public)")
+        }
+    }
+
+    static func addSampleRateListener(_ token: SampleRateListenerToken) -> Bool {
+        var address = globalAddress(kAudioDevicePropertyNominalSampleRate)
+        return AudioObjectAddPropertyListenerBlock(token.device, &address, token.queue, token.block) == noErr
+    }
+
+    static func removeSampleRateListener(_ token: SampleRateListenerToken) {
+        token.invalidate()
+        var address = globalAddress(kAudioDevicePropertyNominalSampleRate)
+        let status = AudioObjectRemovePropertyListenerBlock(token.device, &address, token.queue, token.block)
+        // The aggregate may already be destroyed (its listeners go with it); anything else leaks.
+        if status != noErr, status != kAudioHardwareBadObjectError {
+            LVLog.capture.error("sample-rate listener removal failed status=\(status, privacy: .public)")
         }
     }
 
@@ -298,11 +332,40 @@ final class SystemAudioTap {
         status = AudioDeviceStart(newAggregate, newProc)
         guard status == noErr else { throw CaptureError.tapCreationFailed(status: status) }
         running = true
+        installRateListeners(aggregate: newAggregate, aggregateRate: ioRate, clockDeviceUID: plan.clockDeviceUID)
         LVLog.capture.info("system audio tap started rate=\(ioRate, privacy: .public) channels=\(format.mChannelsPerFrame, privacy: .public) scope=\(Self.scopeKind(self.scope), privacy: .public)")
         return ring
     }
 
+    /// Listens for nominal-rate changes on the clock device and the aggregate. Best effort: a
+    /// listener that cannot be installed is logged and the tap still runs.
+    private func installRateListeners(aggregate: AudioObjectID, aggregateRate: Double, clockDeviceUID: String?) {
+        guard let onSampleRateChange else { return }
+        let tapID = id
+        var targets: [(AudioObjectID, Double)] = [(aggregate, aggregateRate)]
+        if let uid = clockDeviceUID, let device = Self.deviceID(forUID: uid), let rate = Self.nominalSampleRate(device) {
+            targets.append((device, rate))
+        }
+        for (device, rate) in targets {
+            let token = SampleRateListenerToken(device: device, initialRate: rate, queue: listenerQueue) {
+                onSampleRateChange(tapID)
+            }
+            if Self.addSampleRateListener(token) {
+                rateListeners.append(token)
+            } else {
+                LVLog.capture.error("system audio sample-rate listener could not be installed")
+            }
+        }
+    }
+
+    private func removeRateListeners() {
+        for token in rateListeners { Self.removeSampleRateListener(token) }
+        rateListeners.removeAll()
+    }
+
     private func teardown() {
+        // Listeners first: a rate change caused by our own teardown must not trigger a restart.
+        removeRateListeners()
         if let procID, aggregateID != unknownAudioObject {
             if running { _ = AudioDeviceStop(aggregateID, procID) }
             _ = AudioDeviceDestroyIOProcID(aggregateID, procID)
@@ -369,6 +432,25 @@ final class SystemAudioTap {
         return rate
     }
 
+    /// The device object for a device UID, if one is present.
+    static func deviceID(forUID uid: String) -> AudioObjectID? {
+        var address = globalAddress(kAudioHardwarePropertyTranslateUIDToDevice)
+        var cfUID: CFString = uid as CFString
+        var device = unknownAudioObject
+        var size = UInt32(MemoryLayout<AudioObjectID>.size)
+        let status = withUnsafeMutablePointer(to: &cfUID) { uidPtr in
+            withUnsafeMutablePointer(to: &device) { devPtr in
+                AudioObjectGetPropertyData(
+                    AudioObjectID(kAudioObjectSystemObject), &address,
+                    UInt32(MemoryLayout<CFString>.size), UnsafeRawPointer(uidPtr),
+                    &size, UnsafeMutableRawPointer(devPtr)
+                )
+            }
+        }
+        guard status == noErr, device != unknownAudioObject else { return nil }
+        return device
+    }
+
     static func tapFormat(_ tap: AudioObjectID) throws -> AudioStreamBasicDescription {
         var address = globalAddress(kAudioTapPropertyFormat)
         var format = AudioStreamBasicDescription()
@@ -413,6 +495,60 @@ final class DefaultOutputListenerToken: @unchecked Sendable {
         self.queue = queue
         self.block = { _, _ in handler() }
     }
+}
+
+/// One nominal-sample-rate listener on one device. Like `DefaultOutputListenerToken`, it holds
+/// the single block object used for both add and remove. The block re-reads the rate and fires
+/// only on a real change from `initialRate` (HAL also notifies on no-op writes), at most once per
+/// token: the owner rebuilds the tap, which installs fresh tokens at the new rate.
+final class SampleRateListenerToken: @unchecked Sendable {
+    let device: AudioObjectID
+    let initialRate: Double
+    let queue: DispatchQueue
+    let block: @convention(block) (UInt32, UnsafePointer<AudioObjectPropertyAddress>) -> Void
+    private let state: SampleRateChangeLatch
+
+    init(device: AudioObjectID, initialRate: Double, queue: DispatchQueue, handler: @escaping @Sendable () -> Void) {
+        self.device = device
+        self.initialRate = initialRate
+        self.queue = queue
+        let latch = SampleRateChangeLatch(initialRate: initialRate)
+        self.state = latch
+        self.block = { _, _ in
+            if latch.observe(SystemAudioTap.nominalSampleRate(device)) { handler() }
+        }
+    }
+
+    /// Stops any further firing (an already-queued notification becomes a no-op).
+    func invalidate() { state.invalidate() }
+}
+
+/// Decides whether a nominal-rate notification is a real change worth a tap rebuild. Fires at
+/// most once, never after `invalidate()`. Thread-safe; pure apart from its latch, so unit-tested.
+final class SampleRateChangeLatch: Sendable {
+    /// Rates closer than this are the same rate (HAL reports exact values; this absorbs float noise).
+    static let tolerance = 0.5
+    let initialRate: Double
+    private let fired = Mutex<Bool>(false)
+
+    init(initialRate: Double) { self.initialRate = initialRate }
+
+    static func isChange(from initial: Double, to current: Double?) -> Bool {
+        guard let current, current.isFinite, current > 0 else { return false }
+        return abs(current - initial) > tolerance
+    }
+
+    /// True exactly once: the first time `current` differs from the initial rate.
+    func observe(_ current: Double?) -> Bool {
+        guard Self.isChange(from: initialRate, to: current) else { return false }
+        return fired.withLock { done in
+            if done { return false }
+            done = true
+            return true
+        }
+    }
+
+    func invalidate() { fired.withLock { $0 = true } }
 }
 
 /// Builds the IOProc block in a nonisolated context (see `MicrophoneTapFactory`).

@@ -27,8 +27,15 @@ public enum MeetingFinalizeError: Error, Sendable, Equatable {
 /// Post-call pipeline: per track, diarize and transcribe the whole track at meeting priority,
 /// align words to speakers, build segments, merge sources, then publish atomically.
 ///
-/// - Speaker labels are never faked: if the diarizer is not provisioned, finalize throws
-///   `ModelError.notProvisioned` and publishes nothing. Raw tracks are never touched.
+/// - Speaker labels are never faked, but a missing diarizer does not cost the user their
+///   transcript: if diarization reports `ModelError.notProvisioned` (absent or unverifiable
+///   speaker model), finalize logs a warning, still transcribes every track with ASR, attributes
+///   every word as `Attribution.unknown(source)` and publishes with `diarizerModel: nil`. Any
+///   other diarizer error still fails the run. Raw tracks are never touched.
+/// - Memory: only one track is decoded at a time, and only for the stages that need it whole
+///   (diarization, echo energies, ASR unit planning). The full buffer is released before ASR,
+///   which reads each ≤ 30 s unit back through `MeetingStoring.readTrack(_:source:frames:)`, so
+///   the long transcription stage holds one unit instead of the whole track.
 /// - Cancellation (task cancellation or `cancel(job)`) throws before `publishDerived`, so the
 ///   previously published derived run stays current.
 /// - Scheduler fairness (plan §3 invariant 3): each track is transcribed as a series of bounded
@@ -89,40 +96,34 @@ public struct MeetingFinalizer: Sendable {
         let echoEnabled = echoSuppression.enabled && sources.contains(.microphone) && sources.contains(.systemAudio)
         var energies: [CaptureSourceID: EchoFrameEnergies] = [:]
 
+        // Set once diarization reports the speaker model missing; later tracks skip it.
+        var diarizerMissing = false
+
         for (index, source) in sources.enumerated() {
             try Task.checkCancellation()
             let base = Double(index) / count
             let share = 1.0 / count
             progress(FinalizeProgress(stage: .reading, source: source, fraction: base))
 
-            let samples = try await store.readTrack(id, source: source)
-            if samples.isEmpty { continue }
-            if echoEnabled {
-                energies[source] = EchoFrameEnergies.compute(samples: samples, sampleRate: CanonicalAudio.sampleRate, parameters: echoSuppression.parameters)
-            }
             let gaps = header.gaps[source] ?? []
-            let span = AudioSpan(samples: samples, start: header.origin, gaps: gaps)
-
-            // Diarize first: a missing diarizer fails fast, before any long ASR work.
-            try Task.checkCancellation()
-            progress(FinalizeProgress(stage: .diarizing, source: source, fraction: base))
-            let diarization: DiarizationResult
-            do {
-                diarization = try await scheduler.diarize(span, job: job, options: DiarizationOptions(), progress: { p in
-                    progress(FinalizeProgress(stage: .diarizing, source: source, fraction: base + share * 0.4 * min(max(p, 0), 1)))
-                })
-            } catch let error as ModelError {
-                throw Self.diarizerFailure(error)
-            }
+            // Whole-track stages run in a helper so the decoded track is released on return.
+            guard let prepared = try await prepareTrack(
+                id, source: source, origin: header.origin, gaps: gaps, job: job,
+                runDiarizer: !diarizerMissing, echoParameters: echoEnabled ? echoSuppression.parameters : nil,
+                progress: { p in progress(FinalizeProgress(stage: .diarizing, source: source, fraction: base + share * 0.4 * p)) }
+            ) else { continue }
+            if let energy = prepared.energies { energies[source] = energy }
+            if prepared.diarizerMissing { diarizerMissing = true }
 
             try Task.checkCancellation()
             progress(FinalizeProgress(stage: .transcribing, source: source, fraction: base + share * 0.4))
             var words: [TimedWord] = []
-            let units = ASRUnitPlanner.units(samples: samples)
+            let units = prepared.units
             for (unitIndex, unit) in units.enumerated() {
                 try Task.checkCancellation()
                 let offset = Double(unit.lowerBound) / CanonicalAudio.sampleRate
-                let unitSpan = AudioSpan(samples: Array(samples[unit]), start: header.origin.adding(seconds: offset))
+                let unitSamples = try await store.readTrack(id, source: source, frames: unit)
+                let unitSpan = AudioSpan(samples: unitSamples, start: header.origin.adding(seconds: offset))
                 let asr = try await scheduler.transcribe(unitSpan, job: job, priority: .meeting, options: ASROptions(allowLongForm: true))
                 words += asr.words.map {
                     TimedWord(text: $0.text, start: $0.start + offset, end: $0.end + offset, confidence: $0.confidence)
@@ -133,12 +134,17 @@ public struct MeetingFinalizer: Sendable {
 
             try Task.checkCancellation()
             progress(FinalizeProgress(stage: .aligning, source: source, fraction: base + share * 0.9))
-            let attributions = attribute(words, diarization, source)
+            let attributions: [Attribution]
+            if let diarization = prepared.diarization {
+                attributions = attribute(words, diarization, source)
+                if diarization.saturated { saturated.append(source) }
+            } else {
+                attributions = words.map { _ in .unknown(source) }
+            }
             let gapRanges = gaps.map {
                 TimeRange(start: $0.start.seconds(since: header.origin), end: $0.end.seconds(since: header.origin))
             }
             segments += SegmentBuilder.build(words: words, attributions: attributions, source: source, gaps: gapRanges, options: segmentation)
-            if diarization.saturated { saturated.append(source) }
         }
 
         try Task.checkCancellation()
@@ -154,7 +160,8 @@ public struct MeetingFinalizer: Sendable {
         try Task.checkCancellation()
         let transcript = DerivedTranscript(
             asrModel: asrModel,
-            diarizerModel: diarizerModel,
+            // Only claim a diarizer when every track was actually diarized.
+            diarizerModel: diarizerMissing ? nil : diarizerModel,
             segments: SegmentBuilder.merge(segments),
             saturatedSources: saturated
         )
@@ -163,6 +170,53 @@ public struct MeetingFinalizer: Sendable {
         progress(FinalizeProgress(stage: .done, source: nil, fraction: 1))
         LVLog.meetings.info("finalize done job=\(job.description, privacy: .public) segments=\(transcript.segments.count, privacy: .public)")
         return transcript
+    }
+
+    /// Output of the whole-track stages; holds no samples.
+    struct PreparedTrack {
+        /// Nil when the diarizer is missing (words become `.unknown(source)`).
+        let diarization: DiarizationResult?
+        let diarizerMissing: Bool
+        let units: [Range<Int>]
+        let energies: EchoFrameEnergies?
+    }
+
+    /// Reads one whole track and runs every stage that needs it at once: echo frame energies,
+    /// diarization (first, so a broken diarizer fails before any long ASR work) and ASR unit
+    /// planning. Returns nil for an empty track. The decoded samples die with this frame.
+    private func prepareTrack(
+        _ id: MeetingID,
+        source: CaptureSourceID,
+        origin: HostTime,
+        gaps: [TimelineGap],
+        job: JobID,
+        runDiarizer: Bool,
+        echoParameters: EchoBleedClassifier.Parameters?,
+        progress: @escaping @Sendable (Double) -> Void
+    ) async throws -> PreparedTrack? {
+        let samples = try await store.readTrack(id, source: source)
+        if samples.isEmpty { return nil }
+        let energies = echoParameters.map {
+            EchoFrameEnergies.compute(samples: samples, sampleRate: CanonicalAudio.sampleRate, parameters: $0)
+        }
+
+        var diarization: DiarizationResult?
+        var missing = !runDiarizer
+        if runDiarizer {
+            try Task.checkCancellation()
+            progress(0)
+            do {
+                diarization = try await scheduler.diarize(AudioSpan(samples: samples, start: origin, gaps: gaps), job: job, options: DiarizationOptions(), progress: { p in
+                    progress(min(max(p, 0), 1))
+                })
+            } catch let error as ModelError {
+                let failure = Self.diarizerFailure(error)
+                guard case .notProvisioned = failure else { throw failure }
+                LVLog.meetings.warning("finalize: diarizer not provisioned; transcribing without speaker labels")
+                missing = true
+            }
+        }
+        return PreparedTrack(diarization: diarization, diarizerMissing: missing, units: ASRUnitPlanner.units(samples: samples), energies: energies)
     }
 
     /// A diarizer that is absent or fails verification is reported as not provisioned.

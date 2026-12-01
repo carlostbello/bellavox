@@ -107,7 +107,7 @@ private struct ModelRow: View {
                     .font(.callout)
                     .foregroundStyle(status == .ready ? Color.green : Color.orange)
                 if kind == .diarizer && status != .ready {
-                    Text("Without it, meetings are recorded but cannot be finalized with speaker labels.")
+                    Text("Without it, meeting transcripts are produced without speaker labels.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }

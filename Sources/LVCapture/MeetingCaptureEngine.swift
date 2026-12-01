@@ -19,9 +19,16 @@ import LVCore
 /// - Microphone mute: `setMicMuted(_:)` zeroes microphone samples from the mute instant on
 ///   (sample-accurate, `MeetingMuteGate`) while the system track keeps recording and the
 ///   timeline stays continuous.
+/// - Bounded stream: events are buffered up to `eventBufferCapacity` (`MeetingEventSink`). A
+///   consumer that falls behind (slow disk) loses the newest audio, which is reported per source
+///   as an explicit `TimelineGap(reason: .overflow)` instead of growing memory without bound.
+/// - Sample-rate changes: the tap listens for nominal-rate changes on its clock device (e.g. a
+///   Bluetooth headset switching A2DP -> HFP mid-call) and is rebuilt break-before-make, so
+///   blocks are never stamped with a stale rate.
 public actor MeetingCaptureEngine: MeetingCapturing, MeetingMicrophoneMuting {
     private enum SystemRefresh: Equatable {
-        /// Default output changed: the old tap is dead; rebuild break-before-make.
+        /// Default output changed (or its nominal sample rate did): the old tap is dead or
+        /// mis-stamped; rebuild break-before-make.
         case deviceChanged
         /// Silence or scope change: rebuild make-before-break.
         case inPlace
@@ -32,7 +39,10 @@ public actor MeetingCaptureEngine: MeetingCapturing, MeetingMicrophoneMuting {
     }
 
     private let clock: any HostClock
-    private var continuation: AsyncStream<SourcedCaptureEvent>.Continuation?
+    private var sink: MeetingEventSink?
+    /// Maximum buffered capture events before overflow gaps are recorded.
+    public nonisolated let eventBufferCapacity: Int
+    public static let defaultEventBufferCapacity = MeetingEventSink.defaultCapacity
     private var micHost: MicrophoneEngineHost?
     private var micPipeline: MeetingSourcePipeline?
     private var micObserver: (any NSObjectProtocol)?
@@ -62,10 +72,16 @@ public actor MeetingCaptureEngine: MeetingCapturing, MeetingMicrophoneMuting {
         self.init(clock: clock, systemAudioScope: .everything)
     }
 
-    public init(clock: any HostClock = SystemHostClock(), systemAudioScope: SystemAudioScope, silenceRefresh: DigitalSilenceMonitor.Policy = DigitalSilenceMonitor.Policy()) {
+    public init(
+        clock: any HostClock = SystemHostClock(),
+        systemAudioScope: SystemAudioScope,
+        silenceRefresh: DigitalSilenceMonitor.Policy = DigitalSilenceMonitor.Policy(),
+        eventBufferCapacity: Int = MeetingCaptureEngine.defaultEventBufferCapacity
+    ) {
         self.clock = clock
         self.systemAudioScope = systemAudioScope
         self.silenceRefreshPolicy = silenceRefresh
+        self.eventBufferCapacity = max(1, eventBufferCapacity)
     }
 
     public func start(sources: Set<CaptureSourceID>) async throws -> AsyncStream<SourcedCaptureEvent> {
@@ -74,23 +90,23 @@ public actor MeetingCaptureEngine: MeetingCapturing, MeetingMicrophoneMuting {
         generation &+= 1
         let gen = generation
         await stopCurrent()
-        let (stream, continuation) = AsyncStream<SourcedCaptureEvent>.makeStream(bufferingPolicy: .unbounded)
+        let (stream, sink) = MeetingEventSink.make(capacity: eventBufferCapacity)
         guard gen == generation else {
-            continuation.finish()
+            sink.finish()
             return stream
         }
-        self.continuation = continuation
+        self.sink = sink
         micMuteGate.reset() // every meeting starts unmuted
         systemTapRefreshCount = 0
         // Every step re-checks `gen` after suspending: a stop() or newer start() that ran meanwhile
         // wins, and the producer built here is torn down instead of stored (Neon review 3, #1).
         if sources.contains(.microphone) {
-            await startMicrophone(continuation, generation: gen)
+            await startMicrophone(sink, generation: gen)
         }
         if sources.contains(.systemAudio), gen == generation {
-            await startSystemAudio(continuation, generation: gen)
+            await startSystemAudio(sink, generation: gen)
         }
-        if gen != generation { continuation.finish() }
+        if gen != generation { sink.finish() }
         return stream
     }
 
@@ -118,6 +134,12 @@ public actor MeetingCaptureEngine: MeetingCapturing, MeetingMicrophoneMuting {
     }
 
     public var isMicMuted: Bool { micMuteGate.isMuted }
+
+    /// Capture events dropped for `source` in the current meeting because the consumer fell
+    /// behind (each run of drops is reported on the stream as an `.overflow` gap).
+    public func droppedEventCount(for source: CaptureSourceID) -> Int {
+        sink?.droppedCount(for: source) ?? 0
+    }
 
     /// Mute ranges of the current meeting (an open mute is closed at now). Metadata only.
     public func micMuteRanges() -> [MuteRange] {
@@ -156,29 +178,29 @@ public actor MeetingCaptureEngine: MeetingCapturing, MeetingMicrophoneMuting {
         systemTap = nil
         let oldMic = micPipeline
         let oldSystem = systemPipeline
-        let oldContinuation = continuation
+        let oldSink = sink
         micPipeline = nil
         systemPipeline = nil
-        continuation = nil
+        sink = nil
         // Producers are stopped; drain and flush what is left, then finish the old stream.
         if let oldMic { await oldMic.stop() }
         if let oldSystem { await oldSystem.stop() }
-        oldContinuation?.finish()
+        oldSink?.finish()
     }
 
     // MARK: Microphone
 
-    private func startMicrophone(_ continuation: AsyncStream<SourcedCaptureEvent>.Continuation, generation gen: UInt64) async {
+    private func startMicrophone(_ sink: MeetingEventSink, generation gen: UInt64) async {
         do {
             try await MicrophoneEngineHost.ensureMicrophonePermission()
             guard gen == generation else { return }
             let host = MicrophoneEngineHost()
             let ring = try host.start()
-            let pipeline = MeetingSourcePipeline(source: .microphone, continuation: continuation, clock: clock, muteGate: micMuteGate)
+            let pipeline = MeetingSourcePipeline(source: .microphone, sink: sink, clock: clock, muteGate: micMuteGate)
             await pipeline.attach(ring)
             guard gen == generation, micHost == nil else {
                 host.stop()
-                continuation.finish()      // superseded: no buffered events after stop()
+                sink.finish()      // superseded: no buffered events after stop()
                 await pipeline.stop()
                 return
             }
@@ -189,7 +211,7 @@ public actor MeetingCaptureEngine: MeetingCapturing, MeetingMicrophoneMuting {
         } catch {
             guard gen == generation else { return }
             let captureError = (error as? CaptureError) ?? .engineStartFailed(status: -1)
-            continuation.yield(SourcedCaptureEvent(source: .microphone, event: .failed(captureError)))
+            sink.yield(SourcedCaptureEvent(source: .microphone, event: .failed(captureError)))
             LVLog.capture.error("meeting microphone failed: \(String(describing: captureError), privacy: .public)")
         }
     }
@@ -232,13 +254,22 @@ public actor MeetingCaptureEngine: MeetingCapturing, MeetingMicrophoneMuting {
 
     // MARK: System audio
 
-    private func startSystemAudio(_ continuation: AsyncStream<SourcedCaptureEvent>.Continuation, generation gen: UInt64) async {
+    /// A tap for `scope` whose nominal-sample-rate listener restarts system audio when it fires
+    /// for the tap that is still current.
+    private func makeSystemTap(scope: SystemAudioScope) -> SystemAudioTap {
+        SystemAudioTap(scope: scope, listenerQueue: halQueue) { [weak self] tapID in
+            guard let self else { return }
+            Task { await self.systemSampleRateChanged(tapID: tapID) }
+        }
+    }
+
+    private func startSystemAudio(_ sink: MeetingEventSink, generation gen: UInt64) async {
         let scope = systemAudioScope
-        let tap = SystemAudioTap(scope: scope)
+        let tap = makeSystemTap(scope: scope)
         do {
             let ring = try tap.start()
             let pipeline = MeetingSourcePipeline(
-                source: .systemAudio, continuation: continuation, clock: clock,
+                source: .systemAudio, sink: sink, clock: clock,
                 silencePolicy: silenceRefreshPolicy,
                 onSustainedSilence: { [weak self] in
                     guard let self else { return }
@@ -248,7 +279,7 @@ public actor MeetingCaptureEngine: MeetingCapturing, MeetingMicrophoneMuting {
             await pipeline.attach(ring)
             guard gen == generation, systemTap == nil else {
                 tap.stop()
-                continuation.finish()
+                sink.finish()
                 await pipeline.stop()
                 return
             }
@@ -259,7 +290,7 @@ public actor MeetingCaptureEngine: MeetingCapturing, MeetingMicrophoneMuting {
             tap.stop()
             guard gen == generation else { return }
             let captureError = (error as? CaptureError) ?? .tapCreationFailed(status: -1)
-            continuation.yield(SourcedCaptureEvent(source: .systemAudio, event: .failed(captureError)))
+            sink.yield(SourcedCaptureEvent(source: .systemAudio, event: .failed(captureError)))
             LVLog.capture.error("system audio tap failed: \(String(describing: captureError), privacy: .public)")
         }
     }
@@ -281,6 +312,15 @@ public actor MeetingCaptureEngine: MeetingCapturing, MeetingMicrophoneMuting {
 
 extension MeetingCaptureEngine {
     fileprivate func defaultOutputChanged() async {
+        await requestSystemRefresh(.deviceChanged)
+    }
+
+    /// The tapped device's nominal sample rate changed (e.g. Bluetooth A2DP -> HFP when a call
+    /// opens the headset mic). The running IOProc stamps blocks with the old rate, so rebuild
+    /// break-before-make; the assembler records the host-time gap. Ignored for a stale tap.
+    fileprivate func systemSampleRateChanged(tapID: UUID) async {
+        guard let current = systemTap, current.id == tapID else { return }
+        LVLog.capture.info("system audio device sample rate changed; restarting tap")
         await requestSystemRefresh(.deviceChanged)
     }
 
@@ -315,12 +355,12 @@ extension MeetingCaptureEngine {
     /// aggregate device on the new device. The assembler records the host-time gap.
     private func restartSystemAudioOnce() async {
         guard let pipeline = systemPipeline, let old = systemTap else { return }
-        LVLog.capture.info("default output device changed; restarting system audio tap")
+        LVLog.capture.info("system audio device changed; restarting system audio tap")
         old.stop()
         systemTap = nil
         pipeline.emit(.deviceChanged)
         let gen = generation
-        let tap = SystemAudioTap(scope: systemAudioScope)
+        let tap = makeSystemTap(scope: systemAudioScope)
         do {
             let ring = try tap.start()
             await pipeline.attach(ring)
@@ -341,7 +381,7 @@ extension MeetingCaptureEngine {
         guard let pipeline = systemPipeline, let old = systemTap else { return }
         let gen = generation
         let scope = systemAudioScope
-        let tap = SystemAudioTap(scope: scope)
+        let tap = makeSystemTap(scope: scope)
         do {
             let ring = try tap.start()
             await pipeline.attach(ring)
@@ -361,11 +401,11 @@ extension MeetingCaptureEngine {
 }
 
 /// Consumer for one meeting source: drains its ring every 10 ms on a private queue, resamples,
-/// and yields events. Mutable state is confined to `queue`.
+/// and yields events into the bounded `MeetingEventSink`. Mutable state is confined to `queue`.
 final class MeetingSourcePipeline: @unchecked Sendable {
     let source: CaptureSourceID
     private let queue: DispatchQueue
-    private let continuation: AsyncStream<SourcedCaptureEvent>.Continuation
+    private let sink: MeetingEventSink
     private let clock: any HostClock
     private let assembler = CanonicalStreamAssembler()
     private let muteGate: MeetingMuteGate?
@@ -377,14 +417,14 @@ final class MeetingSourcePipeline: @unchecked Sendable {
 
     init(
         source: CaptureSourceID,
-        continuation: AsyncStream<SourcedCaptureEvent>.Continuation,
+        sink: MeetingEventSink,
         clock: any HostClock,
         muteGate: MeetingMuteGate? = nil,
         silencePolicy: DigitalSilenceMonitor.Policy = .disabled,
         onSustainedSilence: (@Sendable () -> Void)? = nil
     ) {
         self.source = source
-        self.continuation = continuation
+        self.sink = sink
         self.clock = clock
         self.muteGate = muteGate
         self.silenceMonitor = silencePolicy.enabled && onSustainedSilence != nil ? DigitalSilenceMonitor(policy: silencePolicy) : nil
@@ -397,7 +437,7 @@ final class MeetingSourcePipeline: @unchecked Sendable {
     }
 
     func emit(_ event: CaptureEvent) {
-        continuation.yield(SourcedCaptureEvent(source: source, event: event))
+        sink.yield(SourcedCaptureEvent(source: source, event: event))
     }
 
     /// Switches to a new producer ring (after draining the old one) and starts draining.

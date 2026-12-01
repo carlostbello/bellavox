@@ -332,6 +332,9 @@ public protocol MeetingStoring: Sendable {
     func trackWriter(_ id: MeetingID, source: CaptureSourceID, origin: HostTime) async throws -> any TrackWriting
     /// Reads a track as canonical samples (for finalize and playback).
     func readTrack(_ id: MeetingID, source: CaptureSourceID) async throws -> [Float]
+    /// Reads `frames` of a track (clamped to its length) without decoding the rest, so long
+    /// meetings can be processed in bounded windows.
+    func readTrack(_ id: MeetingID, source: CaptureSourceID, frames: Range<Int>) async throws -> [Float]
     /// Writes derived output to a new run directory then atomically switches `current`.
     func publishDerived(_ transcript: DerivedTranscript, for id: MeetingID) async throws
     func loadDocument(_ id: MeetingID) async throws -> MeetingDocument
@@ -339,4 +342,15 @@ public protocol MeetingStoring: Sendable {
     func list() async throws -> [MeetingHeader]
     func delete(_ id: MeetingID) async throws
     func purge(olderThan: Date) async throws
+}
+
+extension MeetingStoring {
+    /// Default: decode the whole track and slice. Stores backed by files override this with a
+    /// windowed read.
+    public func readTrack(_ id: MeetingID, source: CaptureSourceID, frames: Range<Int>) async throws -> [Float] {
+        let all = try await readTrack(id, source: source)
+        let lower = min(max(0, frames.lowerBound), all.count)
+        let upper = min(max(lower, frames.upperBound), all.count)
+        return Array(all[lower..<upper])
+    }
 }

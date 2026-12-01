@@ -79,12 +79,40 @@ import Testing
         #expect(transcript.saturatedSources == [.microphone, .systemAudio])
     }
 
-    @Test func diarizerMissingPublishesNothing() async throws {
+    @Test func diarizerMissingFallsBackToUnattributedTranscript() async throws {
+        let store = MemoryMeetingStore()
+        let header = MeetingFixtures.header(sources: [.microphone, .systemAudio])
+        let samples = Signals.sine(frequency: 220, seconds: 2)
+        await store.seed(header: header, tracks: [.microphone: samples, .systemAudio: samples])
+        let scheduler = MissingDiarizerScheduler()
+        let finalizer = MeetingFinalizer(
+            scheduler: scheduler, store: store, asrModel: MeetingFixtures.asrModel,
+            diarizerModel: MeetingFixtures.diarizerModel, attribute: MeetingFixtures.splitAttributor,
+            echoSuppression: .disabled
+        )
+
+        let transcript = try await finalizer.finalize(header.id)
+        // ASR still ran for every track and the transcript was published.
+        #expect(await scheduler.transcribeCalls == 2)
+        #expect(await store.publishCount == 1)
+        #expect(await store.derived[header.id] == transcript)
+        #expect(transcript.segments.map(\.text) == ["hello", "hello"])
+        #expect(Set(transcript.segments.map(\.attribution)) == [.unknown(.microphone), .unknown(.systemAudio)])
+        // Never claim a diarizer that did not run; no speaker slots, so no saturation.
+        #expect(transcript.diarizerModel == nil)
+        #expect(transcript.asrModel == MeetingFixtures.asrModel)
+        #expect(transcript.saturatedSources.isEmpty)
+        // Known missing after the first track: not retried for the second.
+        #expect(await scheduler.diarizeCalls == 1)
+        #expect(await store.tracks[header.id]?[.microphone]?.count == samples.count)
+    }
+
+    @Test func otherDiarizerFailuresStillFailTheRun() async throws {
         let store = MemoryMeetingStore()
         let header = MeetingFixtures.header(sources: [.microphone])
-        let samples = Signals.sine(frequency: 220, seconds: 2)
-        await store.seed(header: header, tracks: [.microphone: samples])
-        let scheduler = MissingDiarizerScheduler()
+        await store.seed(header: header, tracks: [.microphone: Signals.sine(frequency: 220, seconds: 2)])
+        let failure = ModelError.loadFailed(component: "sortformer-v2", reason: "engine load error")
+        let scheduler = MissingDiarizerScheduler(diarizerError: failure)
         let finalizer = MeetingFinalizer(scheduler: scheduler, store: store, attribute: MeetingFixtures.splitAttributor)
 
         var thrown: ModelError?
@@ -93,11 +121,27 @@ import Testing
         } catch let error as ModelError {
             thrown = error
         }
-        #expect(thrown == .notProvisioned(component: "sortformer-v2"))
+        #expect(thrown == failure)
         #expect(await store.publishCount == 0)
-        #expect(await store.derived[header.id] == nil)
-        #expect(await scheduler.transcribeCalls == 0)
-        #expect(await store.tracks[header.id]?[.microphone]?.count == samples.count)
+        #expect(await scheduler.transcribeCalls == 0) // fails fast, before any ASR
+    }
+
+    @Test func asrReadsBoundedWindowsInsteadOfHoldingTheTrack() async throws {
+        let store = MemoryMeetingStore()
+        let header = MeetingFixtures.header(sources: [.microphone])
+        let samples = Signals.sine(frequency: 220, seconds: 70) // > 2 ASR units
+        await store.seed(header: header, tracks: [.microphone: samples])
+        let scheduler = FakeScheduler(asrResult: ASRResult(text: "", words: [MeetingFixtures.word("hi", 0, 0.2)], meanConfidence: 0.9))
+        let finalizer = MeetingFinalizer(scheduler: scheduler, store: store, attribute: MeetingFixtures.splitAttributor)
+
+        try await finalizer.finalize(header.id)
+        let ranges = await store.rangedReads
+        #expect(await store.fullReads == 1)               // one whole read, for diarization/planning
+        #expect(ranges == ASRUnitPlanner.units(samples: samples))
+        #expect(ranges.count >= 3)
+        #expect(ranges.allSatisfy { $0.count <= 30 * CanonicalAudio.sampleRateInt })
+        let transcribed = await scheduler.transcribed.map(\.1.samples.count)
+        #expect(transcribed == ranges.map(\.count))
     }
 
     @Test func cancellationKeepsPreviousDerived() async throws {
