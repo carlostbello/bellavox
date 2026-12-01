@@ -88,7 +88,15 @@ public struct MeetingHeader: Sendable, Codable, Equatable {
     public var sources: [CaptureSourceID]
     public var gaps: [CaptureSourceID: [TimelineGap]]
     public var endedAt: Date?
-    public init(id: MeetingID = MeetingID(), title: String, createdAt: Date = Date(), origin: HostTime, sources: [CaptureSourceID], gaps: [CaptureSourceID: [TimelineGap]] = [:], endedAt: Date? = nil) {
+    // Meeting intelligence (added after schema v1). Optional so headers written before these
+    // fields existed still decode (synthesized `Decodable` uses `decodeIfPresent` for optionals).
+    /// Calendar event the meeting was started from or matched to.
+    public var calendar: MeetingCalendarContext?
+    /// Generated title + summary; provisional during recording, final after finalize.
+    public var notes: MeetingNotes?
+    /// Live chapters, ordered by start time.
+    public var chapters: [MeetingChapter]?
+    public init(id: MeetingID = MeetingID(), title: String, createdAt: Date = Date(), origin: HostTime, sources: [CaptureSourceID], gaps: [CaptureSourceID: [TimelineGap]] = [:], endedAt: Date? = nil, calendar: MeetingCalendarContext? = nil, notes: MeetingNotes? = nil, chapters: [MeetingChapter]? = nil) {
         self.id = id
         self.title = title
         self.createdAt = createdAt
@@ -96,6 +104,9 @@ public struct MeetingHeader: Sendable, Codable, Equatable {
         self.sources = sources
         self.gaps = gaps
         self.endedAt = endedAt
+        self.calendar = calendar
+        self.notes = notes
+        self.chapters = chapters
     }
 }
 
