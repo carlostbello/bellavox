@@ -43,6 +43,12 @@ public struct FoundationModelsCleaner: TextCleaning {
         return await client.availability()
     }
 
+    /// On-device model availability regardless of the user toggle (for setup UI that shows
+    /// whether turning cleanup on would work).
+    public func modelAvailability() async -> CleanupAvailability {
+        await client.availability()
+    }
+
     public func clean(_ text: String, context: RuleContext, deadline: ContinuousClock.Instant) async -> CleanupOutcome {
         let outcome = await cleanUnlogged(text, context: context, deadline: deadline)
         switch outcome {

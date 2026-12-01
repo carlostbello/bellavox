@@ -17,6 +17,9 @@ public struct AppSettings: Sendable, Codable, Equatable {
     public var hideOverlaysFromScreenSharing: Bool
     /// Offer to record when a call app starts using the microphone.
     public var offerToRecordCalls: Bool
+    /// The first-launch setup assistant was finished (or skipped). Absent in older files (false),
+    /// so the assistant appears once after upgrading.
+    public var onboardingCompleted: Bool
 
     public var dictationStyle: DictationStyle {
         get { output.defaultStyle }
@@ -44,7 +47,8 @@ public struct AppSettings: Sendable, Codable, Equatable {
         removeFillerWords: Bool? = nil,
         spokenFormatting: Bool? = nil,
         hideOverlaysFromScreenSharing: Bool = true,
-        offerToRecordCalls: Bool = true
+        offerToRecordCalls: Bool = true,
+        onboardingCompleted: Bool = false
     ) {
         self.hotkey = hotkey
         self.appleIntelligenceCleanup = appleIntelligenceCleanup
@@ -60,13 +64,14 @@ public struct AppSettings: Sendable, Codable, Equatable {
         self.output = resolvedOutput
         self.hideOverlaysFromScreenSharing = hideOverlaysFromScreenSharing
         self.offerToRecordCalls = offerToRecordCalls
+        self.onboardingCompleted = onboardingCompleted
     }
 
     private enum CodingKeys: String, CodingKey {
         case hotkey, appleIntelligenceCleanup, retainDictationAudio, historyRetentionDays, meetingRetentionDays
         case pasteSettleMilliseconds, restoreClipboard, output
         case dictationStyle, removeFillerWords, spokenFormatting
-        case hideOverlaysFromScreenSharing, offerToRecordCalls
+        case hideOverlaysFromScreenSharing, offerToRecordCalls, onboardingCompleted
     }
 
     public func encode(to encoder: any Encoder) throws {
@@ -81,6 +86,7 @@ public struct AppSettings: Sendable, Codable, Equatable {
         try c.encode(output, forKey: .output)
         try c.encode(hideOverlaysFromScreenSharing, forKey: .hideOverlaysFromScreenSharing)
         try c.encode(offerToRecordCalls, forKey: .offerToRecordCalls)
+        try c.encode(onboardingCompleted, forKey: .onboardingCompleted)
     }
 
     /// Tolerant decoding: a key missing from an older settings file takes its default, so adding
@@ -110,6 +116,7 @@ public struct AppSettings: Sendable, Codable, Equatable {
         output = decodedOutput
         hideOverlaysFromScreenSharing = try c.decodeIfPresent(Bool.self, forKey: .hideOverlaysFromScreenSharing) ?? d.hideOverlaysFromScreenSharing
         offerToRecordCalls = try c.decodeIfPresent(Bool.self, forKey: .offerToRecordCalls) ?? d.offerToRecordCalls
+        onboardingCompleted = (try? c.decodeIfPresent(Bool.self, forKey: .onboardingCompleted)) ?? d.onboardingCompleted
     }
 }
 

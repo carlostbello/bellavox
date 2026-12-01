@@ -52,6 +52,10 @@ final class AppServices {
     let permissions: any PermissionChecking
     let rules: any TextRuleApplying
     let cleaner: any TextCleaning
+    /// Concrete cleaner, for the toggle-independent availability shown during setup.
+    let foundationCleaner: FoundationModelsCleaner
+    /// Optional calendar access (meeting titles and attendees). Prompts only from `requestAccess()`.
+    let calendar: any CalendarEventProviding
     let coordinator: DictationCoordinator
     let meetingSession: MeetingSession
     let finalizer: MeetingFinalizer
@@ -105,6 +109,8 @@ final class AppServices {
         self.permissions = SystemPermissions()
         self.rules = rules
         self.cleaner = cleaner
+        self.foundationCleaner = cleaner
+        self.calendar = EventKitCalendarProvider()
 
         let assetsForStatus = assets
         self.coordinator = DictationCoordinator(
@@ -134,6 +140,17 @@ final class AppServices {
 
     func status(_ kind: ModelKind) -> ModelAssetStatus {
         assets?.quickStatus(kind) ?? .notProvisioned
+    }
+
+    /// True when the bundled manifest is a candidate (pre-approval) asset set.
+    var modelsAreCandidate: Bool {
+        manifest?.approvalStatus == ModelAssetStore.candidateStatus
+    }
+
+    /// Loads the ASR engines ahead of the first dictation so it does not pay the cold Core ML
+    /// loads. Failures surface on the next real request.
+    func prewarmASR() async {
+        await scheduler.prewarm([.asr])
     }
 
     /// Pushes settings to services that hold a settings snapshot.

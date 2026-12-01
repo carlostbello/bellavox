@@ -124,6 +124,19 @@ struct ContractTypeTests {
         #expect(settings.dictationStyle == .polished)
         #expect(settings.removeFillerWords && settings.spokenFormatting)
         #expect(settings.hideOverlaysFromScreenSharing && settings.offerToRecordCalls)
+        #expect(!settings.onboardingCompleted)
+    }
+
+    @Test func onboardingCompletedRoundTripsAndToleratesBadValues() throws {
+        #expect(!AppSettings().onboardingCompleted)
+        var settings = AppSettings()
+        settings.onboardingCompleted = true
+        let back = try JSONDecoder().decode(AppSettings.self, from: JSONEncoder().encode(settings))
+        #expect(back.onboardingCompleted)
+        #expect(back == settings)
+        let wrongType = try JSONDecoder().decode(AppSettings.self, from: Data(#"{"onboardingCompleted":"yes","restoreClipboard":false}"#.utf8))
+        #expect(!wrongType.onboardingCompleted)
+        #expect(!wrongType.restoreClipboard)
     }
 
     @Test func settingsRoundTripAndUnknownStyleFallsBack() throws {

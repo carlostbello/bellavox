@@ -27,6 +27,15 @@ final class WindowManager: NSObject, NSWindowDelegate {
         window.makeKeyAndOrderFront(nil)
     }
 
+    func isOpen(id: String) -> Bool {
+        windows[id] != nil
+    }
+
+    /// Closes a managed window (the delegate then forgets it and restores accessory mode).
+    func close(id: String) {
+        windows[id]?.close()
+    }
+
     func windowWillClose(_ notification: Notification) {
         guard let window = notification.object as? NSWindow else { return }
         if let key = windows.first(where: { $0.value === window })?.key {

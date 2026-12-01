@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import LVCore
 import SwiftUI
@@ -8,6 +9,15 @@ struct SettingsView: View {
 
     var body: some View {
         Form {
+            Section {
+                LabeledContent {
+                    Button("Run Setup Assistant…") { model.openOnboarding() }
+                } label: {
+                    Text("Setup assistant")
+                    Text("Permissions, speech models and defaults.")
+                }
+            }
+
             Section("Hotkey") {
                 Picker("Trigger key", selection: $model.settings.hotkey.trigger) {
                     ForEach(HotkeyConfiguration.Trigger.allCases, id: \.self) { trigger in
@@ -110,9 +120,44 @@ struct SettingsView: View {
                         }
                     }
                 }
-                Button("Add Word") {
-                    model.dictionary.append(DictionaryEntry(heard: "", replacement: ""))
+                HStack {
+                    Button("Add Word") {
+                        model.dictionary.append(DictionaryEntry(heard: "", replacement: ""))
+                    }
+                    Spacer()
+                    Button("Import CSV…") { model.importVocabularyCSV() }
+                    Button("Export CSV…") { model.exportVocabularyCSV() }
+                        .disabled(model.dictionary.isEmpty)
                 }
+                if let message = model.vocabularyMessage {
+                    Text(message).font(.caption).foregroundStyle(.secondary)
+                }
+            }
+
+            Section("Per-app rules") {
+                Text("Override the dictation style for one app or website, add a signature line, or skip Apple Intelligence cleanup there. The first enabled rule that matches the target wins.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                ForEach($model.settings.output.appRules) { $rule in
+                    AppRuleEditor(rule: $rule) {
+                        model.settings.output.appRules.removeAll { $0.id == rule.id }
+                    }
+                }
+                Menu("Add Rule") {
+                    Button("Custom Rule") {
+                        model.settings.output.appRules.append(AppOutputRule(name: "New rule"))
+                    }
+                    let apps = Self.runningApps()
+                    if !apps.isEmpty {
+                        Divider()
+                        ForEach(apps, id: \.bundleID) { app in
+                            Button(app.name) {
+                                model.settings.output.appRules.append(AppOutputRule(name: app.name, bundleIdentifier: app.bundleID))
+                            }
+                        }
+                    }
+                }
+                .fixedSize()
             }
 
             Section("History") {
@@ -144,6 +189,19 @@ struct SettingsView: View {
         }
     }
 
+    /// Regular (Dock) apps currently running, for quick per-app rules. Local Voice itself excluded.
+    static func runningApps() -> [(name: String, bundleID: String)] {
+        let own = Bundle.main.bundleIdentifier
+        var seen = Set<String>()
+        return NSWorkspace.shared.runningApplications
+            .filter { $0.activationPolicy == .regular }
+            .compactMap { app -> (name: String, bundleID: String)? in
+                guard let id = app.bundleIdentifier, id != own, seen.insert(id).inserted else { return nil }
+                return (app.localizedName ?? id, id)
+            }
+            .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+    }
+
     static func styleName(_ style: DictationStyle) -> String {
         switch style {
         case .polished: return "Polished"
@@ -169,5 +227,74 @@ struct SettingsView: View {
         case .function: return "Fn"
         case .leftControlOption: return "Left Control + Option"
         }
+    }
+}
+
+/// One `AppOutputRule` in Settings › Per-app rules.
+private struct AppRuleEditor: View {
+    @Binding var rule: AppOutputRule
+    let onRemove: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Toggle("Enabled", isOn: $rule.isEnabled)
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                TextField("Name", text: $rule.name, prompt: Text("Rule name"))
+                    .labelsHidden()
+                    .font(.headline)
+                Button(action: onRemove) {
+                    Image(systemName: "minus.circle")
+                }
+                .buttonStyle(.borderless)
+                .accessibilityLabel("Remove rule")
+            }
+            Grid(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 6) {
+                GridRow {
+                    Text("App bundle ID").font(.caption).foregroundStyle(.secondary)
+                    TextField("App bundle ID", text: Self.optional($rule.bundleIdentifier), prompt: Text("e.g. com.tinyspeck.slackmacgap"))
+                        .labelsHidden()
+                }
+                GridRow {
+                    Text("Website contains").font(.caption).foregroundStyle(.secondary)
+                    TextField("Website contains", text: Self.optional($rule.domainContains), prompt: Text("e.g. mail.google.com"))
+                        .labelsHidden()
+                }
+                GridRow {
+                    Text("Style").font(.caption).foregroundStyle(.secondary)
+                    Picker("Style", selection: $rule.style) {
+                        Text("Default").tag(DictationStyle?.none)
+                        ForEach(DictationStyle.allCases, id: \.self) { style in
+                            Text(SettingsView.styleName(style)).tag(DictationStyle?.some(style))
+                        }
+                    }
+                    .labelsHidden()
+                    .fixedSize()
+                }
+                GridRow {
+                    Text("Signature line").font(.caption).foregroundStyle(.secondary)
+                    TextField("Signature line", text: Self.optional($rule.signatureLine), prompt: Text("Optional, added after the dictation"))
+                        .labelsHidden()
+                }
+            }
+            Toggle("Never use Apple Intelligence cleanup here", isOn: $rule.skipAICleanup)
+            if !rule.replacements.isEmpty {
+                Text("\(rule.replacements.count) rule-specific replacement(s)")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .opacity(rule.isEnabled ? 1 : 0.6)
+        .padding(.vertical, 4)
+    }
+
+    /// Edits an optional string as plain text; blank stores nil.
+    static func optional(_ binding: Binding<String?>) -> Binding<String> {
+        Binding(
+            get: { binding.wrappedValue ?? "" },
+            set: { binding.wrappedValue = $0.trimmingCharacters(in: .whitespaces).isEmpty ? nil : $0 }
+        )
     }
 }

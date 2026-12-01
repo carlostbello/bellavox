@@ -1,10 +1,13 @@
 import os
 import AppKit
 import Foundation
+import LVCapture
 import LVCore
 import LVDictation
 import LVMeetings
+import LVText
 import Observation
+import UniformTypeIdentifiers
 
 /// Finalize progress for one meeting, as shown in the Meetings window.
 struct FinalizeUIState: Equatable {
@@ -38,10 +41,14 @@ final class AppModel {
     var hasLastResult = false
     var microphonePermission: PermissionState = .unknown
     var accessibilityPermission: PermissionState = .unknown
+    /// Optional calendar access for meeting titles and attendees.
+    var calendarAccess: CalendarAccess = .notDetermined
     var asrStatus: ModelAssetStatus = .notProvisioned
     var diarizerStatus: ModelAssetStatus = .notProvisioned
     var hotkeyActive = false
     var cleanupAvailability: CleanupAvailability = .disabledByUser
+    /// On-device model availability independent of the cleanup toggle (shown during setup).
+    var appleIntelligenceAvailability: CleanupAvailability = .unavailable(reason: "checking")
     var settings = AppSettings()
     var dictionary: [DictionaryEntry] = []
     var history: [DictationEntry] = []
@@ -49,6 +56,7 @@ final class AppModel {
     var meetingsRevision = 0
     var lastMeetingMessage: String?
     var importMessage: String?
+    var vocabularyMessage: String?
     var importing: Set<ModelKind> = []
 
     /// Wall-clock start of the current meeting recording (for the live elapsed timer).
@@ -69,6 +77,8 @@ final class AppModel {
     @ObservationIgnored private var finalizeTasks: [MeetingID: Task<Void, Never>] = [:]
     @ObservationIgnored private var editors: [MeetingID: MeetingEditor] = [:]
     @ObservationIgnored private var permissionPoll: Task<Void, Never>?
+    /// Level and elapsed-timer poll; runs only while a meeting is recording or stopping.
+    @ObservationIgnored private var meetingPoll: Task<Void, Never>?
     @ObservationIgnored private var dictionarySave: Task<Void, Never>?
     @ObservationIgnored private var settingsLoaded = false
 
@@ -87,29 +97,16 @@ final class AppModel {
 
         Task {
             for await state in await services.coordinator.stateUpdates() {
+                let previous = self.dictationState
                 self.dictationState = state
                 self.hud?.update(state)
                 self.hasLastResult = await self.services.coordinator.hasRecoverableResult()
-                if case .held = state { await self.reloadHistory() }
+                if Self.shouldReloadHistory(after: previous, now: state) { await self.reloadHistory() }
             }
         }
         Task {
             for await state in await services.meetingSession.stateUpdates() {
                 self.meetingStateChanged(state)
-            }
-        }
-        Task {
-            // Level poll: makes a silently-denied system audio tap visible (plan §8.1 #10) and
-            // drives the capsule's level bars and the elapsed timers.
-            while !Task.isCancelled {
-                try? await Task.sleep(for: .milliseconds(200))
-                if self.meetingState.isRecording {
-                    self.meetingLevels = await self.services.meetingSession.sourceLevels()
-                }
-                if let started = self.meetingStartedAt {
-                    let elapsed = Date().timeIntervalSince(started).rounded(.down)
-                    if elapsed != self.meetingElapsed { self.meetingElapsed = elapsed }
-                }
             }
         }
         Task {
@@ -126,10 +123,55 @@ final class AppModel {
             await refreshPermissions()
             await startHotkeysIfPossible()
             await runRetention()
-            if microphonePermission != .granted || accessibilityPermission != .granted || asrStatus != .ready {
+            if !settings.onboardingCompleted {
                 openOnboarding()
             }
+            prewarmIfReady()
         }
+    }
+
+    /// A finished dictation lands in history when it is pasted (`.idle` after a busy state) or
+    /// held for Paste Last, so an open History window updates live.
+    static func shouldReloadHistory(after previous: DictationState, now state: DictationState) -> Bool {
+        switch state {
+        case .held: return true
+        case .idle: return previous != .idle
+        default: return false
+        }
+    }
+
+    /// Loads the speech model in the background once it is verified, so the first dictation
+    /// does not pay the cold Core ML loads.
+    func prewarmIfReady() {
+        guard asrStatus == .ready else { return }
+        let services = self.services
+        Task { await services.prewarmASR() }
+    }
+
+    // MARK: - Meeting poll
+
+    /// Level poll: makes a silently-denied system audio tap visible (plan §8.1 #10) and drives the
+    /// capsule's level bars and the elapsed timers. Started on recording, cancelled on idle.
+    private func startMeetingPoll() {
+        guard meetingPoll == nil else { return }
+        meetingPoll = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(200))
+                guard let self, !Task.isCancelled else { return }
+                if self.meetingState.isRecording {
+                    self.meetingLevels = await self.services.meetingSession.sourceLevels()
+                }
+                if let started = self.meetingStartedAt {
+                    let elapsed = Date().timeIntervalSince(started).rounded(.down)
+                    if elapsed != self.meetingElapsed { self.meetingElapsed = elapsed }
+                }
+            }
+        }
+    }
+
+    private func stopMeetingPoll() {
+        meetingPoll?.cancel()
+        meetingPoll = nil
     }
 
     // MARK: - Status
@@ -178,6 +220,34 @@ final class AppModel {
     func refreshPermissions() async {
         microphonePermission = await services.permissions.microphone()
         accessibilityPermission = services.permissions.accessibility()
+        calendarAccess = services.calendar.access()
+    }
+
+    /// Everything the setup assistant shows: permissions, model verification and on-device
+    /// cleanup availability. Called when the assistant appears and whenever the app reactivates
+    /// (for example after returning from System Settings).
+    func refreshSetupStatus() async {
+        await refreshPermissions()
+        if accessibilityPermission == .granted { await startHotkeysIfPossible() }
+        refreshModelStatus()
+        appleIntelligenceAvailability = await services.foundationCleaner.modelAvailability()
+    }
+
+    func requestCalendar() async {
+        calendarAccess = await services.calendar.requestAccess()
+    }
+
+    /// Privacy panes of System Settings, opened by their documented deep links.
+    enum PrivacyPane: String {
+        case microphone = "Privacy_Microphone"
+        case accessibility = "Privacy_Accessibility"
+        case screenAndAudioCapture = "Privacy_ScreenCapture"
+        case calendars = "Privacy_Calendars"
+    }
+
+    func openSystemSettings(_ pane: PrivacyPane) {
+        guard let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?\(pane.rawValue)") else { return }
+        NSWorkspace.shared.open(url)
     }
 
     // MARK: - Dictation
@@ -264,6 +334,8 @@ final class AppModel {
                 await self.refreshPermissions()
                 if self.accessibilityPermission == .granted { await self.startHotkeysIfPossible() }
                 if self.accessibilityPermission == .granted && self.microphonePermission == .granted { break }
+                // Stop with the setup assistant; reactivation refreshes the status from then on.
+                if !self.windows.isOpen(id: Self.onboardingWindowID) { break }
                 try? await Task.sleep(for: .seconds(2))
             }
             self?.permissionPoll = nil
@@ -297,6 +369,10 @@ final class AppModel {
             do {
                 try await AppServices.importModel(from: folder, kind: kind, store: store)
                 self.importMessage = "\(Self.modelName(kind)) imported and verified."
+                if kind == .asr {
+                    self.refreshModelStatus()
+                    self.prewarmIfReady()
+                }
             } catch let error as ModelError {
                 self.importMessage = "Import failed: \(Self.describe(error))"
             } catch {
@@ -304,6 +380,50 @@ final class AppModel {
             }
             self.importing.remove(kind)
             self.refreshModelStatus()
+        }
+    }
+
+    /// One folder for every model: either a component folder itself or a parent that contains the
+    /// component folders (as `Scripts/provision-models.sh` lays them out). Imports each component
+    /// that is not ready yet, one after another.
+    func importModelsFolder() {
+        guard let store = services.assetStore else {
+            importMessage = "The bundled model manifest is missing or invalid, so models cannot be imported."
+            return
+        }
+        guard !dictationState.isBusy, !isDictating, !meetingState.isRecording, finalizeTasks.isEmpty else {
+            importMessage = "Finish dictation, meeting recording and finalizing before importing a model."
+            return
+        }
+        refreshModelStatus()
+        var kinds = ModelKind.allCases.filter { (($0 == .asr) ? asrStatus : diarizerStatus) != .ready }
+        if kinds.isEmpty { kinds = ModelKind.allCases }
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = false
+        panel.prompt = "Import"
+        panel.message = "Choose the folder that contains the provisioned model folders (or one model's folder)."
+        guard panel.runModal() == .OK, let folder = panel.url else { return }
+
+        importing.formUnion(kinds)
+        importMessage = "Importing and verifying models…"
+        Task {
+            var results: [String] = []
+            for kind in kinds {
+                do {
+                    try await AppServices.importModel(from: folder, kind: kind, store: store)
+                    results.append("\(Self.modelName(kind).capitalized(with: nil)): imported and verified.")
+                } catch let error as ModelError {
+                    results.append("\(Self.modelName(kind).capitalized(with: nil)): \(Self.describe(error)).")
+                } catch {
+                    results.append("\(Self.modelName(kind).capitalized(with: nil)): import failed.")
+                }
+                self.importing.remove(kind)
+            }
+            self.importMessage = results.joined(separator: "\n")
+            self.refreshModelStatus()
+            self.prewarmIfReady()
         }
     }
 
@@ -380,6 +500,62 @@ final class AppModel {
                 LVLog.storage.error("dictionary save failed")
             }
         }
+    }
+
+    // MARK: - Vocabulary CSV
+
+    func exportVocabularyCSV() {
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.commaSeparatedText]
+        panel.nameFieldStringValue = "Local Voice Vocabulary.csv"
+        panel.canCreateDirectories = true
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        let entries = dictionary.filter { !$0.replacement.trimmingCharacters(in: .whitespaces).isEmpty }
+        do {
+            try Data(VocabularyCSV.export(entries).utf8).write(to: url, options: .atomic)
+            vocabularyMessage = "Exported \(entries.count) word(s)."
+        } catch {
+            vocabularyMessage = "The vocabulary could not be exported."
+        }
+    }
+
+    func importVocabularyCSV() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.commaSeparatedText, .plainText]
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.prompt = "Import"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        guard let data = try? Data(contentsOf: url), let text = String(data: data, encoding: .utf8) else {
+            vocabularyMessage = "The file is not UTF-8 text."
+            return
+        }
+        do {
+            let result = try VocabularyCSV.parseEntries(text)
+            let merged = VocabularyCSV.merge(dictionary, with: result.entries)
+            let added = merged.count - dictionary.count
+            dictionary = merged
+            persistDictionary()
+            var message = "Added \(added) of \(result.entries.count) word(s)."
+            if !result.skippedRows.isEmpty {
+                message += " Skipped \(result.skippedRows.count) row(s) without a \u{201C}Spell as\u{201D} value."
+            }
+            vocabularyMessage = message
+        } catch VocabularyCSV.ImportError.unterminatedQuote(let record) {
+            vocabularyMessage = "Import failed: unterminated quote in record \(record)."
+        } catch {
+            vocabularyMessage = "Import failed."
+        }
+    }
+
+    // MARK: - Setup assistant
+
+    /// Persists the defaults chosen in the setup assistant, marks it finished and closes it.
+    func completeOnboarding() {
+        settings.onboardingCompleted = true
+        persistSettings()
+        windows.close(id: Self.onboardingWindowID)
     }
 
     func refreshCleanupAvailability() async {
@@ -481,9 +657,11 @@ final class AppModel {
                 meetingElapsed = 0
             }
             capsule?.showRecording()
+            startMeetingPoll()
         case .stopping:
             break
         case .idle:
+            stopMeetingPoll()
             meetingLevels = []
             meetingStartedAt = nil
             meetingMicMuted = false
@@ -621,8 +799,10 @@ final class AppModel {
 
     // MARK: - Windows
 
+    static let onboardingWindowID = "onboarding"
+
     func openOnboarding() {
-        windows.show(id: "onboarding", title: "Set Up Local Voice", size: NSSize(width: 560, height: 620)) {
+        windows.show(id: Self.onboardingWindowID, title: "Welcome to Local Voice", size: NSSize(width: 640, height: 600)) {
             OnboardingView(model: self)
         }
         startPermissionPolling()

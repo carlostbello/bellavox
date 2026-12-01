@@ -116,7 +116,7 @@ struct MenuContent: View {
         Button("Meetings…") { model.openMeetings() }
         Divider()
         Button("Settings…") { model.openSettings() }
-        Button("Setup and Permissions…") { model.openOnboarding() }
+        Button("Run Setup Assistant…") { model.openOnboarding() }
         Divider()
         Button("Quit Local Voice") { NSApp.terminate(nil) }
             .keyboardShortcut("q")
