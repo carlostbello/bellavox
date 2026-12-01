@@ -21,6 +21,17 @@ public final class SystemPasteboard: PasteboardAccess {
 
     public var changeCount: Int { pasteboard.changeCount }
 
+    /// Longest clipboard text the spoken clipboard phrase will insert.
+    public static let clipboardPhraseLimit = 100_000
+
+    /// The general pasteboard's plain text for the spoken clipboard phrase, or `nil` when there is
+    /// none or it exceeds `clipboardPhraseLimit` UTF-16 units. Never logged.
+    public static func currentPlainText() -> String? {
+        guard let text = NSPasteboard.general.string(forType: .string), !text.isEmpty,
+              text.utf16.count <= clipboardPhraseLimit else { return nil }
+        return text
+    }
+
     public func snapshot(limitBytes: Int) -> PasteboardSnapshot {
         guard let items = pasteboard.pasteboardItems else {
             return PasteboardSnapshot(items: [], canRestore: true, byteCount: 0)

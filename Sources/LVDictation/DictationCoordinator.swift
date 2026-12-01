@@ -1,5 +1,6 @@
 import Foundation
 import LVCore
+import LVText
 import os
 
 /// The dictation state machine over every dictation protocol.
@@ -55,6 +56,8 @@ public actor DictationCoordinator {
     private let targetProbe: TargetProbe
     private let settings: @Sendable () async -> AppSettings
     private let dictionary: @Sendable () async -> [DictionaryEntry]
+    /// Clipboard text for the spoken clipboard phrase. Called only when the phrase was spoken.
+    private let clipboardText: @Sendable () async -> String?
     private let clock: any HostClock
     private let modelAvailable: @Sendable () async -> Bool
     private let onSessionEnded: @Sendable () -> Void
@@ -96,7 +99,8 @@ public actor DictationCoordinator {
         modelAvailable: @escaping @Sendable () async -> Bool = { true },
         onSessionEnded: @escaping @Sendable () -> Void = {},
         onPipelineEnded: @escaping @Sendable () -> Void = {},
-        configuration: Configuration = Configuration()
+        configuration: Configuration = Configuration(),
+        clipboardText: @escaping @Sendable () async -> String? = { nil }
     ) {
         self.recorder = recorder
         self.scheduler = scheduler
@@ -107,6 +111,7 @@ public actor DictationCoordinator {
         self.targetProbe = targetProbe
         self.settings = settings
         self.dictionary = dictionary
+        self.clipboardText = clipboardText
         self.clock = clock
         self.modelAvailable = modelAvailable
         self.onSessionEnded = onSessionEnded
@@ -389,7 +394,11 @@ public actor DictationCoordinator {
         }
 
         // 3. Deterministic rules (pure).
-        let ruleContext = RuleContext(dictionary: await dictionary(), targetBundleID: target?.bundleID)
+        let currentSettings = await settings()
+        var ruleContext = RuleContext(dictionary: await dictionary(), targetBundleID: target?.bundleID, output: currentSettings.output)
+        let resolved = OutputRules.resolve(ruleContext)
+        let usesClipboard = OutputTransforms.containsPhrase(result.text, phrase: resolved.clipboardPhrase)
+        if usesClipboard { ruleContext.clipboardText = await clipboardText() }
         guard !tombstones.contains(job) else { return }
         let deterministic = rules.apply(result.text, context: ruleContext)
         if deterministic.isEmpty {
@@ -399,14 +408,16 @@ public actor DictationCoordinator {
 
         let duration = span.duration
         guard isCurrent(job) else {
-            await record(job: job, sequence: sequence, raw: result.text, finalText: deterministic, cleanupApplied: false, outcome: DictationOutcomeCode.superseded, duration: duration, targetBundleID: target?.bundleID)
+            await record(job: job, sequence: sequence, raw: result.text, finalText: rules.finalize(deterministic, context: ruleContext), cleanupApplied: false, outcome: DictationOutcomeCode.superseded, duration: duration, targetBundleID: target?.bundleID)
             return
         }
 
-        // 4. Optional cleanup; any non-cleaned outcome keeps the deterministic text.
+        // 4. Optional cleanup; any non-cleaned outcome keeps the deterministic text. Skipped when
+        //    the style or per-app rule forbids it, or clipboard text was pasted in (never rewritten).
         var finalText = deterministic
         var cleanupApplied = false
-        if await settings().appleIntelligenceCleanup, isCurrent(job) {
+        let cleanupAllowed = resolved.allowsAICleanup && !(usesClipboard && ruleContext.clipboardText != nil)
+        if currentSettings.appleIntelligenceCleanup, cleanupAllowed, isCurrent(job) {
             setState(.cleaning)
             let deadline = ContinuousClock.now.advanced(by: configuration.cleanupTimeout)
             let outcome = await cleaner.clean(deterministic, context: ruleContext, deadline: deadline)
@@ -415,6 +426,8 @@ public actor DictationCoordinator {
                 cleanupApplied = true
             }
         }
+        // 4b. Post-cleanup transforms (signature line) the model never sees.
+        finalText = rules.finalize(finalText, context: ruleContext)
         guard !tombstones.contains(job) else { return }
         guard isCurrent(job) else {
             await record(job: job, sequence: sequence, raw: result.text, finalText: finalText, cleanupApplied: cleanupApplied, outcome: DictationOutcomeCode.superseded, duration: duration, targetBundleID: target?.bundleID)

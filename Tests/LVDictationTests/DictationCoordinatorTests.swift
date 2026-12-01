@@ -33,6 +33,7 @@ final class SessionEndCounter: @unchecked Sendable {
 struct Harness {
     let recorder = FakeDictationRecorder()
     let sessionEnds = SessionEndCounter()
+    let clipboardReads = SessionEndCounter()
     let scheduler: FakeScheduler
     let delivery: FakeDelivery
     let history = MemoryHistoryStore()
@@ -49,7 +50,10 @@ struct Harness {
         cleanupEnabled: Bool = false,
         cleanupOutcome: CleanupOutcome = .unchanged(.disabled),
         target: DeliveryTarget? = Harness.target,
-        modelAvailable: Bool = true
+        modelAvailable: Bool = true,
+        output: DictationOutputSettings = DictationOutputSettings(),
+        rules: any TextRuleApplying = UppercaseRules(),
+        clipboard: String? = nil
     ) {
         scheduler = FakeScheduler(asrResult: asr, delayNanoseconds: delayMilliseconds * 1_000_000)
         delivery = FakeDelivery(outcome: deliveryOutcome)
@@ -58,17 +62,21 @@ struct Harness {
         coordinator = DictationCoordinator(
             recorder: recorder,
             scheduler: scheduler,
-            rules: UppercaseRules(),
+            rules: rules,
             cleaner: cleaner,
             delivery: delivery,
             history: history,
             targetProbe: { probeTarget },
-            settings: { AppSettings(appleIntelligenceCleanup: cleanupEnabled) },
+            settings: { AppSettings(appleIntelligenceCleanup: cleanupEnabled, output: output) },
             dictionary: { [] },
             clock: clock,
             modelAvailable: { modelAvailable },
             onPipelineEnded: { [sessionEnds] in sessionEnds.increment() },
-            configuration: .init(transientStateDuration: .seconds(60), heldStateDuration: .seconds(60), recorderIdleDelay: .seconds(60))
+            configuration: .init(transientStateDuration: .seconds(60), heldStateDuration: .seconds(60), recorderIdleDelay: .seconds(60)),
+            clipboardText: { [clipboardReads] in
+                clipboardReads.increment()
+                return clipboard
+            }
         )
     }
 
@@ -332,5 +340,60 @@ struct Harness {
         await h.coordinator.handle(.stop(at: h.at(4)))
         await h.coordinator.awaitPendingWork()
         #expect(h.sessionEnds.count == 1)
+    }
+}
+
+/// Echoes the context into the text so tests can see what the coordinator passed.
+struct ContextEchoRules: TextRuleApplying {
+    func apply(_ raw: String, context: RuleContext) -> String {
+        raw + (context.clipboardText.map { " [clip:\($0)]" } ?? "")
+    }
+    func finalize(_ text: String, context: RuleContext) -> String {
+        text + " |signed"
+    }
+}
+
+@Suite struct DictationOutputPipelineTests {
+    static let rule = AppOutputRule(bundleIdentifier: Harness.target.bundleID, skipAICleanup: true)
+
+    @Test func finalizeRunsAfterCleanupAndIsRecorded() async {
+        let h = Harness(cleanupEnabled: true, cleanupOutcome: .cleaned("Cleaned."), rules: ContextEchoRules())
+        await h.dictate()
+        await h.coordinator.awaitPendingWork()
+        #expect(await h.cleaner.calls == ["hello world"])
+        #expect(await h.delivery.delivered.map { $0.1 } == ["Cleaned. |signed"])
+        #expect(await h.history.entries.first?.finalText == "Cleaned. |signed")
+    }
+
+    @Test func appRuleSkipsAICleanup() async {
+        let h = Harness(cleanupEnabled: true, cleanupOutcome: .cleaned("Cleaned."), output: DictationOutputSettings(appRules: [Self.rule]))
+        await h.dictate()
+        await h.coordinator.awaitPendingWork()
+        #expect(await h.cleaner.calls.isEmpty)
+        #expect(await h.delivery.delivered.map { $0.1 } == ["HELLO WORLD"])
+    }
+
+    @Test func verbatimStyleSkipsAICleanup() async {
+        let h = Harness(cleanupEnabled: true, cleanupOutcome: .cleaned("Cleaned."), output: DictationOutputSettings(defaultStyle: .verbatim))
+        await h.dictate()
+        await h.coordinator.awaitPendingWork()
+        #expect(await h.cleaner.calls.isEmpty)
+    }
+
+    @Test func clipboardIsReadOnlyWhenPhraseSpoken() async {
+        let quiet = Harness(rules: ContextEchoRules(), clipboard: "secret")
+        await quiet.dictate()
+        await quiet.coordinator.awaitPendingWork()
+        #expect(quiet.clipboardReads.count == 0)
+        #expect(await quiet.delivery.delivered.map { $0.1 } == ["hello world |signed"])
+
+        let asr = ASRResult(text: "link is paste clipboard", words: [], meanConfidence: 0.9)
+        let spoken = Harness(asr: asr, cleanupEnabled: true, cleanupOutcome: .cleaned("Cleaned."), rules: ContextEchoRules(), clipboard: "X")
+        await spoken.dictate()
+        await spoken.coordinator.awaitPendingWork()
+        #expect(spoken.clipboardReads.count == 1)
+        // Clipboard text is never sent through model cleanup.
+        #expect(await spoken.cleaner.calls.isEmpty)
+        #expect(await spoken.delivery.delivered.map { $0.1 } == ["link is paste clipboard [clip:X] |signed"])
     }
 }

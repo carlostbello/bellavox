@@ -48,15 +48,25 @@ public struct DeterministicRules: TextRuleApplying {
     }
 
     /// Normalizes, de-duplicates (case-insensitively, first wins) and sorts longest-first.
+    ///
+    /// Every "Misheard as" phrase (`heard`, then `aliases`) of every entry is keyed first; then each
+    /// "Spell as" text is keyed to itself so its spelling and casing are enforced ("openai" ->
+    /// "OpenAI"). A misheard phrase therefore always wins over another entry's spelling.
     static func normalizedEntries(_ entries: [DictionaryEntry]) -> [NormalizedEntry] {
         var seen = Set<String>()
         var indexed: [(offset: Int, entry: NormalizedEntry)] = []
-        for (offset, entry) in entries.enumerated() {
-            let heard = collapseWhitespace(entry.heard)
-            guard !heard.isEmpty else { continue }
+        func add(_ phrase: String, replacement: String) {
+            let heard = collapseWhitespace(phrase)
+            guard !heard.isEmpty else { return }
             let key = heard.lowercased()
-            guard seen.insert(key).inserted else { continue }
-            indexed.append((offset: offset, entry: NormalizedEntry(heard: heard, key: key, replacement: collapseWhitespace(entry.replacement))))
+            guard seen.insert(key).inserted else { return }
+            indexed.append((offset: indexed.count, entry: NormalizedEntry(heard: heard, key: key, replacement: collapseWhitespace(replacement))))
+        }
+        for entry in entries {
+            for phrase in [entry.heard] + entry.aliases { add(phrase, replacement: entry.replacement) }
+        }
+        for entry in entries where entry.replacement.contains(where: { $0.isLetter || $0.isNumber }) {
+            add(entry.replacement, replacement: entry.replacement)
         }
         indexed.sort { lhs, rhs in
             let l = lhs.entry.heard.count
@@ -66,32 +76,43 @@ public struct DeterministicRules: TextRuleApplying {
         return indexed.map(\.entry)
     }
 
-    /// Single-pass, case-insensitive, word-bounded replacement. Because all entries are matched
-    /// in one alternation (longest first), replacement text is never re-matched by another entry.
-    static func applyDictionary(_ text: String, entries: [DictionaryEntry]) -> (text: String, startsWithReplacement: Bool) {
+    /// Non-overlapping dictionary matches in `text`, in order, with their replacement text.
+    /// Single pass, case-insensitive, word-bounded; all entries are matched in one alternation
+    /// (longest first), so replacement text is never re-matched by another entry.
+    static func dictionaryMatches(_ text: String, entries: [DictionaryEntry]) -> [(range: Range<String.Index>, replacement: String)] {
         let list = normalizedEntries(entries)
-        guard !list.isEmpty else { return (text, false) }
+        guard !list.isEmpty else { return [] }
         let alternation = list.map { NSRegularExpression.escapedPattern(for: $0.heard) }.joined(separator: "|")
         let pattern = "(?<![\\p{L}\\p{N}_])(?:\(alternation))(?![\\p{L}\\p{N}_])"
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else {
-            return (text, false)
-        }
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else { return [] }
         var lookup: [String: String] = [:]
         for entry in list { lookup[entry.key] = entry.replacement }
 
-        var out = ""
+        var result: [(range: Range<String.Index>, replacement: String)] = []
         var cursor = text.startIndex
-        var startsWithReplacement = false
         let matches = regex.matches(in: text, options: [], range: NSRange(text.startIndex..<text.endIndex, in: text))
         for match in matches {
             guard let range = Range(match.range, in: text), range.lowerBound >= cursor else { continue }
             // Case folding in the regex and `lowercased()` agree for ordinary text; if they ever
             // disagree the match is simply left unchanged (total, never wrong).
             guard let replacement = lookup[String(text[range]).lowercased()] else { continue }
-            out.append(contentsOf: text[cursor..<range.lowerBound])
-            out.append(contentsOf: replacement)
-            if range.lowerBound == text.startIndex && !replacement.isEmpty { startsWithReplacement = true }
+            result.append((range, replacement))
             cursor = range.upperBound
+        }
+        return result
+    }
+
+    static func applyDictionary(_ text: String, entries: [DictionaryEntry]) -> (text: String, startsWithReplacement: Bool) {
+        let matches = dictionaryMatches(text, entries: entries)
+        guard !matches.isEmpty else { return (text, false) }
+        var out = ""
+        var cursor = text.startIndex
+        var startsWithReplacement = false
+        for match in matches {
+            out.append(contentsOf: text[cursor..<match.range.lowerBound])
+            out.append(contentsOf: match.replacement)
+            if match.range.lowerBound == text.startIndex && !match.replacement.isEmpty { startsWithReplacement = true }
+            cursor = match.range.upperBound
         }
         out.append(contentsOf: text[cursor...])
         return (collapseWhitespace(out), startsWithReplacement)
