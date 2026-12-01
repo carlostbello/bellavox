@@ -42,6 +42,14 @@ public enum MeetingEditOperation: Sendable, Equatable {
     case deleteSegment(segmentID: String)
     case restoreSegment(segmentID: String)
     case restoreAllSegments
+
+    /// Changes which transcript text is visible (so generated notes/chapters may be stale).
+    public var affectsTranscriptText: Bool {
+        switch self {
+        case .editText, .deleteSegment, .restoreSegment, .restoreAllSegments: return true
+        case .renameSpeaker, .mergeSpeaker, .unmergeSpeaker, .reassignSegment: return false
+        }
+    }
 }
 
 /// Derived transcript + edits overlay. Pure value; `MeetingEditor` persists changes.
@@ -150,6 +158,31 @@ public struct MeetingDocumentModel: Sendable, Equatable {
     /// Visible rows: every derived segment except those the user deleted.
     public var rows: [MeetingRow] {
         segments.filter { !edits.deletedSegments.contains($0.id) }.map(row(for:))
+    }
+
+    /// The visible, edited transcript in time order: deleted segments excluded, corrected text
+    /// instead of the model's, blank rows dropped. The input for notes, chapters and search.
+    public var visibleTranscriptLines: [MeetingTranscriptLine] {
+        rows
+            .sorted { ($0.start, $0.end) < ($1.start, $1.end) }
+            .filter { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+            .map { MeetingTranscriptLine(start: $0.start, end: $0.end, text: $0.text) }
+    }
+
+    /// Unsaved row-text drafts worth keeping across a reload: the row still exists and the
+    /// draft differs from its current text.
+    public func unsavedTextDrafts(_ drafts: [String: String]) -> [String: String] {
+        guard !drafts.isEmpty else { return drafts }
+        let texts = Dictionary(rows.map { ($0.id, $0.text) }, uniquingKeysWith: { first, _ in first })
+        return drafts.filter { id, draft in texts[id].map { $0 != draft } ?? false }
+    }
+
+    /// Unsaved speaker-name drafts worth keeping across a reload: the speaker still exists and
+    /// the draft differs from the name shown (empty when not renamed).
+    public func unsavedNameDrafts(_ drafts: [SpeakerKey: String]) -> [SpeakerKey: String] {
+        guard !drafts.isEmpty else { return drafts }
+        let shown = Dictionary(speakers.map { ($0.key, $0.isRenamed ? $0.label : "") }, uniquingKeysWith: { first, _ in first })
+        return drafts.filter { key, draft in shown[key].map { $0 != draft } ?? false }
     }
 
     public func row(for segment: TranscriptSegment) -> MeetingRow {
@@ -272,32 +305,70 @@ public struct MeetingDocumentModel: Sendable, Equatable {
 
 /// Serializes edit operations for one meeting and persists `edits.json` after each one.
 /// Never touches tracks or derived output.
+///
+/// Race safety (actor reentrancy): `perform` applies the operation to the in-memory model and
+/// stores it *before* its first suspension, so two rapid edits always build on each other. Disk
+/// writes go through one chained save queue, so they land in call order and the last write is
+/// always the newest edits. `load` waits for queued saves and keeps the in-memory edits when an
+/// edit raced the read, so a reload can never resurrect older edits.
 public actor MeetingEditor {
     private let store: any MeetingStoring
     public let meeting: MeetingID
     private var model: MeetingDocumentModel?
+    /// Tail of the save queue; each save waits for the previous one.
+    private var saveTail: Task<Void, Never>?
+    /// Bumped on every in-memory edit change.
+    private var editRevision = 0
 
     public init(store: any MeetingStoring, meeting: MeetingID) {
         self.store = store
         self.meeting = meeting
     }
 
+    /// Re-reads header and derived output from disk. Edits made through this editor stay
+    /// authoritative: queued saves finish first, and an edit made during the read is kept.
     public func load() async throws -> MeetingDocumentModel {
-        let loaded = MeetingDocumentModel(document: try await store.loadDocument(meeting))
+        await saveTail?.value
+        let revision = editRevision
+        let document = try await store.loadDocument(meeting)
+        let loaded: MeetingDocumentModel
+        if let model, revision != editRevision {
+            loaded = MeetingDocumentModel(header: document.header, derived: document.derived, edits: model.edits, trackURLs: document.trackURLs)
+        } else {
+            loaded = MeetingDocumentModel(document: document)
+        }
         model = loaded
         return loaded
     }
 
     @discardableResult
     public func perform(_ operation: MeetingEditOperation) async throws -> MeetingDocumentModel {
-        var current: MeetingDocumentModel
-        if let model { current = model } else { current = try await load() }
+        if model == nil {
+            let document = try await store.loadDocument(meeting)
+            // Another call may have loaded (and edited) while this one was suspended.
+            if model == nil { model = MeetingDocumentModel(document: document) }
+        }
+        guard var current = model else { throw StorageError.notFound("meeting") }
         let before = current.edits
         current.apply(operation)
-        if current.edits != before {
-            try await store.saveEdits(current.edits, for: meeting)
-        }
+        // Commit in memory before any suspension so a concurrent perform sees this edit.
         model = current
+        guard current.edits != before else { return current }
+        editRevision += 1
+        try await enqueueSave(current.edits)
         return current
+    }
+
+    /// Chains a write after every earlier one, then waits for it.
+    private func enqueueSave(_ edits: MeetingEdits) async throws {
+        let previous = saveTail
+        let store = self.store
+        let meeting = self.meeting
+        let write = Task<Void, any Error> {
+            await previous?.value
+            try await store.saveEdits(edits, for: meeting)
+        }
+        saveTail = Task { _ = await write.result }
+        try await write.value
     }
 }

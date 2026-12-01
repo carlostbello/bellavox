@@ -61,6 +61,22 @@ public struct MeetingRecordingSummary: Sendable, Equatable {
     public var systemAudioUnavailable: Bool {
         !header.sources.contains(.systemAudio) && issues.contains { $0.source == .systemAudio }
     }
+
+    /// Every source that had any issue, in canonical order: `.partial` when the track kept
+    /// audio from before the failure, `.notRecorded` when the source was dropped entirely.
+    public var sourceLosses: [MeetingSourceLoss] {
+        let failed = Set(issues.map(\.source))
+        return CaptureSourceID.allCases.filter(failed.contains).map { source in
+            header.sources.contains(source) ? .partial(source) : .notRecorded(source)
+        }
+    }
+}
+
+public enum MeetingSourceLoss: Sendable, Equatable {
+    /// The source failed mid-meeting; its track keeps what was captured before.
+    case partial(CaptureSourceID)
+    /// The source never produced audio and is not part of the meeting.
+    case notRecorded(CaptureSourceID)
 }
 
 /// Explicit meeting recording: independent per-source tracks on one host-time timeline.

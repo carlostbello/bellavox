@@ -11,6 +11,8 @@ import SwiftUI
 struct OnboardingView: View {
     @Bindable var model: AppModel
     @ViewState private var step: OnboardingStep = .welcome
+    /// Set after "Start Using Local Voice" was clicked without a speech model.
+    @ViewState private var missingModelWarning = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -26,6 +28,11 @@ struct OnboardingView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
             Divider()
+            if missingModelWarning && model.asrStatus != .ready {
+                missingModelBanner
+                    .padding(.horizontal, 20)
+                    .padding(.top, 12)
+            }
             footer
                 .padding(.horizontal, 20)
                 .padding(.vertical, 14)
@@ -63,12 +70,44 @@ struct OnboardingView: View {
                     .keyboardShortcut(.defaultAction)
                     .buttonStyle(.borderedProminent)
             } else {
-                Button("Start Using Local Voice") { model.completeOnboarding() }
+                Button(missingModelWarning && model.asrStatus != .ready ? "Start Anyway" : "Start Using Local Voice") { finish() }
                     .keyboardShortcut(.defaultAction)
                     .buttonStyle(.borderedProminent)
             }
         }
         .controlSize(.large)
+    }
+
+    /// Finishing without a speech model is allowed, but the first click says what will not work.
+    private func finish() {
+        model.refreshModelStatus()
+        if model.asrStatus != .ready && !missingModelWarning {
+            missingModelWarning = true
+            return
+        }
+        model.completeOnboarding()
+    }
+
+    private var missingModelBanner: some View {
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 4) {
+                Text("The speech model is not installed yet.").font(.callout.weight(.semibold))
+                Text("Dictation and meeting transcripts will not work until you import it. You can start now and import it later from Setup Assistant in the menu bar; meetings you record meanwhile are kept and can be transcribed afterwards.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 8)
+            Button("Go to Speech Models") {
+                missingModelWarning = false
+                step = .models
+            }
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
     }
 }
 
@@ -253,10 +292,24 @@ private struct PermissionsStep: View {
             SetupCard(
                 symbol: "speaker.wave.2.fill",
                 title: "System Audio Recording",
-                detail: "Lets meetings transcribe the other participants. macOS asks the first time you start a meeting; if you decline, meetings record your microphone only and say so. Manage it under Screen & System Audio Recording.",
-                badge: .info("Asked at first meeting")
+                detail: "Lets meetings transcribe the other participants. Test it now so macOS asks here rather than in the middle of your first call. If you decline, meetings record your microphone only and say so. Manage it under Screen & System Audio Recording.",
+                badge: model.testingSystemAudio ? .info("Testing…") : .info("Test to allow")
             ) {
-                Button("Open System Settings") { model.openSystemSettings(.screenAndAudioCapture) }
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 8) {
+                        Button("Test System Audio") { model.testSystemAudio() }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(model.testingSystemAudio)
+                        Button("Open System Settings") { model.openSystemSettings(.screenAndAudioCapture) }
+                        if model.testingSystemAudio { ProgressView().controlSize(.small) }
+                    }
+                    if let message = model.systemAudioTestMessage {
+                        Text(message)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
             }
 
             SetupCard(
@@ -270,7 +323,7 @@ private struct PermissionsStep: View {
                 case .granted:
                     EmptyView()
                 case .notDetermined:
-                    Button("Allow Calendar Access") { Task { await model.requestCalendar() } }
+                    Button("Allow Calendar Access") { Task { await model.requestCalendarAccess() } }
                 case .denied, .writeOnly:
                     Button("Open System Settings") { model.openSystemSettings(.calendars) }
                 }
@@ -312,10 +365,16 @@ private struct ModelsStep: View {
                 title: "Speech Models",
                 subtitle: "Local Voice runs pinned Core ML models. Every file is checked against the bundled manifest's sizes and SHA-256 hashes before it is used."
             ) {
-                Button {
-                    model.refreshModelStatus()
-                } label: {
-                    Label("Refresh", systemImage: "arrow.clockwise")
+                HStack(spacing: 8) {
+                    Button {
+                        model.refreshModelStatus()
+                        model.verifyModels()
+                    } label: {
+                        Label("Refresh", systemImage: "arrow.clockwise")
+                    }
+                    Button("Verify Integrity") { model.verifyModels(force: true) }
+                        .disabled(isVerifying || !model.importing.isEmpty || (model.asrStatus != .ready && model.diarizerStatus != .ready))
+                        .help("Re-check every model file's SHA-256 against the bundled manifest.")
                 }
             }
 
@@ -331,7 +390,7 @@ private struct ModelsStep: View {
             SetupCard(
                 symbol: "person.2.fill",
                 title: "Sortformer speaker diarizer",
-                detail: "Labels who spoke in meetings. Without it, meetings still record but cannot be finalized with speaker labels.",
+                detail: "Optional. Labels who spoke in meetings. Without it, meetings are still recorded and transcribed, just without speaker labels; import it later and finalize again to add them.",
                 badge: badge(model.diarizerStatus, kind: .diarizer)
             ) {
                 EmptyView()
@@ -355,7 +414,7 @@ private struct ModelsStep: View {
 
             VStack(alignment: .leading, spacing: 6) {
                 Label("Getting the model files", systemImage: "info.circle").font(.callout.weight(.semibold))
-                Text("The app never downloads models. On an approved machine, run `Scripts/provision-models.sh --i-am-approved` from the source checkout. It fetches exactly the pinned files and verifies them. Models provisioned into ~/Library/Application Support/LocalVoice/Models are found automatically (press Refresh); otherwise choose the folder it produced with Import Models Folder.")
+                Text("Local Voice never downloads anything. Get the models folder from whoever gave you the app (for example on a drive or a shared folder), then click Import Models Folder… and choose it. Each file is copied and checked before it is used. Models already in ~/Library/Application Support/LocalVoice/Models are found automatically; press Refresh.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -370,6 +429,13 @@ private struct ModelsStep: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
         }
+        // A green "Verified" badge must mean SHA-256 verified: hash the present models in the
+        // background whenever this step appears (skipped for models already verified).
+        .task { model.verifyModels() }
+    }
+
+    private var isVerifying: Bool {
+        model.modelVerification.values.contains(.verifying)
     }
 
     private var candidateNote: String {
@@ -380,11 +446,23 @@ private struct ModelsStep: View {
     }
 
     private func badge(_ status: ModelAssetStatus, kind: ModelKind) -> SetupBadge {
-        if model.importing.contains(kind) { return .info("Verifying…") }
+        if model.importing.contains(kind) { return .info("Importing and verifying…") }
         switch status {
-        case .ready: return model.services.modelsAreCandidate ? .ok("Verified (candidate)") : .ok("Verified")
-        case .notProvisioned: return .action("Missing")
-        case .invalid(let error): return .action("Invalid: \(AppModel.describe(error))")
+        case .ready:
+            switch model.modelVerification[kind] {
+            case .verified:
+                return model.services.modelsAreCandidate ? .ok("SHA-256 Verified (candidate)") : .ok("SHA-256 Verified")
+            case .verifying:
+                return .info("Checking SHA-256…")
+            case .failed(let error):
+                return .action("Invalid: \(AppModel.describe(error))")
+            case .unverified, nil:
+                return .info("Files present (unverified)")
+            }
+        case .notProvisioned:
+            return kind == .diarizer ? .info("Not installed (optional)") : .action("Missing")
+        case .invalid(let error):
+            return .action("Invalid: \(AppModel.describe(error))")
         }
     }
 }

@@ -19,6 +19,31 @@ struct FinalizeUIState: Equatable {
     var errorMessage: String?
 }
 
+/// What the app knows about a model's on-disk integrity. `quickStatus` only checks presence and
+/// sizes; `.verified` means every file's SHA-256 matched the manifest in this session.
+enum ModelVerificationState: Equatable {
+    case unverified
+    case verifying
+    case verified
+    case failed(ModelError)
+}
+
+/// One meeting matched by the Meetings search field: best-ranked snippet first.
+struct MeetingSearchMatch: Equatable {
+    let meetingID: MeetingID
+    let snippet: String
+}
+
+/// Per-source capture health for the recording capsule.
+enum SourceHealth: Equatable {
+    case ok
+    /// Delivering only digital silence for a while (denied permission or nothing playing).
+    case silent
+    /// Failed mid-meeting or never started.
+    case failed
+    case muted
+}
+
 /// App-wide observable state and actions. All UI reads go through here.
 @MainActor
 @Observable
@@ -55,7 +80,19 @@ final class AppModel {
     var dictionary: [DictionaryEntry] = []
     var history: [DictationEntry] = []
     var finalizeStates: [MeetingID: FinalizeUIState] = [:]
+    /// Bumped when the meeting list changes (start, stop, import, delete, rename, notes).
     var meetingsRevision = 0
+    /// Bumped per meeting when its stored content changed outside its editor (finalize, notes,
+    /// rename), so an open editor reloads only for its own meeting.
+    var meetingRevisions: [MeetingID: Int] = [:]
+    /// Meetings whose notes/chapters are being regenerated after a transcript edit; their old
+    /// notes are hidden meanwhile so deleted text is not shown.
+    var intelligencePending: Set<MeetingID> = []
+    /// SHA-256 verification state per model, shown in the setup assistant.
+    var modelVerification: [ModelKind: ModelVerificationState] = [:]
+    /// Result line of the setup assistant's "Test System Audio" button.
+    var systemAudioTestMessage: String?
+    var testingSystemAudio = false
     var lastMeetingMessage: String?
     var importMessage: String?
     var vocabularyMessage: String?
@@ -85,6 +122,11 @@ final class AppModel {
     @ObservationIgnored private var callMonitorRunning = false
     @ObservationIgnored private var callEventsTask: Task<Void, Never>?
     @ObservationIgnored private var notesTasks: [MeetingID: Task<Void, Never>] = [:]
+    /// System audio looked digitally silent at some point during the current recording.
+    @ObservationIgnored private var systemAudioSilenceSeen = false
+    /// Cached BM25 index over every meeting (titles, notes, chapters, visible edited rows).
+    @ObservationIgnored private var meetingSearchIndex: TranscriptSearchIndex?
+    @ObservationIgnored private var activationObserver: (any NSObjectProtocol)?
 
     @ObservationIgnored private var intentTask: Task<Void, Never>?
     @ObservationIgnored private var finalizeTasks: [MeetingID: Task<Void, Never>] = [:]
@@ -131,6 +173,7 @@ final class AppModel {
             }
         }
         calendarAccess = services.calendarMonitor.access()
+        observeActivation()
         Task {
             await loadSettings()
             await refreshPermissions()
@@ -138,8 +181,27 @@ final class AppModel {
             await runRetention()
             if !settings.onboardingCompleted {
                 openOnboarding()
+            } else if !hotkeyActive {
+                // Accessibility may be granted later in System Settings; pick it up without a relaunch.
+                startPermissionPolling()
             }
             prewarmIfReady()
+        }
+    }
+
+    /// For the app's lifetime: whenever Local Voice becomes active again (typically after the
+    /// user granted Accessibility in System Settings), refresh permissions and start the hotkey
+    /// listener if it is not running yet. No relaunch needed.
+    private func observeActivation() {
+        guard activationObserver == nil else { return }
+        activationObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                await self.refreshPermissions()
+                await self.startHotkeysIfPossible()
+            }
         }
     }
 
@@ -172,7 +234,11 @@ final class AppModel {
                 try? await Task.sleep(for: .milliseconds(200))
                 guard let self, !Task.isCancelled else { return }
                 if self.meetingState.isRecording {
-                    self.meetingLevels = await self.services.meetingSession.sourceLevels()
+                    let levels = await self.services.meetingSession.sourceLevels()
+                    self.meetingLevels = levels
+                    if levels.contains(where: { $0.source == .systemAudio && $0.looksDigitallySilent }) {
+                        self.systemAudioSilenceSeen = true
+                    }
                 }
                 if let started = self.meetingStartedAt {
                     let elapsed = Date().timeIntervalSince(started).rounded(.down)
@@ -228,12 +294,50 @@ final class AppModel {
     func refreshModelStatus() {
         asrStatus = services.status(.asr)
         diarizerStatus = services.status(.diarizer)
+        // A model that is no longer present (or changed size) loses its verified state.
+        for kind in ModelKind.allCases where status(of: kind) != .ready {
+            modelVerification[kind] = nil
+        }
+    }
+
+    func status(of kind: ModelKind) -> ModelAssetStatus {
+        kind == .asr ? asrStatus : diarizerStatus
+    }
+
+    /// Full size + SHA-256 verification of every present model, off the main actor (hashing
+    /// ~700 MB takes a while). Models already verified this session are skipped unless `force`.
+    func verifyModels(force: Bool = false) {
+        guard let assets = services.assets else { return }
+        refreshModelStatus()
+        for kind in ModelKind.allCases where status(of: kind) == .ready && !importing.contains(kind) {
+            switch modelVerification[kind] {
+            case .verifying: continue
+            case .verified where !force: continue
+            default: break
+            }
+            modelVerification[kind] = .verifying
+            Task {
+                let result: ModelVerificationState = await Task.detached(priority: .utility) {
+                    do {
+                        _ = try assets.verify(kind)
+                        return .verified
+                    } catch let error as ModelError {
+                        return .failed(error)
+                    } catch {
+                        return .failed(.unavailable(component: kind.rawValue, reason: "verification failed"))
+                    }
+                }.value
+                // A re-import may have replaced the files while hashing; its own result wins.
+                guard self.modelVerification[kind] == .verifying else { return }
+                self.modelVerification[kind] = result
+            }
+        }
     }
 
     func refreshPermissions() async {
         microphonePermission = await services.permissions.microphone()
         accessibilityPermission = services.permissions.accessibility()
-        calendarAccess = services.calendar.access()
+        calendarAccess = services.calendarMonitor.access()
     }
 
     /// Everything the setup assistant shows: permissions, model verification and on-device
@@ -246,16 +350,17 @@ final class AppModel {
         appleIntelligenceAvailability = await services.foundationCleaner.modelAvailability()
     }
 
-    func requestCalendar() async {
-        calendarAccess = await services.calendar.requestAccess()
-    }
-
     /// Privacy panes of System Settings, opened by their documented deep links.
     enum PrivacyPane: String {
         case microphone = "Privacy_Microphone"
         case accessibility = "Privacy_Accessibility"
         case screenAndAudioCapture = "Privacy_ScreenCapture"
         case calendars = "Privacy_Calendars"
+    }
+
+    /// The one calendar-permission request (setup assistant and Settings).
+    func requestCalendarAccess() async {
+        calendarAccess = await services.calendarMonitor.requestAccess()
     }
 
     func openSystemSettings(_ pane: PrivacyPane) {
@@ -338,7 +443,10 @@ final class AppModel {
         startPermissionPolling()
     }
 
-    /// While setup is incomplete, re-check permissions every 2 s (no notifications exist for TCC).
+    /// Re-checks permissions (no notifications exist for TCC): every 2 s while the setup
+    /// assistant is open, then every 5 s until Accessibility is granted and the hotkey runs, so a
+    /// grant made in System Settings after setup starts the hotkey without a relaunch (a menu bar
+    /// app is not always reactivated when the user comes back).
     func startPermissionPolling() {
         guard permissionPoll == nil else { return }
         permissionPoll = Task { [weak self] in
@@ -346,10 +454,9 @@ final class AppModel {
                 guard let self else { return }
                 await self.refreshPermissions()
                 if self.accessibilityPermission == .granted { await self.startHotkeysIfPossible() }
-                if self.accessibilityPermission == .granted && self.microphonePermission == .granted { break }
-                // Stop with the setup assistant; reactivation refreshes the status from then on.
-                if !self.windows.isOpen(id: Self.onboardingWindowID) { break }
-                try? await Task.sleep(for: .seconds(2))
+                let setupOpen = self.windows.isOpen(id: Self.onboardingWindowID)
+                if self.accessibilityPermission == .granted && (self.microphonePermission == .granted || !setupOpen) { break }
+                try? await Task.sleep(for: .seconds(setupOpen ? 2 : 5))
             }
             self?.permissionPoll = nil
         }
@@ -377,11 +484,13 @@ final class AppModel {
         guard panel.runModal() == .OK, let folder = panel.url else { return }
 
         importing.insert(kind)
+        modelVerification[kind] = nil
         importMessage = "Importing and verifying \(Self.modelName(kind))…"
         Task {
             do {
                 try await AppServices.importModel(from: folder, kind: kind, store: store)
                 self.importMessage = "\(Self.modelName(kind)) imported and verified."
+                self.modelVerification[kind] = .verified
                 if kind == .asr {
                     self.refreshModelStatus()
                     self.prewarmIfReady()
@@ -420,12 +529,14 @@ final class AppModel {
         guard panel.runModal() == .OK, let folder = panel.url else { return }
 
         importing.formUnion(kinds)
+        for kind in kinds { modelVerification[kind] = nil }
         importMessage = "Importing and verifying models…"
         Task {
             var results: [String] = []
             for kind in kinds {
                 do {
                     try await AppServices.importModel(from: folder, kind: kind, store: store)
+                    self.modelVerification[kind] = .verified
                     results.append("\(Self.modelName(kind).capitalized(with: nil)): imported and verified.")
                 } catch let error as ModelError {
                     results.append("\(Self.modelName(kind).capitalized(with: nil)): \(Self.describe(error)).")
@@ -660,9 +771,11 @@ final class AppModel {
 
     /// Starts a recording. `calendar` comes from a call offer; without one, an in-progress
     /// calendar event (when calendar access is granted) names the meeting and lists attendees.
-    func startMeeting(title: String? = nil, calendar: MeetingCalendarContext? = nil) async {
+    /// Returns whether the recording started.
+    @discardableResult
+    func startMeeting(title: String? = nil, calendar: MeetingCalendarContext? = nil) async -> Bool {
         // Ignore overlapping Start clicks (e.g. while the permission dialog is up).
-        guard !startingMeeting else { return }
+        guard !startingMeeting else { return false }
         startingMeeting = true
         defer { startingMeeting = false }
         if microphonePermission != .granted {
@@ -670,7 +783,7 @@ final class AppModel {
             guard microphonePermission == .granted else {
                 lastMeetingMessage = "Microphone access is required to record a meeting."
                 openOnboarding()
-                return
+                return false
             }
         }
         var calendar = calendar
@@ -684,27 +797,76 @@ final class AppModel {
             resolvedTitle = (title ?? "Meeting") + " " + Date().formatted(date: .abbreviated, time: .shortened)
         }
         do {
+            systemAudioSilenceSeen = false
             try await services.meetingSession.start(title: resolvedTitle, calendar: calendar)
             lastMeetingMessage = nil
             meetingsRevision += 1
+            return true
         } catch {
             lastMeetingMessage = "The meeting could not start (\(String(describing: type(of: error))))."
+            return false
         }
     }
 
     func stopMeeting(finalizeAfter: Bool) async {
         let duration = meetingElapsed
-        let fromCall = meetingFromCallOffer
+        // Only a call that actually ended says "Call ended"; a manual stop says "Meeting saved".
+        // Captured before `stop()`, whose `.idle` state resets the flag.
+        let callEnded = callEndedWhileRecording
+        let silenceSeen = systemAudioSilenceSeen
         do {
             let summary = try await services.meetingSession.stop()
-            lastMeetingMessage = summary.systemAudioUnavailable
-                ? "System audio was not available, so this meeting recorded the microphone only."
-                : nil
-            meetingsRevision += 1
+            let warning = Self.captureWarning(summary, systemAudioSilenceSeen: silenceSeen)
+            lastMeetingMessage = warning
+            meetingChanged(summary.header.id)
             if finalizeAfter { finalize(summary.header.id) }
-            capsule?.showFinished(summary.header.id, title: summary.header.title, duration: duration, callEnded: fromCall)
+            capsule?.showFinished(summary.header.id, title: summary.header.title, duration: duration, callEnded: callEnded, warning: warning)
         } catch {
             lastMeetingMessage = "The meeting could not be stopped cleanly."
+        }
+    }
+
+    /// Partial or total source loss at stop, from every recorded issue (not only "system audio
+    /// missing from the header"), plus a system track that went digitally silent.
+    static func captureWarning(_ summary: MeetingRecordingSummary, systemAudioSilenceSeen: Bool) -> String? {
+        var parts: [String] = []
+        let losses = summary.sourceLosses
+        for loss in losses {
+            switch loss {
+            case .partial(let source):
+                parts.append("\(source == .microphone ? "Microphone" : "System audio") stopped partway through; the recording keeps what was captured before that.")
+            case .notRecorded(.systemAudio):
+                parts.append("System audio was not available, so this meeting recorded the microphone only.")
+            case .notRecorded(.microphone):
+                parts.append("The microphone was not recorded.")
+            }
+        }
+        let systemLost = losses.contains { $0 == .partial(.systemAudio) || $0 == .notRecorded(.systemAudio) }
+        if systemAudioSilenceSeen, !systemLost, summary.header.sources.contains(.systemAudio) {
+            parts.append("No system audio reached Local Voice for part of this meeting. If the other side is missing, check Screen & System Audio Recording in System Settings.")
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: " ")
+    }
+
+    /// Per-source health for the capsule: a source that failed (from the live state's issues),
+    /// one that has only delivered digital silence for a while, or fine.
+    func sourceHealth(_ source: CaptureSourceID) -> SourceHealth? {
+        guard case .recording(_, let active, let issues) = meetingState else { return nil }
+        let requested = active.contains(source) || issues.contains { $0.source == source }
+        guard requested else { return nil }
+        if !active.contains(source) || issues.contains(where: { $0.source == source }) { return .failed }
+        if source == .microphone && meetingMicMuted { return .muted }
+        if meetingLevels.first(where: { $0.source == source })?.looksDigitallySilent == true { return .silent }
+        return .ok
+    }
+
+    /// Amber warning for the capsule: system audio failed or is digitally silent while the
+    /// microphone still records.
+    var systemAudioWarning: String? {
+        switch sourceHealth(.systemAudio) {
+        case .failed: return "System audio stopped. Recording the microphone only."
+        case .silent: return "No system audio is reaching Local Voice."
+        default: return nil
         }
     }
 
@@ -807,8 +969,8 @@ final class AppModel {
         meetingFromCallOffer = true
         recordingCallAppID = offer.detection.appID
         updateCallMonitoring()
-        await startMeeting(title: "\(Self.callAppName(offer.detection)) call", calendar: offer.calendar)
-        if !isMeetingRecording, meetingState == .idle {
+        let started = await startMeeting(title: "\(Self.callAppName(offer.detection)) call", calendar: offer.calendar)
+        if !started {
             meetingFromCallOffer = false
             recordingCallAppID = nil
             updateCallMonitoring()
@@ -827,10 +989,6 @@ final class AppModel {
         }
         pendingCallOffer = nil
         capsule?.hide()
-    }
-
-    func requestCalendarAccess() async {
-        calendarAccess = await services.calendarMonitor.requestAccess()
     }
 
     // MARK: - Meeting transcript actions
@@ -855,6 +1013,8 @@ final class AppModel {
     }
 
     func listMeetings() async -> [MeetingHeader] {
+        // The list is reloaded after every change; the search index follows it.
+        meetingSearchIndex = nil
         let headers = (try? await services.meetingStore.list()) ?? []
         return headers.sorted { $0.createdAt > $1.createdAt }
     }
@@ -871,7 +1031,16 @@ final class AppModel {
     }
 
     func applyEdit(_ operation: MeetingEditOperation, to id: MeetingID) async throws -> MeetingDocumentModel {
-        try await editor(for: id).perform(operation)
+        let updated = try await editor(for: id).perform(operation)
+        meetingSearchIndex = nil
+        if operation.affectsTranscriptText {
+            // Deleted or corrected text must not survive in generated notes or chapters.
+            let header = updated.header
+            if header.notes != nil || !(header.chapters ?? []).isEmpty {
+                refreshMeetingIntelligence(id, trigger: .edited, delay: .seconds(1.5))
+            }
+        }
+        return updated
     }
 
     func finalize(_ id: MeetingID) {
@@ -882,45 +1051,234 @@ final class AppModel {
         finalizeTasks[id] = Task {
             do {
                 // AppModel lives for the whole app session, so a strong capture is fine here.
-                let transcript = try await finalizer.finalize(id, job: job, progress: { progress in
+                _ = try await finalizer.finalize(id, job: job, progress: { progress in
                     Task { @MainActor in self.finalizeStates[id]?.progress = progress }
                 })
                 self.finalizeStates[id] = nil
-                self.generateFinalNotes(id, transcript: transcript)
+                self.refreshMeetingIntelligence(id, trigger: .finalized)
             } catch is CancellationError {
                 self.finalizeStates[id] = FinalizeUIState(job: job, progress: nil, running: false, errorMessage: "Cancelled. The recording and any previous transcript are unchanged.")
             } catch {
                 self.finalizeStates[id] = FinalizeUIState(job: job, progress: nil, running: false, errorMessage: self.finalizeMessage(for: error))
             }
             self.finalizeTasks[id] = nil
-            self.editors[id] = nil
-            self.meetingsRevision += 1
+            // The cached editor stays: its next load re-reads the new derived output and keeps
+            // any edits made meanwhile (dropping it could race an in-flight edits save).
+            self.meetingChanged(id)
         }
     }
 
-    /// After a transcript is published: final title + summary with Apple Intelligence (when
-    /// enabled and available), persisted on the header so the UI, search and MCP all see it.
-    /// Without a model, a calendar title is stored as fallback notes only if none exist yet.
-    private func generateFinalNotes(_ id: MeetingID, transcript: DerivedTranscript) {
+    /// Why meeting intelligence is being (re)generated.
+    enum IntelligenceTrigger {
+        /// A transcript was just published: notes and chapters from scratch.
+        case finalized
+        /// The user edited or deleted transcript text: regenerate only what exists, and clear
+        /// what cannot be regenerated, so removed text never lingers in notes, search or MCP.
+        case edited
+    }
+
+    /// Final title + summary (Apple Intelligence, when enabled and available) and chapters,
+    /// persisted on the header so the UI, search and MCP all see the same thing.
+    ///
+    /// Input is the *visible, edited* transcript (`MeetingDocumentModel.rows`): deleted segments
+    /// are excluded and corrected text replaces the model's. Without a model, a calendar title is
+    /// stored as fallback notes only if none exist yet (after finalize); after an edit, notes that
+    /// cannot be regenerated are replaced by the fallback (or cleared).
+    private func refreshMeetingIntelligence(_ id: MeetingID, trigger: IntelligenceTrigger, delay: Duration = .zero) {
         notesTasks[id]?.cancel()
         let generator = services.notesGenerator
+        let judge = services.chapterJudge
         let store = services.meetingStore
-        let lines = transcript.segments.sorted { $0.start < $1.start }.map(MeetingTranscriptLine.init)
+        if case .edited = trigger { intelligencePending.insert(id) }
         notesTasks[id] = Task {
             // A replaced (cancelled) run must not clear its successor's entry.
-            defer { if !Task.isCancelled { self.notesTasks[id] = nil } }
-            guard !lines.isEmpty, let before = try? await store.loadDocument(id).header else { return }
-            let outcome = await generator.finalNotes(from: lines, calendar: before.calendar)
-            guard !Task.isCancelled, let notes = outcome.notes else { return }
+            defer {
+                if !Task.isCancelled {
+                    self.notesTasks[id] = nil
+                    self.intelligencePending.remove(id)
+                }
+            }
+            if delay > .zero {
+                try? await Task.sleep(for: delay)
+                guard !Task.isCancelled else { return }
+            }
+            guard let document = try? await self.loadDocument(id) else { return }
+            let before = document.header
+            if case .edited = trigger, before.notes == nil, (before.chapters ?? []).isEmpty { return }
+            let lines = document.visibleTranscriptLines
+            let isEdit: Bool
+            if case .edited = trigger { isEdit = true } else { isEdit = false }
+            // After an edit, regenerate only what the meeting already had (each chapter window is
+            // a model call).
+            let wantNotes = !isEdit || before.notes != nil
+            let wantChapters = !isEdit || !(before.chapters ?? []).isEmpty
+            let outcome: MeetingNotesOutcome? = lines.isEmpty || !wantNotes ? nil : await generator.finalNotes(from: lines, calendar: before.calendar)
+            let chapters = lines.isEmpty || !wantChapters ? [] : await Self.chapters(for: lines, judge: judge)
+            guard !Task.isCancelled else { return }
             // Re-read right before writing so a concurrent header change is not clobbered.
             guard var header = try? await store.loadDocument(id).header else { return }
-            if case .fallback = outcome, let existing = header.notes, !existing.isProvisional { return }
-            header.notes = notes
+            switch trigger {
+            case .finalized:
+                if let notes = outcome?.notes {
+                    let keepExisting: Bool
+                    if case .fallback = outcome, let existing = header.notes, !existing.isProvisional { keepExisting = true } else { keepExisting = false }
+                    if !keepExisting { header.notes = notes }
+                }
+                if !chapters.isEmpty { header.chapters = chapters }
+            case .edited:
+                // Generated or fallback (calendar title only, no transcript text), never stale.
+                if wantNotes { header.notes = outcome?.notes }
+                if wantChapters { header.chapters = chapters.isEmpty ? nil : chapters }
+            }
+            guard header != before else { return }
             do {
                 try await store.updateHeader(header)
-                self.meetingsRevision += 1
+                self.meetingChanged(id)
             } catch {
                 LVLog.storage.error("meeting notes save failed")
+            }
+        }
+    }
+
+    /// Post-finalize chapters with `MeetingChapterDetector` (via `LiveChapterTracker`). Empty when
+    /// Apple Intelligence is off or unavailable: chapters are never invented.
+    nonisolated static func chapters(for lines: [MeetingTranscriptLine], judge: any MeetingTopicJudging) async -> [MeetingChapter] {
+        guard let end = lines.map(\.end).max() else { return [] }
+        let tracker = LiveChapterTracker(judge: judge)
+        await tracker.ingest(lines, settledThrough: end)
+        return await tracker.finish(endSeconds: end)
+    }
+
+    /// Records that a meeting's stored content changed: its editor reloads, the list refreshes,
+    /// and the search index is rebuilt on the next query.
+    func meetingChanged(_ id: MeetingID) {
+        meetingRevisions[id, default: 0] += 1
+        meetingsRevision += 1
+        meetingSearchIndex = nil
+    }
+
+    // MARK: - Meeting management
+
+    /// Permanently deletes a meeting (tracks, transcript, edits). Refused while it records or
+    /// finalizes.
+    @discardableResult
+    func deleteMeeting(_ id: MeetingID) async -> Bool {
+        guard canModifyMeeting(id), finalizeTasks[id] == nil else {
+            lastMeetingMessage = "Stop recording and finalizing before deleting this meeting."
+            return false
+        }
+        notesTasks[id]?.cancel()
+        notesTasks[id] = nil
+        intelligencePending.remove(id)
+        do {
+            try await services.meetingStore.delete(id)
+        } catch {
+            lastMeetingMessage = "The meeting could not be deleted."
+            return false
+        }
+        editors[id] = nil
+        finalizeStates[id] = nil
+        readyTranscripts.remove(id)
+        meetingRevisions[id] = nil
+        if case .finished(let shown, _, _, _, _) = capsule?.state.mode, shown == id { capsule?.hide() }
+        meetingsRevision += 1
+        meetingSearchIndex = nil
+        return true
+    }
+
+    /// Renames a meeting (its header title). Refused while it records, because the live session
+    /// owns the header until it stops.
+    @discardableResult
+    func renameMeeting(_ id: MeetingID, to title: String) async -> Bool {
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        guard canModifyMeeting(id) else {
+            lastMeetingMessage = "Stop recording before renaming this meeting."
+            return false
+        }
+        do {
+            var header = try await services.meetingStore.loadDocument(id).header
+            guard header.title != trimmed else { return true }
+            header.title = trimmed
+            try await services.meetingStore.updateHeader(header)
+            meetingChanged(id)
+            return true
+        } catch {
+            lastMeetingMessage = "The meeting could not be renamed."
+            return false
+        }
+    }
+
+    /// False while `id` is the meeting being recorded or stopped.
+    func canModifyMeeting(_ id: MeetingID) -> Bool {
+        switch meetingState {
+        case .recording(let current, _, _), .stopping(let current): return current != id
+        case .idle: return true
+        }
+    }
+
+    /// Meetings matching `query`, best first: BM25 (stemmed, typo-tolerant) over titles, notes,
+    /// chapters and the visible edited transcript, then plain title substring matches.
+    func searchMeetings(_ query: String, in headers: [MeetingHeader]) async -> [MeetingSearchMatch] {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+        let index: TranscriptSearchIndex
+        if let cached = meetingSearchIndex {
+            index = cached
+        } else {
+            var records: [MeetingRecord] = []
+            for header in headers {
+                guard let document = try? await services.meetingStore.loadDocument(header.id) else { continue }
+                records.append(Self.meetingRecord(MeetingDocumentModel(document: document)))
+            }
+            index = TranscriptSearchIndex(meetings: records)
+            meetingSearchIndex = index
+        }
+        var seen: Set<MeetingID> = []
+        var matches: [MeetingSearchMatch] = []
+        for hit in index.search(SearchQuery(trimmed, limit: SearchQuery.maxLimit, kinds: [.title, .notes, .chapter, .segment])) {
+            guard let id = hit.meetingID, seen.insert(id).inserted else { continue }
+            matches.append(MeetingSearchMatch(meetingID: id, snippet: hit.snippet))
+        }
+        for header in headers where !seen.contains(header.id) && header.title.localizedCaseInsensitiveContains(trimmed) {
+            seen.insert(header.id)
+            matches.append(MeetingSearchMatch(meetingID: header.id, snippet: ""))
+        }
+        return matches
+    }
+
+    /// Search record for one meeting: header fields plus visible rows with edits applied (the
+    /// same shape `lvtool` indexes), so deleted segments are never searchable.
+    nonisolated static func meetingRecord(_ document: MeetingDocumentModel) -> MeetingRecord {
+        let segments = document.rows.map { row in
+            MeetingRecord.Segment(id: row.id, start: row.start, end: row.end, speaker: row.speakerLabel,
+                                  source: row.source.rawValue, text: row.text)
+        }
+        return MeetingRecord(header: document.header, segments: segments)
+    }
+
+    // MARK: - System audio test
+
+    /// Briefly runs a system-audio tap so macOS asks for System Audio Recording now, during
+    /// setup, instead of in the middle of the first call.
+    func testSystemAudio() {
+        guard !testingSystemAudio else { return }
+        guard !meetingLifecycleBusy else {
+            systemAudioTestMessage = "A meeting is recording; its capsule already shows system audio health."
+            return
+        }
+        testingSystemAudio = true
+        systemAudioTestMessage = "Listening for system audio… play a sound to check it."
+        Task {
+            let result = await Task.detached { await SystemAudioPermissionProbe.run(duration: .seconds(3)) }.value
+            self.testingSystemAudio = false
+            switch result {
+            case .receivedAudio:
+                self.systemAudioTestMessage = "System audio works. Meetings will record the other participants."
+            case .silent, .noAudioBlocks:
+                self.systemAudioTestMessage = "No sound reached Local Voice. If you allowed access, play something and test again; if you declined, turn on Local Voice under Screen & System Audio Recording."
+            case .failed:
+                self.systemAudioTestMessage = "System audio could not start. Meetings will record the microphone only until it is allowed."
             }
         }
     }
