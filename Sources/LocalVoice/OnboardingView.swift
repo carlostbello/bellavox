@@ -153,6 +153,7 @@ private struct OnboardingStepIndicator: View {
                         .font(.callout.weight(step == current ? .semibold : .regular))
                         .foregroundStyle(step == current ? Color.primary : Color.secondary)
                         .lineLimit(1)
+                        .fixedSize()
                 }
                 if step != OnboardingStep.allCases.last {
                     Rectangle()

@@ -127,6 +127,7 @@ struct PanelDragRegion: NSViewRepresentable {
 
         override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
         override var mouseDownCanMoveWindow: Bool { false }
+        override func resetCursorRects() { addCursorRect(bounds, cursor: .openHand) }
 
         /// Global pointer position (Cocoa screen coordinates) carried by the event itself, so a
         /// window that moved since the event was queued cannot skew the delta.

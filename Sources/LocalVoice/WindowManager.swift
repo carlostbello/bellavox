@@ -25,7 +25,8 @@ final class WindowManager: NSObject, NSWindowDelegate {
         }
         let controller = NSHostingController(rootView: content())
         controller.sizingOptions = []
-        let window = NSWindow(contentViewController: controller)
+        let window = ManagedWindow(contentViewController: controller)
+        window.minimumContentSize = minSize
         window.title = title
         window.styleMask = [.titled, .closable, .miniaturizable, .resizable]
         window.isMovable = true
@@ -87,5 +88,24 @@ final class WindowManager: NSObject, NSWindowDelegate {
     private func activate() {
         NSApp.setActivationPolicy(.regular)
         NSApp.activate()
+    }
+}
+
+/// A managed window whose AppKit `contentMinSize` never drops below `minimumContentSize`. The
+/// hosting controller rewrites `contentMinSize` as it lays out; clamping here keeps the minimum
+/// that tiling, zoom and edge drags honour (`windowWillResize` clamps edge drags as well).
+final class ManagedWindow: NSWindow {
+    var minimumContentSize: NSSize = .zero {
+        didSet { contentMinSize = super.contentMinSize }
+    }
+
+    override var contentMinSize: NSSize {
+        get { super.contentMinSize }
+        set {
+            super.contentMinSize = NSSize(
+                width: max(newValue.width, minimumContentSize.width),
+                height: max(newValue.height, minimumContentSize.height)
+            )
+        }
     }
 }

@@ -27,61 +27,19 @@ struct MeetingsView: View {
     }
 
     var body: some View {
-        NavigationSplitView {
-            List(visibleHeaders, id: \.id, selection: $selection) { header in
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(header.title).lineLimit(1)
-                    HStack(spacing: 6) {
-                        Text(header.createdAt.formatted(date: .abbreviated, time: .shortened))
-                        if header.endedAt == nil { Text("· recording or interrupted") }
-                        if model.finalizeStates[header.id]?.running == true { Text("· finalizing") }
-                    }
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    if let snippet = snippet(for: header.id) {
-                        Text(snippet).font(.caption).foregroundStyle(.secondary).lineLimit(2)
-                    }
-                }
-                .contextMenu {
-                    Button("Rename…") { beginRename(header) }
-                        .disabled(!model.canModifyMeeting(header.id))
-                    Button("Delete…", role: .destructive) { pendingDelete = header }
-                        .disabled(!canDelete(header.id))
-                }
+        // HSplitView rather than NavigationSplitView: hosted in a plain NSWindow the latter
+        // ignored its column width and squeezed the sidebar to ~145 pt, truncating titles.
+        HSplitView {
+            VStack(spacing: 0) {
+                searchField
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 8)
+                Divider()
+                sidebarList
             }
-            .navigationSplitViewColumnWidth(min: 220, ideal: 260)
-            .searchable(text: $searchText, placement: .sidebar, prompt: "Search meetings")
-            .onDeleteCommand {
-                if let selection, let header = headers.first(where: { $0.id == selection }), canDelete(selection) {
-                    pendingDelete = header
-                }
-            }
-            .overlay {
-                if headers.isEmpty {
-                    Text("No meetings yet. Start one from the menu bar, or import a recording.")
-                        .foregroundStyle(.secondary)
-                        .multilineTextAlignment(.center)
-                        .padding()
-                } else if searchMatches?.isEmpty == true {
-                    Text("No meetings match \u{201C}\(searchText)\u{201D}.")
-                        .foregroundStyle(.secondary)
-                        .multilineTextAlignment(.center)
-                        .padding()
-                }
-            }
-            .safeAreaInset(edge: .bottom) { importBar }
-        } detail: {
-            if let selection {
-                MeetingEditorView(
-                    model: model,
-                    meetingID: selection,
-                    onRename: { header in beginRename(header) },
-                    onDelete: { header in pendingDelete = header }
-                )
-                .id(selection)
-            } else {
-                Text("Select a meeting").foregroundStyle(.secondary)
-            }
+            .frame(minWidth: 220, idealWidth: 240, maxWidth: 380, maxHeight: .infinity)
+            detail
+                .frame(minWidth: 500, maxWidth: .infinity, maxHeight: .infinity)
         }
         .task(id: model.meetingsRevision) {
             headers = await model.listMeetings()
@@ -117,6 +75,80 @@ struct MeetingsView: View {
                 .disabled(renameDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             Button("Cancel", role: .cancel) { renaming = nil }
         }
+    }
+
+    private var sidebarList: some View {
+        List(visibleHeaders, id: \.id, selection: $selection) { header in
+            VStack(alignment: .leading, spacing: 2) {
+                Text(header.title).lineLimit(1)
+                HStack(spacing: 6) {
+                    Text(header.createdAt.formatted(date: .abbreviated, time: .shortened))
+                    if header.endedAt == nil { Text("· recording or interrupted") }
+                    if model.finalizeStates[header.id]?.running == true { Text("· finalizing") }
+                }
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                if let snippet = snippet(for: header.id) {
+                    Text(snippet).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                }
+            }
+            .contextMenu {
+                Button("Rename…") { beginRename(header) }
+                    .disabled(!model.canModifyMeeting(header.id))
+                Button("Delete…", role: .destructive) { pendingDelete = header }
+                    .disabled(!canDelete(header.id))
+            }
+        }
+        .onDeleteCommand {
+            if let selection, let header = headers.first(where: { $0.id == selection }), canDelete(selection) {
+                pendingDelete = header
+            }
+        }
+        .overlay {
+            if headers.isEmpty {
+                Text("No meetings yet. Start one from the menu bar, or import a recording.")
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .padding()
+            } else if searchMatches?.isEmpty == true {
+                Text("No meetings match \u{201C}\(searchText)\u{201D}.")
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .padding()
+            }
+        }
+        .safeAreaInset(edge: .bottom) { importBar }
+    }
+
+    @ViewBuilder private var detail: some View {
+        if let selection {
+            MeetingEditorView(
+                model: model,
+                meetingID: selection,
+                onRename: { header in beginRename(header) },
+                onDelete: { header in pendingDelete = header }
+            )
+            .id(selection)
+        } else {
+            Text("Select a meeting").foregroundStyle(.secondary)
+        }
+    }
+
+    private var searchField: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+            TextField("Search meetings", text: $searchText)
+                .textFieldStyle(.plain)
+            if !searchText.isEmpty {
+                Button { searchText = "" } label: { Image(systemName: "xmark.circle.fill") }
+                    .buttonStyle(.borderless)
+                    .foregroundStyle(.secondary)
+                    .accessibilityLabel("Clear search")
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 5)
+        .background(RoundedRectangle(cornerRadius: 7).fill(Color.secondary.opacity(0.1)))
     }
 
     private var deleteAlertShown: Binding<Bool> {
@@ -235,7 +267,7 @@ struct MeetingEditorView: View {
     var body: some View {
         GeometryReader { proxy in
             VStack(alignment: .leading, spacing: 0) {
-                toolbar
+                toolbar(compact: proxy.size.width < 640)
                     .padding(12)
                 Divider()
                 // Banners, notes and chapters grow with the meeting: keep them in their own
@@ -251,7 +283,9 @@ struct MeetingEditorView: View {
                     .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { detailsHeight = $0 }
                 }
                 .scrollBounceBehavior(.basedOnSize)
+                .scrollIndicators(.visible)
                 .frame(height: min(detailsHeight, max(96, proxy.size.height * 0.35)))
+                if detailsHeight > 1 { Divider() }
                 if let document {
                     if document.hasTranscript {
                         HSplitView {
@@ -290,7 +324,8 @@ struct MeetingEditorView: View {
         return false
     }
 
-    private var toolbar: some View {
+    /// `compact` (narrow editor) shows Copy Agent Prompt as an icon so every action stays visible.
+    private func toolbar(compact: Bool) -> some View {
         HStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 2) {
                 Text(document?.header.title ?? "Meeting").font(.title3.weight(.semibold))
@@ -321,9 +356,14 @@ struct MeetingEditorView: View {
             Button {
                 copyAgentPrompt()
             } label: {
-                Label("Copy Agent Prompt", systemImage: "sparkles")
+                if compact {
+                    Image(systemName: "sparkles")
+                } else {
+                    Label("Copy Agent Prompt", systemImage: "sparkles")
+                }
             }
             .fixedSize()
+            .accessibilityLabel("Copy Agent Prompt")
             .help("Copy the transcript wrapped in a summarize / decisions / action-items prompt for an AI assistant. Nothing is sent anywhere.")
             .disabled(document?.hasTranscript != true)
             Menu("Export") {
@@ -401,7 +441,6 @@ struct MeetingEditorView: View {
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 6)
-            Divider()
         } else if !summary.isEmpty || !chapters.isEmpty || !(header.calendar?.attendees.isEmpty ?? true) {
             VStack(alignment: .leading, spacing: 6) {
                 if let notes = header.notes, !summary.isEmpty {
@@ -433,7 +472,6 @@ struct MeetingEditorView: View {
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
             .frame(maxWidth: .infinity, alignment: .leading)
-            Divider()
         }
     }
 

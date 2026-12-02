@@ -274,9 +274,12 @@ struct MeetingCapsuleView: View {
                     if let event {
                         Label(event, systemImage: "calendar")
                             .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                            .frame(maxWidth: 320, alignment: .leading)
                     }
                 }
             }
+            .contentShape(Rectangle())
+            .overlay { PanelDragRegion(onDragEnded: { controller.capsuleDragEnded() }) }
             HStack(spacing: 6) {
                 Button {
                     Task { await model.startMeetingFromOffer() }
@@ -303,7 +306,10 @@ struct MeetingCapsuleView: View {
                     Text(callEnded ? "Call ended" : "Meeting saved").font(.system(size: 13, weight: .semibold))
                     Text("\(title) · \(ElapsedFormat.string(duration))")
                         .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                        .frame(maxWidth: 320, alignment: .leading)
                 }
+                .contentShape(Rectangle())
+                .overlay { PanelDragRegion(onDragEnded: { controller.capsuleDragEnded() }) }
                 Spacer(minLength: 8)
                 Button { controller.hide() } label: { Image(systemName: "xmark") }
                     .buttonStyle(.borderless)
