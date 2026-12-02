@@ -20,6 +20,12 @@ enum UIQA {
             print("LV_UI_QA refused: set LV_DATA_DIR to an isolated test profile")
             return
         }
+        // LV_UI_QA_APPEARANCE=light|dark forces the app appearance for the pass.
+        switch ProcessInfo.processInfo.environment["LV_UI_QA_APPEARANCE"] {
+        case "light": NSApp.appearance = NSAppearance(named: .aqua)
+        case "dark": NSApp.appearance = NSAppearance(named: .darkAqua)
+        default: break
+        }
         let out = URL(fileURLWithPath: dir, isDirectory: true)
         try? FileManager.default.createDirectory(at: out, withIntermediateDirectories: true)
         Task { @MainActor in
@@ -78,11 +84,12 @@ enum UIQA {
         }
         let history = model.services.historyStore
         if (try? await history.recent(limit: 1))?.isEmpty ?? true {
+            // Oldest first, so the long entry (appended last) is the newest and selected first.
             for index in 0..<150 {
-                let text = index == 0
+                let text = index == 149
                     ? Array(repeating: "This is a deliberately long dictation used to check wrapping and scrolling in the history inspector.", count: 30).joined(separator: " ")
                     : "Dictation \(index + 1): please send the updated deck to the team before the review tomorrow morning."
-                try? await history.append(DictationEntry(createdAt: now.addingTimeInterval(Double(-index) * 600), rawText: "um " + text, finalText: text, cleanupApplied: true, outcome: "pasted", durationSeconds: 12, targetBundleID: "com.apple.TextEdit"))
+                try? await history.append(DictationEntry(createdAt: now.addingTimeInterval(Double(index - 150) * 600), rawText: "um " + text, finalText: text, cleanupApplied: true, outcome: "pasted", durationSeconds: 12, targetBundleID: "com.apple.TextEdit"))
             }
         }
         model.meetingsRevision += 1
@@ -208,6 +215,11 @@ enum UIQA {
             capsule.showOffer(app: "Zoom", event: "Quarterly planning sync with a very long calendar event title that keeps going")
             await pump()
             await overlay("capsule-offer", window: capsule.panelForQA, dragClick: false)
+            if let first = try? await model.services.meetingStore.list().first {
+                capsule.showFinished(first.id, title: UIQA.longTitle, duration: 3_725, callEnded: true, warning: "System audio stopped for 2 minutes; the other side may be missing from the transcript.")
+                await pump()
+                await overlay("capsule-finished", window: capsule.panelForQA, dragClick: false)
+            }
             capsule.hide()
 
             model.openPasteLastPicker()
@@ -308,7 +320,7 @@ enum UIQA {
                 guard let doc = sv.documentView else { continue }
                 let y = toBottom ? (doc.isFlipped ? max(0, doc.frame.height - sv.contentView.bounds.height) : 0)
                                  : (doc.isFlipped ? 0 : max(0, doc.frame.height - sv.contentView.bounds.height))
-                sv.contentView.scroll(to: NSPoint(x: 0, y: y))
+                sv.contentView.scroll(to: NSPoint(x: sv.contentView.bounds.minX, y: y))
                 sv.reflectScrolledClipView(sv.contentView)
             }
         }
