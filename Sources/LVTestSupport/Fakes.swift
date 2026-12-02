@@ -141,14 +141,21 @@ public actor FakeDelivery: TextDelivering {
     public var outcome: DeliveryOutcome
     public private(set) var delivered: [(JobID, String)] = []
     public private(set) var copied: [String] = []
-    public init(outcome: DeliveryOutcome = .pasted) { self.outcome = outcome }
+    public init(outcome: DeliveryOutcome = .pasted, copySucceeds: Bool = true) {
+        self.outcome = outcome
+        self.copySucceeds = copySucceeds
+    }
     public func setOutcome(_ o: DeliveryOutcome) { outcome = o }
     public func deliver(_ text: String, job: JobID, to target: DeliveryTarget, isCurrent: @escaping @Sendable () async -> Bool) async -> DeliveryOutcome {
         guard await isCurrent() else { return .cancelled }
         delivered.append((job, text))
         return outcome
     }
-    public func copyForRecovery(_ text: String) async { copied.append(text) }
+    /// Copy mode: whether `copyForRecovery` reports success.
+    public var copySucceeds = true
+    public func setCopySucceeds(_ value: Bool) { copySucceeds = value }
+    @discardableResult
+    public func copyForRecovery(_ text: String) async -> Bool { copied.append(text); return copySucceeds }
     public func pasteLast(_ text: String) async -> DeliveryOutcome { delivered.append((JobID(), text)); return outcome }
 }
 

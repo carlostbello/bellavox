@@ -54,10 +54,12 @@ struct Harness {
         output: DictationOutputSettings = DictationOutputSettings(),
         style: DictationStyle? = nil,
         rules: any TextRuleApplying = UppercaseRules(),
-        clipboard: String? = nil
+        clipboard: String? = nil,
+        autoPaste: @escaping @Sendable () async -> Bool = { true },
+        copySucceeds: Bool = true
     ) {
         scheduler = FakeScheduler(asrResult: asr, delayNanoseconds: delayMilliseconds * 1_000_000)
-        delivery = FakeDelivery(outcome: deliveryOutcome)
+        delivery = FakeDelivery(outcome: deliveryOutcome, copySucceeds: copySucceeds)
         cleaner = StubCleaner(outcome: cleanupOutcome)
         let probeTarget = target
         var resolvedOutput = output
@@ -80,7 +82,8 @@ struct Harness {
             clipboardText: { [clipboardReads] in
                 clipboardReads.increment()
                 return clipboard
-            }
+            },
+            autoPasteAllowed: autoPaste
         )
     }
 

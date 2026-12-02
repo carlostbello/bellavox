@@ -122,7 +122,8 @@ final class AppServices {
         self.delivery = delivery
         self.pasteboardDelivery = delivery
         self.probe = probe
-        self.permissions = SystemPermissions()
+        let permissions = SystemPermissions()
+        self.permissions = permissions
         self.rules = rules
         self.cleaner = cleaner
         self.foundationCleaner = cleaner
@@ -144,7 +145,14 @@ final class AppServices {
             modelAvailable: { assetsForStatus?.quickStatus(.asr) == .ready },
             onSessionEnded: { hotkeys.sessionEnded() },
             onPipelineEnded: { hotkeys.finalizingEnded() },
-            clipboardText: { await SystemPasteboard.currentPlainText() }
+            clipboardText: { await SystemPasteboard.currentPlainText() },
+            // Auto-paste only in the opt-in enhanced mode *and* while Accessibility is trusted
+            // (re-checked per dictation, so a revoked grant falls back to copying). The setting
+            // is checked first, so copy mode never even queries Accessibility here.
+            autoPasteAllowed: { [permissions] in
+                guard await settingsStore.loadSettings().accessibilityEnhancedMode else { return false }
+                return permissions.accessibility() == .granted
+            }
         )
         self.meetingSession = MeetingSession(store: meetingStore, capture: meetingCapture)
         // Never treat this app's own capture as a call, whatever its bundle identifier.

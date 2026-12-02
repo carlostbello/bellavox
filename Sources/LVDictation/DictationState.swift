@@ -10,6 +10,8 @@ public enum DictationState: Sendable, Equatable {
     case delivering
     /// Delivery refused a guard; the text is available via Paste Last / Copy Last.
     case held(DeliveryHoldReason)
+    /// Copy mode (no Accessibility needed): the result is on the clipboard for a manual ⌘V.
+    case copied
     /// The clip was silence; nothing pasted.
     case noSpeech
     /// Non-sensitive error code, e.g. `capture.microphonePermissionDenied`.
@@ -53,6 +55,7 @@ public struct DictationResultRecord: Sendable, Equatable {
 /// Outcome codes written to history. Non-sensitive.
 public enum DictationOutcomeCode {
     public static let pasted = "pasted"
+    public static let copied = "copied"
     public static let superseded = "superseded"
     public static func held(_ reason: DeliveryHoldReason) -> String { "held.\(reason.rawValue)" }
 }

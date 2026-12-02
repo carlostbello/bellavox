@@ -11,6 +11,9 @@ final class PasteLastPickerModel {
     var query = ""
     var selectedID: UUID?
     var message: String?
+    /// Enhanced (Accessibility) mode: Return pastes. Copy mode: Return copies and closes, then
+    /// the user presses ⌘V.
+    var canPaste = false
 
     var filtered: [DictationEntry] {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -80,6 +83,7 @@ final class PasteLastPickerController: NSObject, NSWindowDelegate {
 
     private func present() {
         state.entries = model.history
+        state.canPaste = model.enhancedModeActive
         state.query = ""
         state.message = nil
         state.selectedID = state.entries.first?.id
@@ -124,6 +128,11 @@ final class PasteLastPickerController: NSObject, NSWindowDelegate {
 
     private func paste(_ entry: DictationEntry) {
         close()
+        guard state.canPaste else {
+            // Copy mode: copy and close; the HUD confirms "Copied — press ⌘V".
+            Task { await model.copy(text: entry.finalText) }
+            return
+        }
         // Delivery re-checks focus, secure input and editability in the frontmost app.
         Task { await model.paste(text: entry.finalText) }
     }
@@ -269,7 +278,7 @@ struct PasteLastPickerView: View {
                     .foregroundStyle(.tertiary)
                     .accessibilityHidden(true)
                 Hint(keys: "↑↓", label: "Navigate")
-                Hint(keys: "↩", label: "Paste")
+                Hint(keys: "↩", label: state.canPaste ? "Paste" : "Copy & close")
                 Hint(keys: "⌘C", label: "Copy")
                 Hint(keys: "esc", label: "Close")
             }
@@ -277,11 +286,18 @@ struct PasteLastPickerView: View {
             .overlay { PanelDragRegion(onDragEnded: moved) }
             .help("Drag to move")
             Spacer()
-            Button("Copy") { if let entry = state.selected { copy(entry) } }
-                .disabled(state.selected == nil)
-            Button("Paste") { if let entry = state.selected { paste(entry) } }
-                .buttonStyle(.borderedProminent)
-                .disabled(state.selected == nil)
+            if state.canPaste {
+                Button("Copy") { if let entry = state.selected { copy(entry) } }
+                    .disabled(state.selected == nil)
+                Button("Paste") { if let entry = state.selected { paste(entry) } }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(state.selected == nil)
+            } else {
+                // No Accessibility: copy, then ⌘V in your app.
+                Button("Copy & Close") { if let entry = state.selected { paste(entry) } }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(state.selected == nil)
+            }
         }
         .controlSize(.small)
         .padding(.horizontal, 12)

@@ -19,7 +19,33 @@ struct SettingsView: View {
                 }
             }
 
-            Section("Hotkey") {
+            Section {
+                Toggle(isOn: $model.settings.accessibilityEnhancedMode) {
+                    Text("Enhanced mode")
+                    Text("Global hotkey, Esc / Space control, ⌥⇧V and automatic paste. Needs Accessibility, which may need an administrator.")
+                }
+                LabeledContent("Dictation output") {
+                    Text(model.enhancedModeActive ? "Pasted automatically" : "Copied — press ⌘V to paste")
+                        .foregroundStyle(.secondary)
+                }
+                if model.settings.accessibilityEnhancedMode && model.accessibilityPermission != .granted {
+                    Text("Accessibility is not allowed for this copy of Local Voice, so dictation keeps copying. Start and stop it from the menu bar.")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                    HStack {
+                        Button("Request Accessibility") { model.promptAccessibility() }
+                        Button("Open System Settings") { model.openSystemSettings(.accessibility) }
+                    }
+                } else if !model.settings.accessibilityEnhancedMode {
+                    Text("Start, stop and cancel dictation, and copy earlier results, from the menu bar. No Accessibility permission is needed.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            } header: {
+                Text("Dictation")
+            }
+
+            Section("Hotkey (enhanced mode)") {
                 Picker("Trigger key", selection: $model.settings.hotkey.trigger) {
                     ForEach(HotkeyConfiguration.Trigger.allCases, id: \.self) { trigger in
                         Text(Self.triggerName(trigger)).tag(trigger)
@@ -41,6 +67,7 @@ struct SettingsView: View {
                     .help("Dictations longer than \(Int(HotkeyConfiguration.longDictationSeconds)) s need a second Esc within \(Int(HotkeyConfiguration.cancelConfirmWindowSeconds)) s.")
                 Toggle("⌥⇧V opens the Paste Last picker", isOn: $model.settings.hotkey.pasteLastPickerShortcut)
             }
+            .disabled(!model.settings.accessibilityEnhancedMode)
 
             Section("Dictation style") {
                 Picker("Style", selection: $model.settings.dictationStyle) {

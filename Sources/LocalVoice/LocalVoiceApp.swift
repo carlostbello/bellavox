@@ -94,22 +94,28 @@ struct MenuContent: View {
             Task { await model.toggleDictation() }
         }
         .disabled(model.asrStatus != .ready)
-        Button("Paste Last") {
-            Task { await model.pasteLast() }
+        // Esc without the hotkey: discards the recording or the dictation still processing.
+        Button("Cancel Dictation") {
+            Task { await model.cancelDictation() }
         }
-        .disabled(!model.hasLastResult)
+        .disabled(!model.dictationState.isBusy)
+        // Paste needs Accessibility (enhanced mode). Copy mode copies, then you press ⌘V.
+        if model.enhancedModeActive {
+            Button("Paste Last") {
+                Task { await model.pasteLast() }
+            }
+            .disabled(!model.hasLastResult)
+        }
         Button("Copy Last") {
             Task { await model.copyLast() }
         }
         .disabled(!model.hasLastResult)
-        Button("Paste from History…") {
-            // Let the menu close first so the picker opens over the user's app.
-            Task {
-                try? await Task.sleep(for: .milliseconds(150))
-                model.openPasteLastPicker()
-            }
+        if model.enhancedModeActive {
+            Button("Paste from History…") { openPicker() }
+                .keyboardShortcut("v", modifiers: [.option, .shift])
+        } else {
+            Button("Copy from History…") { openPicker() }
         }
-        .keyboardShortcut("v", modifiers: [.option, .shift])
         Button("Dictation History…") { model.openHistory() }
         Divider()
         Button(model.startingMeeting ? "Starting Meeting…" : model.isMeetingStopping ? "Stopping Meeting…" : model.isMeetingRecording ? "Stop Meeting (\(ElapsedFormat.string(model.meetingElapsed)))" : "Start Meeting") {
@@ -123,5 +129,13 @@ struct MenuContent: View {
         Divider()
         Button("Quit Local Voice") { NSApp.terminate(nil) }
             .keyboardShortcut("q")
+    }
+
+    private func openPicker() {
+        // Let the menu close first so the picker opens over the user's app.
+        Task {
+            try? await Task.sleep(for: .milliseconds(150))
+            model.openPasteLastPicker()
+        }
     }
 }

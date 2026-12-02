@@ -139,6 +139,20 @@ struct ContractTypeTests {
         #expect(!wrongType.restoreClipboard)
     }
 
+    /// Saved settings from before enhanced mode existed (or with a corrupt value) must never
+    /// turn on the Accessibility-dependent mode.
+    @Test func enhancedModeIsOffByDefaultAndNeverImplied() throws {
+        #expect(!AppSettings().accessibilityEnhancedMode)
+        let legacy = try JSONDecoder().decode(AppSettings.self, from: Data(#"{"onboardingCompleted":true,"restoreClipboard":true,"hotkey":{"trigger":"rightOption"}}"#.utf8))
+        #expect(!legacy.accessibilityEnhancedMode)
+        let wrongType = try JSONDecoder().decode(AppSettings.self, from: Data(#"{"accessibilityEnhancedMode":"yes"}"#.utf8))
+        #expect(!wrongType.accessibilityEnhancedMode)
+        var on = AppSettings()
+        on.accessibilityEnhancedMode = true
+        let back = try JSONDecoder().decode(AppSettings.self, from: JSONEncoder().encode(on))
+        #expect(back.accessibilityEnhancedMode)
+    }
+
     @Test func settingsRoundTripAndUnknownStyleFallsBack() throws {
         var settings = AppSettings()
         settings.dictationStyle = .notes

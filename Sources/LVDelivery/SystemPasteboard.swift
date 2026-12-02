@@ -86,6 +86,10 @@ public final class SystemPasteboard: PasteboardAccess {
         return pasteboard.changeCount
     }
 
+    public func holdsPlain(_ text: String) -> Bool {
+        pasteboard.string(forType: .string) == text
+    }
+
     public func restore(_ snapshot: PasteboardSnapshot) -> Int {
         _ = pasteboard.prepareForNewContents(with: .currentHostOnly)
         let items: [NSPasteboardItem] = snapshot.items.map { entry in

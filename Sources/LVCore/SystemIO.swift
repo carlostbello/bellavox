@@ -143,6 +143,8 @@ public enum DeliveryHoldReason: String, Sendable, Codable, Equatable {
     case noAccessibility
     case clipboardContended
     case emptyText
+    /// Copy mode: writing the result to the clipboard failed (it stays in history / Copy Last).
+    case copyFailed
 }
 
 public enum DeliveryOutcome: Sendable, Equatable {
@@ -158,8 +160,10 @@ public protocol DeliveryTargetProbing: Sendable {
 public protocol TextDelivering: Sendable {
     /// Guarded paste. `isCurrent` is re-checked immediately before the paste keystroke.
     func deliver(_ text: String, job: JobID, to target: DeliveryTarget, isCurrent: @escaping @Sendable () async -> Bool) async -> DeliveryOutcome
-    /// Explicit user action: copy without transient markers.
-    func copyForRecovery(_ text: String) async
+    /// Explicit user action (or copy mode): copy without transient markers. Returns false when
+    /// the clipboard did not end up holding `text`.
+    @discardableResult
+    func copyForRecovery(_ text: String) async -> Bool
     /// Explicit user action: paste into the current frontmost app after the same safety gates.
     func pasteLast(_ text: String) async -> DeliveryOutcome
 }

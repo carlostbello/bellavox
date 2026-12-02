@@ -107,6 +107,7 @@ enum DictationEntryFormat {
 
     static func outcomeText(_ outcome: String) -> String {
         if outcome == DictationOutcomeCode.pasted { return "Pasted" }
+        if outcome == DictationOutcomeCode.copied { return "Copied to clipboard" }
         if outcome == DictationOutcomeCode.superseded { return "Kept (superseded)" }
         if outcome.hasPrefix("held.") {
             let reason = DeliveryHoldReason(rawValue: String(outcome.dropFirst(5)))

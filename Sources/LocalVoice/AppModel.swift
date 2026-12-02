@@ -73,6 +73,19 @@ final class AppModel {
     var asrStatus: ModelAssetStatus = .notProvisioned
     var diarizerStatus: ModelAssetStatus = .notProvisioned
     var hotkeyActive = false
+    #if DEBUG
+    /// Debug/QA: how many times this session asked macOS to show the Accessibility prompt.
+    @ObservationIgnored private(set) var accessibilityPromptCount = 0
+    #endif
+    /// The input mode last applied (hotkey started/stopped), so a settings save re-applies it
+    /// only when the user actually switched modes.
+    @ObservationIgnored private var appliedEnhancedMode: Bool?
+
+    /// Enhanced mode is in effect: the user opted in *and* Accessibility is trusted. Otherwise
+    /// dictation copies its result (manual ⌘V) and is driven from the menu.
+    var enhancedModeActive: Bool {
+        settings.accessibilityEnhancedMode && accessibilityPermission == .granted
+    }
     var cleanupAvailability: CleanupAvailability = .disabledByUser
     /// On-device model availability independent of the cleanup toggle (shown during setup).
     var appleIntelligenceAvailability: CleanupAvailability = .unavailable(reason: "checking")
@@ -189,8 +202,9 @@ final class AppModel {
             await runRetention()
             if !settings.onboardingCompleted {
                 openOnboarding()
-            } else if !hotkeyActive {
-                // Accessibility may be granted later in System Settings; pick it up without a relaunch.
+            } else if settings.accessibilityEnhancedMode && !hotkeyActive {
+                // Enhanced mode only: Accessibility may be granted later in System Settings; pick
+                // it up without a relaunch. Copy mode never polls or prompts for it.
                 startPermissionPolling()
             }
             prewarmIfReady()
@@ -217,7 +231,7 @@ final class AppModel {
     /// held for Paste Last, so an open History window updates live.
     static func shouldReloadHistory(after previous: DictationState, now state: DictationState) -> Bool {
         switch state {
-        case .held: return true
+        case .held, .copied: return true
         case .idle: return previous != .idle
         default: return false
         }
@@ -274,7 +288,7 @@ final class AppModel {
         switch dictationState {
         case .recording(_, let muted): return muted ? "mic.slash.fill" : "mic.fill"
         case .transcribing, .cleaning, .delivering: return "ellipsis.circle"
-        case .held: return "doc.on.clipboard"
+        case .held, .copied: return "doc.on.clipboard"
         case .modelMissing, .failed: return "exclamationmark.triangle"
         case .idle, .noSpeech: return asrStatus == .ready ? "waveform" : "exclamationmark.triangle"
         }
@@ -284,12 +298,16 @@ final class AppModel {
         if case .recording = meetingState { return "Recording meeting" }
         if asrStatus != .ready { return "Speech model missing" }
         switch dictationState {
-        case .idle: return hotkeyActive ? "Ready" : "Ready (hotkey needs Accessibility)"
+        case .idle:
+            if settings.accessibilityEnhancedMode && !hotkeyActive { return "Ready (enhanced mode paused: needs Accessibility)" }
+            return "Ready"
         case .recording(let mode, let muted): return muted ? "Muted" : (mode == .handsFree ? "Recording (hands-free)" : "Recording")
         case .transcribing: return "Transcribing…"
         case .cleaning: return "Cleaning up…"
-        case .delivering: return "Pasting…"
-        case .held: return "Held: Paste Last available"
+        case .delivering: return enhancedModeActive ? "Pasting…" : "Copying…"
+        case .copied: return "Copied — press ⌘V to paste"
+        case .held(.copyFailed): return "Couldn't copy: use Copy Last"
+        case .held: return enhancedModeActive ? "Held: Paste Last available" : "Held: use Copy Last"
         case .noSpeech: return "No speech"
         case .failed(let code): return HUDText.failure(code)
         case .modelMissing: return "Speech model missing"
@@ -346,6 +364,9 @@ final class AppModel {
         microphonePermission = await services.permissions.microphone()
         accessibilityPermission = services.permissions.accessibility()
         calendarAccess = services.calendarMonitor.access()
+        // Revoked while the hotkey ran: stop it (copy mode takes over; nothing is prompted).
+        if hotkeyActive && accessibilityPermission != .granted { stopHotkeys() }
+        hud?.setEnhanced(enhancedModeActive)
     }
 
     /// Everything the setup assistant shows: permissions, model verification and on-device
@@ -418,6 +439,8 @@ final class AppModel {
 
     func startHotkeysIfPossible() async {
         guard !hotkeyActive else { return }
+        // The global hotkey is part of the opt-in enhanced mode only.
+        guard settings.accessibilityEnhancedMode else { return }
         guard services.permissions.accessibility() == .granted else { return }
         do {
             let intents = try services.hotkeys.start(settings.hotkey)
@@ -446,9 +469,44 @@ final class AppModel {
         microphonePermission = await services.permissions.requestMicrophone()
     }
 
+    /// Explicit user action only (Settings / Setup "Enhanced mode"); never called automatically.
     func promptAccessibility() {
+        #if DEBUG
+        accessibilityPromptCount += 1
+        #endif
         services.permissions.promptAccessibility()
         startPermissionPolling()
+    }
+
+    func stopHotkeys() {
+        guard hotkeyActive else { return }
+        services.hotkeys.stop()
+        intentTask?.cancel()
+        intentTask = nil
+        hotkeyActive = false
+    }
+
+    /// Applies the saved input mode: enhanced mode starts the hotkey when Accessibility is
+    /// trusted (and watches for a later grant); copy mode stops it. Never prompts.
+    private func applyInputMode() {
+        appliedEnhancedMode = settings.accessibilityEnhancedMode
+        if settings.accessibilityEnhancedMode {
+            Task {
+                await refreshPermissions()
+                await startHotkeysIfPossible()
+                if !hotkeyActive { startPermissionPolling() }
+                hud?.setEnhanced(enhancedModeActive)
+            }
+        } else {
+            // A running permission poll ends on its own once nothing else is pending.
+            stopHotkeys()
+            hud?.setEnhanced(false)
+        }
+    }
+
+    /// Menu: discard the dictation being recorded or processed (Esc without the hotkey).
+    func cancelDictation() async {
+        await services.coordinator.cancelManual()
     }
 
     /// Re-checks permissions (no notifications exist for TCC): every 2 s while the setup
@@ -463,7 +521,9 @@ final class AppModel {
                 await self.refreshPermissions()
                 if self.accessibilityPermission == .granted { await self.startHotkeysIfPossible() }
                 let setupOpen = self.windows.isOpen(id: Self.onboardingWindowID)
-                if self.accessibilityPermission == .granted && (self.microphonePermission == .granted || !setupOpen) { break }
+                // Copy mode never waits for Accessibility: stop once nothing else is pending.
+                let accessibilitySettled = self.accessibilityPermission == .granted || !self.settings.accessibilityEnhancedMode
+                if accessibilitySettled && (self.microphonePermission == .granted || !setupOpen) { break }
                 try? await Task.sleep(for: .seconds(setupOpen ? 2 : 5))
             }
             self?.permissionPoll = nil
@@ -597,6 +657,7 @@ final class AppModel {
         settingsLoaded = true
         applyOverlayPrivacy()
         updateCallMonitoring()
+        applyInputMode()
         await services.applySettings(settings)
         await refreshCleanupAvailability()
         await reloadHistory()
@@ -606,6 +667,7 @@ final class AppModel {
         guard settingsLoaded else { return }
         applyOverlayPrivacy()
         updateCallMonitoring()
+        if settings.accessibilityEnhancedMode != appliedEnhancedMode { applyInputMode() }
         let snapshot = settings
         let store = services.settingsStore
         Task {

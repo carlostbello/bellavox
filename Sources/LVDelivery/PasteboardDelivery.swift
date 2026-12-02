@@ -44,12 +44,15 @@ public actor PasteboardDelivery: TextDelivering {
         return outcome
     }
 
-    public func copyForRecovery(_ text: String) async {
+    @discardableResult
+    public func copyForRecovery(_ text: String) async -> Bool {
         await acquire()
         defer { release() }
         let pasteboard = paster.pasteboard
         _ = await pasteboard.writePlain(text)
-        LVLog.delivery.info("copied for recovery")
+        let ok = await pasteboard.holdsPlain(text)
+        LVLog.delivery.info("copied ok=\(ok, privacy: .public)")
+        return ok
     }
 
     public func pasteLast(_ text: String) async -> DeliveryOutcome {

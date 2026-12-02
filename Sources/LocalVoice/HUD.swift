@@ -19,19 +19,26 @@ final class HUDViewModel {
     var level: Float = 0
     /// Short instruction shown instead of the title (e.g. the long-dictation cancel confirmation).
     var hint: String?
+    /// Enhanced (Accessibility) mode: hotkey + automatic paste. Otherwise copy mode: no Paste
+    /// buttons and no hotkey hints.
+    var enhanced = false
 }
 
 enum HUDText {
-    static func title(_ state: DictationState) -> String {
+    static func title(_ state: DictationState, enhanced: Bool = true) -> String {
         switch state {
         case .idle: return ""
         case .recording(let mode, let muted):
             if muted { return "Muted" }
+            guard enhanced else { return "Recording · Stop Dictation in the menu bar" }
             return mode == .handsFree ? "Hands-free · Hold Space to mute" : "Recording"
         case .transcribing: return "Transcribing…"
         case .cleaning: return "Cleaning up…"
-        case .delivering: return "Pasting…"
-        case .held(let reason): return "Held (\(holdReason(reason))): Paste Last available"
+        case .delivering: return enhanced ? "Pasting…" : "Copying…"
+        case .copied: return "Copied — press ⌘V to paste"
+        case .held(.copyFailed): return "Couldn't copy · use Copy Last in the menu"
+        case .held(let reason):
+            return enhanced ? "Held (\(holdReason(reason))): Paste Last available" : "Held (\(holdReason(reason))): Copy to paste it yourself"
         case .noSpeech: return "No speech"
         case .failed(let code): return failure(code)
         case .modelMissing: return "Model missing · open Setup to import"
@@ -47,6 +54,7 @@ enum HUDText {
         case .noAccessibility: return "needs Accessibility"
         case .clipboardContended: return "clipboard busy"
         case .emptyText: return "nothing to paste"
+        case .copyFailed: return "clipboard unavailable"
         }
     }
 
@@ -62,6 +70,7 @@ enum HUDText {
         case .recording: return "mic.fill"
         case .transcribing, .cleaning, .delivering: return "waveform"
         case .held: return "doc.on.clipboard"
+        case .copied: return "checkmark.circle.fill"
         case .noSpeech: return "speaker.slash"
         case .failed, .modelMissing: return "exclamationmark.triangle.fill"
         case .idle: return "waveform"
@@ -149,6 +158,11 @@ final class HUDController {
         }
     }
 
+    /// Copy mode vs enhanced (Accessibility) mode; changes wording and hides Paste buttons.
+    func setEnhanced(_ enhanced: Bool) {
+        viewModel.enhanced = enhanced
+    }
+
     func update(_ state: DictationState) {
         viewModel.state = state
         if !state.isRecording {
@@ -227,7 +241,7 @@ struct HUDView: View {
             HStack(spacing: 10) {
                 Image(systemName: HUDText.symbol(viewModel.state))
                     .foregroundStyle(iconColor)
-                Text(viewModel.hint ?? HUDText.title(viewModel.state))
+                Text(viewModel.hint ?? HUDText.title(viewModel.state, enhanced: viewModel.enhanced))
                     .font(.system(size: 13, weight: .medium))
                     .foregroundStyle(viewModel.hint == nil ? Color.primary : Color.orange)
                     .lineLimit(1)
@@ -243,7 +257,8 @@ struct HUDView: View {
                     .frame(width: 44, height: 10)
             }
             if case .held = viewModel.state {
-                Button("Paste Last", action: pasteLast)
+                // Paste needs Accessibility; copy mode offers Copy only (then ⌘V).
+                if viewModel.enhanced { Button("Paste Last", action: pasteLast) }
                 Button("Copy", action: copyLast)
                 Button(action: dismiss) { Image(systemName: "xmark") }
                     .buttonStyle(.borderless)
@@ -260,7 +275,8 @@ struct HUDView: View {
     private var iconColor: Color {
         switch viewModel.state {
         case .recording(_, false): return .red
-        case .failed, .modelMissing: return .orange
+        case .failed, .modelMissing, .held(.copyFailed): return .orange
+        case .copied: return .green
         default: return .secondary
         }
     }

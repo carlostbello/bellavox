@@ -43,11 +43,18 @@ final class FakePasteboard: PasteboardAccess {
         return changeCount
     }
 
+    /// Simulates a clipboard that refuses writes (another app holding it, sandbox, etc.).
+    var rejectPlainWrites = false
+
     func writePlain(_ text: String) -> Int {
         plainWrites.append(text)
         changeCount += 1
-        items = [["public.utf8-plain-text": Data(text.utf8)]]
+        items = rejectPlainWrites ? [] : [["public.utf8-plain-text": Data(text.utf8)]]
         return changeCount
+    }
+
+    func holdsPlain(_ text: String) -> Bool {
+        items.first?["public.utf8-plain-text"] == Data(text.utf8)
     }
 
     func restore(_ snapshot: PasteboardSnapshot) -> Int {
@@ -332,10 +339,20 @@ final class DurationBox: @unchecked Sendable {
     @Test func copyForRecoveryWritesPlainWithoutMarkers() async {
         let pb = FakePasteboard()
         let delivery = PasteboardDelivery(settings: AppSettings(), pasteboard: pb, focus: FakeFocus(), poster: FakePoster(), sleep: { _ in })
-        await delivery.copyForRecovery("recover me")
+        #expect(await delivery.copyForRecovery("recover me"))
         #expect(pb.plainWrites == ["recover me"])
         #expect(pb.transientWrites.isEmpty)
         #expect(pb.items.first?[PasteboardMarkers.transient] == nil)
+    }
+
+    @Test func copyForRecoveryReportsAFailedWrite() async {
+        let pb = FakePasteboard()
+        pb.rejectPlainWrites = true
+        let focus = FakeFocus()
+        let poster = FakePoster()
+        let delivery = PasteboardDelivery(settings: AppSettings(), pasteboard: pb, focus: focus, poster: poster, sleep: { _ in })
+        #expect(await delivery.copyForRecovery("recover me") == false)
+        #expect(poster.pastes == 0)
     }
 
     @Test func pasteLastTargetsCurrentFrontmostAndRunsGates() async {

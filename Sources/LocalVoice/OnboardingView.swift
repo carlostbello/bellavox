@@ -10,7 +10,9 @@ import SwiftUI
 /// Voice" or "Skip Setup"), and any time from the menu bar or Settings ("Run Setup Assistant…").
 struct OnboardingView: View {
     @Bindable var model: AppModel
-    @ViewState private var step: OnboardingStep = .welcome
+    @ViewState private var step: OnboardingStep = Self.initialStep
+    /// Debug/QA only changes this (to capture a later step); the app always starts at Welcome.
+    @MainActor static var initialStep: OnboardingStep = .welcome
     /// Set after "Start Using Local Voice" was clicked without a speech model.
     @ViewState private var missingModelWarning = false
 
@@ -196,7 +198,7 @@ private struct WelcomeStep: View {
                 FeatureRow(
                     symbol: "mic",
                     title: "Dictate into any app",
-                    detail: "Hold \(SettingsView.triggerName(model.settings.hotkey.trigger)) to talk, release to paste. A quick tap starts hands-free mode."
+                    detail: "Start and stop dictation from the menu bar; the text is copied for you to paste with ⌘V. Optional enhanced mode adds a global hotkey and automatic paste."
                 )
                 FeatureRow(
                     symbol: "person.2.wave.2",
@@ -240,13 +242,13 @@ private struct FeatureRow: View {
 // MARK: - Step 2: Permissions
 
 private struct PermissionsStep: View {
-    let model: AppModel
+    @Bindable var model: AppModel
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             StepHeader(
                 title: "Permissions",
-                subtitle: "macOS asks before Local Voice can listen or paste. Status updates when you come back from System Settings."
+                subtitle: "macOS asks before Local Voice can listen. Only the microphone is needed to dictate. Status updates when you come back from System Settings."
             ) {
                 Button {
                     Task { await model.refreshSetupStatus() }
@@ -276,16 +278,19 @@ private struct PermissionsStep: View {
 
             SetupCard(
                 symbol: "accessibility",
-                title: "Accessibility",
-                detail: "Powers the global hotkey and pastes into the app you were using. Local Voice never presses Return for you.",
+                title: "Enhanced Mode (Accessibility)",
+                optional: true,
+                detail: "Not needed to dictate. Without it, start and stop from the menu bar and press ⌘V to paste the copied text. Turn it on only if you want the global \(SettingsView.triggerName(model.settings.hotkey.trigger)) hotkey, Esc / Space control and automatic paste; macOS then requires Accessibility, which may need an administrator.",
                 badge: accessibilityBadge
             ) {
-                if model.accessibilityPermission != .granted {
-                    Button("Prompt for Access") { model.promptAccessibility() }
-                        .buttonStyle(.borderedProminent)
-                    Button("Open System Settings") { model.openSystemSettings(.accessibility) }
-                } else if !model.hotkeyActive {
-                    Button("Start Hotkey") { Task { await model.startHotkeysIfPossible() } }
+                VStack(alignment: .leading, spacing: 6) {
+                    Toggle("Use enhanced mode", isOn: $model.settings.accessibilityEnhancedMode)
+                    if model.settings.accessibilityEnhancedMode && model.accessibilityPermission != .granted {
+                        HStack(spacing: 8) {
+                            Button("Request Accessibility") { model.promptAccessibility() }
+                            Button("Open System Settings") { model.openSystemSettings(.accessibility) }
+                        }
+                    }
                 }
             }
 
@@ -340,8 +345,9 @@ private struct PermissionsStep: View {
     }
 
     private var accessibilityBadge: SetupBadge {
-        guard model.accessibilityPermission == .granted else { return .action("Not allowed yet") }
-        return model.hotkeyActive ? .ok("Allowed") : .ok("Allowed, hotkey off")
+        guard model.settings.accessibilityEnhancedMode else { return .info("Off · copy mode") }
+        guard model.accessibilityPermission == .granted else { return .action("Needs Accessibility") }
+        return model.hotkeyActive ? .ok("On") : .ok("Allowed, hotkey off")
     }
 
     private var calendarBadge: SetupBadge {

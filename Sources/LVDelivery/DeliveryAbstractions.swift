@@ -47,6 +47,13 @@ public protocol PasteboardAccess: Sendable {
     @MainActor func writePlain(_ text: String) -> Int
     /// Restores a snapshot (current host only). Returns the resulting change count.
     @MainActor func restore(_ snapshot: PasteboardSnapshot) -> Int
+    /// True when the clipboard's plain string is exactly `text` (verifies an explicit copy).
+    @MainActor func holdsPlain(_ text: String) -> Bool
+}
+
+extension PasteboardAccess {
+    /// Fakes without a readable string accept every write.
+    @MainActor public func holdsPlain(_ text: String) -> Bool { true }
 }
 
 /// Accessibility facts about the focused element. Never includes values or titles.

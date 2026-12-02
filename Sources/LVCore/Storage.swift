@@ -20,6 +20,11 @@ public struct AppSettings: Sendable, Codable, Equatable {
     /// The first-launch setup assistant was finished (or skipped). Absent in older files (false),
     /// so the assistant appears once after upgrading.
     public var onboardingCompleted: Bool
+    /// Opt-in "enhanced" mode: the global Right Option hotkey (Esc cancel, hold-Space mute, ⌥⇧V)
+    /// and automatic paste, all of which need Accessibility. Off by default and absent in older
+    /// files (false): dictation then copies its result to the clipboard for a manual ⌘V and is
+    /// driven from the menu, and Accessibility is never prompted for.
+    public var accessibilityEnhancedMode: Bool
 
     public var dictationStyle: DictationStyle {
         get { output.defaultStyle }
@@ -48,7 +53,8 @@ public struct AppSettings: Sendable, Codable, Equatable {
         spokenFormatting: Bool? = nil,
         hideOverlaysFromScreenSharing: Bool = true,
         offerToRecordCalls: Bool = true,
-        onboardingCompleted: Bool = false
+        onboardingCompleted: Bool = false,
+        accessibilityEnhancedMode: Bool = false
     ) {
         self.hotkey = hotkey
         self.appleIntelligenceCleanup = appleIntelligenceCleanup
@@ -65,6 +71,7 @@ public struct AppSettings: Sendable, Codable, Equatable {
         self.hideOverlaysFromScreenSharing = hideOverlaysFromScreenSharing
         self.offerToRecordCalls = offerToRecordCalls
         self.onboardingCompleted = onboardingCompleted
+        self.accessibilityEnhancedMode = accessibilityEnhancedMode
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -72,6 +79,7 @@ public struct AppSettings: Sendable, Codable, Equatable {
         case pasteSettleMilliseconds, restoreClipboard, output
         case dictationStyle, removeFillerWords, spokenFormatting
         case hideOverlaysFromScreenSharing, offerToRecordCalls, onboardingCompleted
+        case accessibilityEnhancedMode
     }
 
     public func encode(to encoder: any Encoder) throws {
@@ -87,6 +95,7 @@ public struct AppSettings: Sendable, Codable, Equatable {
         try c.encode(hideOverlaysFromScreenSharing, forKey: .hideOverlaysFromScreenSharing)
         try c.encode(offerToRecordCalls, forKey: .offerToRecordCalls)
         try c.encode(onboardingCompleted, forKey: .onboardingCompleted)
+        try c.encode(accessibilityEnhancedMode, forKey: .accessibilityEnhancedMode)
     }
 
     /// Tolerant decoding: a key missing from an older settings file takes its default, so adding
@@ -117,6 +126,8 @@ public struct AppSettings: Sendable, Codable, Equatable {
         hideOverlaysFromScreenSharing = try c.decodeIfPresent(Bool.self, forKey: .hideOverlaysFromScreenSharing) ?? d.hideOverlaysFromScreenSharing
         offerToRecordCalls = try c.decodeIfPresent(Bool.self, forKey: .offerToRecordCalls) ?? d.offerToRecordCalls
         onboardingCompleted = (try? c.decodeIfPresent(Bool.self, forKey: .onboardingCompleted)) ?? d.onboardingCompleted
+        // Never turned on implicitly: a missing or unreadable value means the default copy mode.
+        accessibilityEnhancedMode = (try? c.decodeIfPresent(Bool.self, forKey: .accessibilityEnhancedMode)) ?? false
     }
 }
 

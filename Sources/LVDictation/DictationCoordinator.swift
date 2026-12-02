@@ -60,6 +60,10 @@ public actor DictationCoordinator {
     private let clipboardText: @Sendable () async -> String?
     private let clock: any HostClock
     private let modelAvailable: @Sendable () async -> Bool
+    /// Whether results may be pasted automatically (enhanced mode on *and* Accessibility
+    /// trusted, checked live). When false the coordinator only copies to the clipboard: it never
+    /// calls `deliver` / `pasteLast`, so no keystroke is synthesized and no AX element is read.
+    private let autoPasteAllowed: @Sendable () async -> Bool
     private let onSessionEnded: @Sendable () -> Void
     private let onPipelineEnded: @Sendable () -> Void
     private let configuration: Configuration
@@ -100,7 +104,8 @@ public actor DictationCoordinator {
         onSessionEnded: @escaping @Sendable () -> Void = {},
         onPipelineEnded: @escaping @Sendable () -> Void = {},
         configuration: Configuration = Configuration(),
-        clipboardText: @escaping @Sendable () async -> String? = { nil }
+        clipboardText: @escaping @Sendable () async -> String? = { nil },
+        autoPasteAllowed: @escaping @Sendable () async -> Bool = { true }
     ) {
         self.recorder = recorder
         self.scheduler = scheduler
@@ -114,6 +119,7 @@ public actor DictationCoordinator {
         self.clipboardText = clipboardText
         self.clock = clock
         self.modelAvailable = modelAvailable
+        self.autoPasteAllowed = autoPasteAllowed
         self.onSessionEnded = onSessionEnded
         self.onPipelineEnded = onPipelineEnded
         self.configuration = configuration
@@ -158,6 +164,12 @@ public actor DictationCoordinator {
         }
     }
 
+    /// Menu-driven cancel (no hotkey needed): discards the recording or in-flight dictation.
+    public func cancelManual() async {
+        guard recording != nil || state.isBusy else { return }
+        await cancel(at: clock.now(), discard: true)
+    }
+
     /// Re-delivers the latest result into the current frontmost app after the same safety gates.
     @discardableResult
     public func pasteLast() async -> DeliveryOutcome? {
@@ -170,6 +182,18 @@ public actor DictationCoordinator {
     @discardableResult
     public func paste(_ text: String) async -> DeliveryOutcome? {
         guard !text.isEmpty else { return nil }
+        guard await autoPasteAllowed() else {
+            // Copy mode: the same request copies instead (manual ⌘V).
+            let copied = await delivery.copyForRecovery(text)
+            if recording == nil, !state.isBusy {
+                if copied {
+                    setState(.copied, transient: configuration.heldStateDuration)
+                } else {
+                    setState(.held(.copyFailed), transient: configuration.heldStateDuration)
+                }
+            }
+            return copied ? nil : .held(.copyFailed)
+        }
         let outcome = await delivery.pasteLast(text)
         if case .held(let reason) = outcome, recording == nil, !state.isBusy {
             setState(.held(reason), transient: configuration.heldStateDuration)
@@ -181,14 +205,24 @@ public actor DictationCoordinator {
     @discardableResult
     public func copyLast() async -> Bool {
         guard let text = await recoverableText() else { return false }
-        await delivery.copyForRecovery(text)
-        return true
+        return await copyShowingResult(text)
     }
 
     /// Copies arbitrary earlier text (Paste Last picker, history) as an explicit user action.
-    public func copy(_ text: String) async {
-        guard !text.isEmpty else { return }
-        await delivery.copyForRecovery(text)
+    @discardableResult
+    public func copy(_ text: String) async -> Bool {
+        guard !text.isEmpty else { return false }
+        return await copyShowingResult(text)
+    }
+
+    /// Copies and, when nothing else is on screen, confirms it ("Copied — press ⌘V") or reports
+    /// a clipboard failure in the HUD.
+    private func copyShowingResult(_ text: String) async -> Bool {
+        let copied = await delivery.copyForRecovery(text)
+        if recording == nil, !state.isBusy {
+            setState(copied ? .copied : .held(.copyFailed), transient: configuration.heldStateDuration)
+        }
+        return copied
     }
 
     public func hasRecoverableResult() async -> Bool {
@@ -199,7 +233,7 @@ public actor DictationCoordinator {
     /// Dismisses a transient/held state.
     public func dismiss() {
         switch state {
-        case .held, .noSpeech, .failed, .modelMissing: setState(.idle)
+        case .held, .copied, .noSpeech, .failed, .modelMissing: setState(.idle)
         default: break
         }
     }
@@ -451,7 +485,22 @@ public actor DictationCoordinator {
             return
         }
 
-        // 5. Guarded delivery.
+        // 5a. Copy mode (default, no Accessibility): clipboard only, then a manual ⌘V. The result
+        // is recorded first so a clipboard failure never loses it (Copy Last / history).
+        guard await autoPasteAllowed() else {
+            guard isCurrent(job) else { return }
+            setState(.delivering)
+            let copied = await delivery.copyForRecovery(finalText)
+            let code = copied ? DictationOutcomeCode.copied : DictationOutcomeCode.held(.copyFailed)
+            await record(job: job, sequence: sequence, raw: result.text, finalText: finalText, cleanupApplied: cleanupApplied, outcome: code, duration: duration, targetBundleID: target?.bundleID)
+            if isCurrent(job) {
+                setState(copied ? .copied : .held(.copyFailed), transient: configuration.heldStateDuration)
+            }
+            LVLog.app.info("dictation done job=\(job.description, privacy: .public) copied=\(copied, privacy: .public)")
+            return
+        }
+
+        // 5b. Guarded delivery (enhanced mode).
         guard let target else {
             await record(job: job, sequence: sequence, raw: result.text, finalText: finalText, cleanupApplied: cleanupApplied, outcome: DictationOutcomeCode.held(.targetGone), duration: duration, targetBundleID: target?.bundleID)
             if isCurrent(job) { setState(.held(.targetGone), transient: configuration.heldStateDuration) }
