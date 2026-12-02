@@ -42,6 +42,10 @@ final class MeetingCapsuleController {
         self.model = model
     }
 
+    #if DEBUG
+    var panelForQA: NSWindow? { panel }
+    #endif
+
     func showRecording() {
         dismissTask?.cancel()
         if state.mode != .recording { state.expanded = false }
@@ -216,7 +220,7 @@ struct MeetingCapsuleView: View {
             // Native drag region over the whole header: drag moves the panel, a plain click
             // still toggles the controls. The buttons below sit outside it.
             .overlay {
-                CapsuleDragRegion(
+                PanelDragRegion(
                     onClick: { withAnimation(.snappy) { state.expanded.toggle() } },
                     onDragEnded: { controller.capsuleDragEnded() }
                 )
@@ -343,71 +347,6 @@ struct MeetingCapsuleView: View {
             }
         }
         .task(id: finalize?.running) { await model.refreshTranscriptReadiness(id) }
-    }
-}
-
-/// Transparent AppKit view that moves its window when dragged and reports a plain click
-/// otherwise. Native mouse tracking is used because SwiftUI gestures in the non-activating
-/// panel never reach `isMovableByWindowBackground`.
-private struct CapsuleDragRegion: NSViewRepresentable {
-    let onClick: () -> Void
-    let onDragEnded: () -> Void
-
-    func makeNSView(context: Context) -> DragView {
-        let view = DragView()
-        view.onClick = onClick
-        view.onDragEnded = onDragEnded
-        return view
-    }
-
-    func updateNSView(_ view: DragView, context: Context) {
-        view.onClick = onClick
-        view.onDragEnded = onDragEnded
-    }
-
-    final class DragView: NSView {
-        var onClick: () -> Void = {}
-        var onDragEnded: () -> Void = {}
-        private var lastMouse: NSPoint?
-        private var dragged = false
-        /// Movement (in points) below which a press counts as a click.
-        private static let clickSlop: CGFloat = 3
-        private var pressOrigin: NSPoint = .zero
-
-        override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
-        override var mouseDownCanMoveWindow: Bool { false }
-
-        /// Global pointer position (Cocoa screen coordinates) carried by the event itself, so a
-        /// window that moved since the event was queued cannot skew the delta.
-        private func screenPoint(_ event: NSEvent) -> NSPoint? {
-            if let cg = event.cgEvent { return cg.unflippedLocation }
-            return window?.convertPoint(toScreen: event.locationInWindow)
-        }
-
-        override func mouseDown(with event: NSEvent) {
-            lastMouse = screenPoint(event)
-            pressOrigin = lastMouse ?? .zero
-            dragged = false
-        }
-
-        override func mouseDragged(with event: NSEvent) {
-            guard let window, let last = lastMouse, let now = screenPoint(event) else { return }
-            if !dragged, hypot(now.x - pressOrigin.x, now.y - pressOrigin.y) < Self.clickSlop { return }
-            dragged = true
-            // Incremental deltas keep the grab point under the cursor even if the capsule
-            // resizes mid-drag (timer digits, warnings, hover).
-            var origin = window.frame.origin
-            origin.x += now.x - last.x
-            origin.y += now.y - last.y
-            window.setFrameOrigin(origin)
-            lastMouse = now
-        }
-
-        override func mouseUp(with event: NSEvent) {
-            defer { lastMouse = nil; dragged = false }
-            guard lastMouse != nil else { return }
-            if dragged { onDragEnded() } else { onClick() }
-        }
     }
 }
 

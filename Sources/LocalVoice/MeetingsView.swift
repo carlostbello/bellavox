@@ -229,33 +229,47 @@ struct MeetingEditorView: View {
     @ViewState private var message: String?
     @ViewState private var editQueue = SerialTaskQueue()
     @FocusState private var focusedRow: String?
+    /// Natural height of the banners + notes/chapters block, measured inside its scroll view.
+    @ViewState private var detailsHeight: CGFloat = 0
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            toolbar
-                .padding(12)
-            Divider()
-            banners
-            if let header = document?.header {
-                intelligence(header)
-            }
-            if let document {
-                if document.hasTranscript {
-                    HSplitView {
-                        transcript(document)
-                            .frame(minWidth: 420)
-                        speakerPanel(document)
-                            .frame(minWidth: 220, idealWidth: 260, maxWidth: 320)
+        GeometryReader { proxy in
+            VStack(alignment: .leading, spacing: 0) {
+                toolbar
+                    .padding(12)
+                Divider()
+                // Banners, notes and chapters grow with the meeting: keep them in their own
+                // scroll area, capped to part of the window, so the transcript keeps the rest
+                // and the window can always be shrunk.
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 0) {
+                        banners
+                        if let header = document?.header {
+                            intelligence(header)
+                        }
                     }
-                } else {
-                    emptyState
+                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { detailsHeight = $0 }
                 }
-            } else if loadFailed {
-                Text("This meeting could not be opened.").foregroundStyle(.secondary).padding()
-            } else {
-                ProgressView().padding()
+                .scrollBounceBehavior(.basedOnSize)
+                .frame(height: min(detailsHeight, max(96, proxy.size.height * 0.35)))
+                if let document {
+                    if document.hasTranscript {
+                        HSplitView {
+                            transcript(document)
+                                .frame(minWidth: 300, maxHeight: .infinity)
+                            speakerPanel(document)
+                                .frame(minWidth: 180, idealWidth: 240, maxWidth: 320, maxHeight: .infinity)
+                        }
+                    } else {
+                        ScrollView { emptyState.frame(maxWidth: .infinity, alignment: .leading) }
+                    }
+                } else if loadFailed {
+                    Text("This meeting could not be opened.").foregroundStyle(.secondary).padding()
+                } else {
+                    ProgressView().padding()
+                }
+                Spacer(minLength: 0)
             }
-            Spacer(minLength: 0)
         }
         // Only this meeting's revision: another meeting finishing must not reload (or disturb)
         // the one being edited.
@@ -280,20 +294,27 @@ struct MeetingEditorView: View {
         HStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 2) {
                 Text(document?.header.title ?? "Meeting").font(.title3.weight(.semibold))
+                    .lineLimit(2)
+                    .help(document?.header.title ?? "")
                 if let header = document?.header {
                     Text(sourceSummary(header)).font(.caption).foregroundStyle(.secondary)
+                        .lineLimit(2)
                 }
             }
-            Spacer()
+            .frame(minWidth: 80, maxWidth: .infinity, alignment: .leading)
+            .layoutPriority(-1)
             if let state = finalizeState, state.running {
                 ProgressView(value: state.progress?.fraction ?? 0)
-                    .frame(width: 140)
+                    .frame(width: 100)
                 Text(stageText(state.progress)).font(.caption).foregroundStyle(.secondary)
+                    .lineLimit(1)
                 Button("Cancel") { model.cancelFinalize(meetingID) }
+                    .fixedSize()
             } else {
                 Button(document?.hasTranscript == true ? "Reprocess" : "Finalize") {
                     model.finalize(meetingID)
                 }
+                .fixedSize()
                 .disabled(model.asrStatus != .ready || isCurrentlyRecording || document == nil)
                 .help("Transcribe each track and label speakers on this Mac. The recording is never modified.")
             }
@@ -302,6 +323,7 @@ struct MeetingEditorView: View {
             } label: {
                 Label("Copy Agent Prompt", systemImage: "sparkles")
             }
+            .fixedSize()
             .help("Copy the transcript wrapped in a summarize / decisions / action-items prompt for an AI assistant. Nothing is sent anywhere.")
             .disabled(document?.hasTranscript != true)
             Menu("Export") {
@@ -350,6 +372,7 @@ struct MeetingEditorView: View {
                 HStack {
                     Banner(symbol: "trash", text: "\(document.deletedSegmentCount) deleted segment(s) are hidden from the transcript and exports.")
                     Button("Restore All") { apply(.restoreAllSegments) }
+                        .fixedSize()
                 }
             }
             if let document, document.orphanedEditCount > 0 {
@@ -398,8 +421,10 @@ struct MeetingEditorView: View {
                             Text(TranscriptExporter.clock(chapter.startSeconds))
                                 .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                             Text(chapter.title).font(.callout)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .layoutPriority(1)
                             if let detail = chapter.summary, !detail.isEmpty {
-                                Text(detail).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                                Text(detail).font(.caption).foregroundStyle(.secondary).lineLimit(2)
                             }
                         }
                     }

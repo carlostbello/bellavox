@@ -1480,14 +1480,14 @@ final class AppModel {
     static let onboardingWindowID = "onboarding"
 
     func openOnboarding() {
-        windows.show(id: Self.onboardingWindowID, title: "Welcome to Local Voice", size: NSSize(width: 640, height: 600)) {
+        windows.show(id: Self.onboardingWindowID, title: "Welcome to Local Voice", size: NSSize(width: 640, height: 600), minSize: NSSize(width: 520, height: 420)) {
             OnboardingView(model: self)
         }
         startPermissionPolling()
     }
 
     func openSettings() {
-        windows.show(id: "settings", title: "Local Voice Settings", size: NSSize(width: 620, height: 680)) {
+        windows.show(id: "settings", title: "Local Voice Settings", size: NSSize(width: 620, height: 680), minSize: NSSize(width: 480, height: 360)) {
             SettingsView(model: self)
         }
         Task { await loadSettings() }
@@ -1495,13 +1495,13 @@ final class AppModel {
 
     func openMeetings(selecting id: MeetingID? = nil) {
         if let id { meetingsSelectionRequest = id }
-        windows.show(id: "meetings", title: "Meetings", size: NSSize(width: 980, height: 680)) {
+        windows.show(id: "meetings", title: "Meetings", size: NSSize(width: 980, height: 680), minSize: NSSize(width: 760, height: 440)) {
             MeetingsView(model: self)
         }
     }
 
     func openHistory() {
-        windows.show(id: "history", title: "Dictation History", size: NSSize(width: 940, height: 620)) {
+        windows.show(id: "history", title: "Dictation History", size: NSSize(width: 940, height: 620), minSize: NSSize(width: 620, height: 400)) {
             HistoryView(model: self)
         }
         Task { await reloadHistory() }

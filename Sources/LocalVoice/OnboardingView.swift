@@ -37,7 +37,6 @@ struct OnboardingView: View {
                 .padding(.horizontal, 20)
                 .padding(.vertical, 14)
         }
-        .frame(minWidth: 600, minHeight: 560)
         .task { await model.refreshSetupStatus() }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             Task { await model.refreshSetupStatus() }

@@ -70,6 +70,11 @@ enum HUDText {
 }
 
 @MainActor
+private final class HUDMoveRelay {
+    var moved: () -> Void = {}
+}
+
+@MainActor
 final class HUDController {
     private let panel: HUDPanel
     private let hosting: NSHostingView<HUDView>
@@ -77,6 +82,11 @@ final class HUDController {
     private let level: @Sendable () -> Float
     private var levelTask: Task<Void, Never>?
     private var hintTask: Task<Void, Never>?
+    /// Where the user dropped the HUD (it can only be dragged while it shows its buttons and so
+    /// already takes clicks); nil keeps the default bottom-centre placement.
+    private var userOrigin: NSPoint?
+    /// Lets the view (built before `self` is available) report a drag back to the controller.
+    private let relay = HUDMoveRelay()
 
     init(level: @escaping @Sendable () -> Float, model: AppModel) {
         self.level = level
@@ -87,7 +97,8 @@ final class HUDController {
             viewModel: viewModel,
             pasteLast: { Task { await model.pasteLast() } },
             copyLast: { Task { await model.copyLast() } },
-            dismiss: { Task { await model.dismissHUD() } }
+            dismiss: { Task { await model.dismissHUD() } },
+            moved: { [relay] in relay.moved() }
         )
         hosting = NSHostingView(rootView: view)
         panel = HUDPanel(
@@ -108,7 +119,15 @@ final class HUDController {
         // Excluded from screen sharing until settings say otherwise (default on).
         panel.sharingType = .none
         panel.contentView = hosting
+        relay.moved = { [weak self] in
+            guard let self else { return }
+            self.userOrigin = self.panel.frame.origin
+        }
     }
+
+    #if DEBUG
+    var panelForQA: NSWindow { panel }
+    #endif
 
     /// Settings › Hide overlays from screen shares.
     func applyPrivacy(_ hidden: Bool) {
@@ -154,8 +173,10 @@ final class HUDController {
         hosting.layoutSubtreeIfNeeded()   // size for the new state, not the previous one
         let size = hosting.fittingSize
         panel.setContentSize(NSSize(width: max(size.width, 200), height: max(size.height, 40)))
-        // Bottom-centre of the screen with the menu bar focus (falls back to the first screen).
-        if let screen = NSScreen.main ?? NSScreen.screens.first {
+        if let userOrigin, NSScreen.screens.contains(where: { $0.visibleFrame.intersects(NSRect(origin: userOrigin, size: panel.frame.size)) }) {
+            panel.setFrameOrigin(userOrigin)
+        } else if let screen = NSScreen.main ?? NSScreen.screens.first {
+            // Bottom-centre of the screen with the menu bar focus (falls back to the first screen).
             let frame = screen.visibleFrame
             let origin = NSPoint(x: frame.midX - panel.frame.width / 2, y: frame.minY + 56)
             panel.setFrameOrigin(origin)
@@ -194,15 +215,29 @@ struct HUDView: View {
     let pasteLast: () -> Void
     let copyLast: () -> Void
     let dismiss: () -> Void
+    var moved: () -> Void = {}
+
+    private var isHeld: Bool {
+        if case .held = viewModel.state { return true }
+        return false
+    }
 
     var body: some View {
         HStack(spacing: 10) {
-            Image(systemName: HUDText.symbol(viewModel.state))
-                .foregroundStyle(iconColor)
-            Text(viewModel.hint ?? HUDText.title(viewModel.state))
-                .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(viewModel.hint == nil ? Color.primary : Color.orange)
-                .lineLimit(1)
+            HStack(spacing: 10) {
+                Image(systemName: HUDText.symbol(viewModel.state))
+                    .foregroundStyle(iconColor)
+                Text(viewModel.hint ?? HUDText.title(viewModel.state))
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(viewModel.hint == nil ? Color.primary : Color.orange)
+                    .lineLimit(1)
+            }
+            .overlay {
+                // Draggable only while the HUD already takes clicks (its buttons are shown).
+                // While recording the panel ignores the mouse entirely, so it never blocks or
+                // takes focus from the app being dictated into.
+                if isHeld { PanelDragRegion(onDragEnded: moved) }
+            }
             if case .recording(_, false) = viewModel.state {
                 HUDLevelMeter(level: viewModel.level)
                     .frame(width: 44, height: 10)

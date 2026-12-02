@@ -54,12 +54,18 @@ final class PasteLastPickerController: NSObject, NSWindowDelegate {
     private let state = PasteLastPickerModel()
     private var panel: OverlayPanel?
     private var keyMonitor: Any?
+    /// Where the user last dropped the picker; nil until they move it.
+    private var userOrigin: NSPoint?
 
     init(model: AppModel) {
         self.model = model
     }
 
     var isVisible: Bool { panel?.isVisible == true }
+
+    #if DEBUG
+    var panelForQA: NSWindow? { panel }
+    #endif
 
     func toggle() {
         if isVisible { close() } else { show() }
@@ -81,7 +87,10 @@ final class PasteLastPickerController: NSObject, NSWindowDelegate {
         let panel = self.panel ?? makePanel()
         self.panel = panel
         panel.hiddenFromCapture = model.settings.hideOverlaysFromScreenSharing
-        if let screen = NSScreen.main ?? NSScreen.screens.first {
+        if let userOrigin, NSScreen.screens.contains(where: { $0.visibleFrame.intersects(NSRect(origin: userOrigin, size: panel.frame.size)) }) {
+            // Reopen where the user last dropped it.
+            panel.setFrameOrigin(userOrigin)
+        } else if let screen = NSScreen.main ?? NSScreen.screens.first {
             let frame = screen.visibleFrame
             panel.setFrameOrigin(NSPoint(x: frame.midX - panel.frame.width / 2, y: frame.midY - panel.frame.height / 2 + frame.height * 0.1))
         }
@@ -101,7 +110,8 @@ final class PasteLastPickerController: NSObject, NSWindowDelegate {
             state: state,
             paste: { [weak self] entry in self?.paste(entry) },
             copy: { [weak self] entry in self?.copy(entry) },
-            close: { [weak self] in self?.close() }
+            close: { [weak self] in self?.close() },
+            moved: { [weak self] in self?.userOrigin = self?.panel?.frame.origin }
         )
         let hosting = NSHostingView(rootView: view)
         hosting.frame = NSRect(origin: .zero, size: panel.frame.size)
@@ -181,6 +191,8 @@ struct PasteLastPickerView: View {
     let paste: (DictationEntry) -> Void
     let copy: (DictationEntry) -> Void
     let close: () -> Void
+    /// The user dragged the panel by its footer grip.
+    var moved: () -> Void = {}
     @FocusState private var searchFocused: Bool
 
     var body: some View {
@@ -251,10 +263,19 @@ struct PasteLastPickerView: View {
 
     private var footer: some View {
         HStack(spacing: 14) {
-            Hint(keys: "↑↓", label: "Navigate")
-            Hint(keys: "↩", label: "Paste")
-            Hint(keys: "⌘C", label: "Copy")
-            Hint(keys: "esc", label: "Close")
+            // Grip + key hints double as the drag handle (the header holds the search field).
+            HStack(spacing: 14) {
+                Image(systemName: "line.3.horizontal")
+                    .foregroundStyle(.tertiary)
+                    .accessibilityHidden(true)
+                Hint(keys: "↑↓", label: "Navigate")
+                Hint(keys: "↩", label: "Paste")
+                Hint(keys: "⌘C", label: "Copy")
+                Hint(keys: "esc", label: "Close")
+            }
+            .contentShape(Rectangle())
+            .overlay { PanelDragRegion(onDragEnded: moved) }
+            .help("Drag to move")
             Spacer()
             Button("Copy") { if let entry = state.selected { copy(entry) } }
                 .disabled(state.selected == nil)

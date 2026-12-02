@@ -184,7 +184,6 @@ struct SettingsView: View {
             }
         }
         .formStyle(.grouped)
-        .frame(minWidth: 560, minHeight: 600)
         .onChange(of: model.settings) { _, _ in model.persistSettings() }
         .onChange(of: model.dictionary) { _, _ in model.persistDictionary() }
         .confirmationDialog("Delete all dictation history?", isPresented: $confirmPurge) {

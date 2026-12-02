@@ -31,12 +31,12 @@ struct HistoryView: View {
             Divider()
             HSplitView {
                 list(shown)
-                    .frame(minWidth: 320, idealWidth: 380)
+                    .frame(minWidth: 260, idealWidth: 380)
                 inspector
-                    .frame(minWidth: 320, maxWidth: .infinity, maxHeight: .infinity)
+                    .frame(minWidth: 260, maxWidth: .infinity, maxHeight: .infinity)
             }
+            .frame(maxHeight: .infinity)
         }
-        .frame(minWidth: 760, minHeight: 480)
         .onChange(of: model.history) { _, history in
             let ids = Set(history.map(\.id))
             selection = selection.intersection(ids)
