@@ -270,7 +270,7 @@ Nothing fixes C1, C9 (local speech under the bleed), C5 (system-side duplicate) 
 
 **Preserved harness:** the scratchpad is temporary, so the harness sources and outputs are kept in [`meetings-echo-harness/`](meetings-echo-harness/README.md), with rebuild commands. The replica output was re-verified there byte for byte.
 
-**Commands** (scratchpad = `/private/tmp/claude-501/-Users-carlosbello--t3-worktrees-local-voice-handoff-user-s-new-requ-60e0684951bd69e1/b054ad17-04c8-4a8b-8f22-7943352fab99/scratchpad`):
+**Commands** (scratchpad = `<session-scratchpad>`):
 
 - Existing production-path tests in the worktree, all **80 passed**:
   `swift test -Xswiftc -plugin-path -Xswiftc /Library/Developer/CommandLineTools/usr/lib/swift/host/plugins/testing --filter "EchoBleed|EchoSuppression|MeetingPipeline|MeetingFinalizer|SpeakerAligner|MuteExcisor|MeetingCaptureParity|MeetingParity"`
@@ -355,4 +355,4 @@ Nothing fixes C1, C9 (local speech under the bleed), C5 (system-side duplicate) 
   - whether Apple VPIO cancels audio from other apps.
 - **Local Voice UI behaviour** (D9) comes from reading code at `aa31d1f`; the app was not launched for this report.
 - **Other agent's edits.** Another agent was editing Accessibility/dictation code in the same worktree. All meeting citations are at `aa31d1f`; the production-path synthetic run used an exported copy of that commit, not the live worktree.
-- **Paths.** Upstream clones are in `/private/tmp/claude-501/-Users-carlosbello--t3-worktrees-local-voice-handoff-user-s-new-requ-60e0684951bd69e1/2aa62988-48f7-4949-865d-7aa19ce15b52/scratchpad/upstreams/{hex,Hex-kitlangton,FluidVoice,FluidAudio-pinned,FluidAudio-latest}`. Harness, logs and reading notes (`hex-notes.md`, `fluid-notes.md`) are in the session scratchpad given in §5. Both locations are temporary.
+- **Paths.** Upstream clones are in `<session-scratchpad>/upstreams/{hex,Hex-kitlangton,FluidVoice,FluidAudio-pinned,FluidAudio-latest}`. Harness, logs and reading notes (`hex-notes.md`, `fluid-notes.md`) are in the session scratchpad given in §5. Both locations are temporary.
