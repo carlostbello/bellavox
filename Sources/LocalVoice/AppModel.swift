@@ -1035,7 +1035,11 @@ final class AppModel {
             // State may have changed during the calendar lookup.
             guard !meetingLifecycleBusy, settings.offerToRecordCalls, pendingCallOffer == nil else { return }
             pendingCallOffer = (detection, calendar)
-            capsule?.showOffer(app: Self.callAppName(detection), event: calendar.map(Self.eventLine))
+            let event = calendar.map {
+                let line = Self.eventLine($0)
+                return detection.kind == .genericBrowser ? "Calendar: \(line)" : line
+            }
+            capsule?.showOffer(app: Self.callAppName(detection), event: event)
         case .callEnded(let detection, _):
             if pendingCallOffer?.detection.appID == detection.appID {
                 pendingCallOffer = nil
@@ -1055,6 +1059,7 @@ final class AppModel {
 
     static func callAppName(_ detection: CallDetection) -> String {
         if let provider = detection.provider { return provider.displayName }
+        if detection.appID == "com.google.chrome" { return "Google Chrome" }
         return AppDisplay.name(for: detection.appID) ?? "An app"
     }
 

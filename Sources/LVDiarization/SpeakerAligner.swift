@@ -6,8 +6,9 @@ import LVCore
 /// For a word interval W and slot s:
 /// - mean activity = integral of the piecewise-constant frame probability over W, divided by |W|;
 /// - coverage = |W ∩ turns(s)| / |W|.
-/// Policy: if two or more slots each cover >= 30 % of W the word is `.overlap` (both candidates are
-/// retained rather than pretending one won). Otherwise the slot with the highest mean wins when its
+/// Policy: label `.overlap` only when different slots are simultaneously active over >= 30 % of W.
+/// A word divided between sequential turns with comparable coverage stays `.unknown`. Otherwise
+/// the slot with the highest mean wins when its
 /// coverage >= 50 %, mean >= 0.5 and its mean exceeds the runner-up by >= 0.15. Anything else is
 /// `.unknown(source)`. Slots map to `SpeakerKey(source:, slot: s + 1)`.
 /// These scores are not calibrated confidences.
@@ -52,7 +53,19 @@ public enum SpeakerAligner {
         // each word costs O(log turns + overlapping turns) instead of a scan of every turn.
         let index = Index(diarization)
         return words.map { word in
-            decide(index.scores(start: word.start, end: word.end), source: source, thresholds: thresholds)
+            let scores = index.scores(start: word.start, end: word.end)
+            let candidates = scores.filter { $0.coverage >= thresholds.overlapCoverage }
+            if candidates.count >= 2 {
+                let slots = index.concurrentSlots(
+                    among: Set(candidates.map(\.slot)), start: word.start, end: word.end,
+                    minimumCoverage: thresholds.overlapCoverage
+                )
+                if slots.count >= 2 {
+                    return .overlap(slots.sorted().map { SpeakerKey(source: source, slot: $0 + 1) })
+                }
+                return .unknown(source)
+            }
+            return decide(scores, source: source, thresholds: thresholds)
         }
     }
 
@@ -89,7 +102,7 @@ public enum SpeakerAligner {
         }
 
         func scores(start: Double, end: Double) -> [SlotScore] {
-            guard slots > 0 else { return [] }
+            guard slots > 0, start.isFinite, end.isFinite, start >= 0 else { return [] }
             let wordStart = start
             let wordEnd = end > start ? end : start + minimumWordDuration
             let duration = wordEnd - wordStart
@@ -115,18 +128,38 @@ public enum SpeakerAligner {
             var covered = [Double](repeating: 0, count: slots)
             // Turns before `lo` all end at or before the word starts; turns from `hi` on start at
             // or after it ends. Only `lo..<hi` can intersect.
-            let lo = Self.firstIndex(in: maxEnd) { $0 > wordStart }
-            let hi = Self.firstIndex(in: turns) { $0.start >= wordEnd }
-            if lo < hi {
-                for i in lo..<hi {
-                    let turn = turns[i]
-                    covered[turn.speaker] += intersection(wordStart, wordEnd, turn.start, turn.end)
-                }
+            for turn in intersectingTurns(start: wordStart, end: wordEnd) {
+                covered[turn.speaker] += intersection(wordStart, wordEnd, turn.start, turn.end)
             }
 
             return (0..<slots).map { s in
                 SlotScore(slot: s, meanProbability: integrals[s] / duration, coverage: min(1, covered[s] / duration))
             }
+        }
+
+        private func intersectingTurns(start: Double, end: Double) -> ArraySlice<SpeakerTurn> {
+            let lo = Self.firstIndex(in: maxEnd) { $0 > start }
+            let hi = Self.firstIndex(in: turns) { $0.start >= end }
+            return turns[min(lo, hi)..<hi]
+        }
+
+        func concurrentSlots(among candidates: Set<Int>, start: Double, end: Double, minimumCoverage: Double) -> Set<Int> {
+            let wordEnd = end > start ? end : start + minimumWordDuration
+            let required = (wordEnd - start) * minimumCoverage
+            let relevant = intersectingTurns(start: start, end: wordEnd).filter { candidates.contains($0.speaker) }
+            var concurrent: Set<Int> = []
+            for (i, left) in relevant.enumerated() {
+                for right in relevant.dropFirst(i + 1) {
+                    if right.start >= left.end { break }
+                    guard left.speaker != right.speaker else { continue }
+                    let shared = intersection(start, wordEnd, max(left.start, right.start), min(left.end, right.end))
+                    if shared > 0, shared >= required {
+                        concurrent.insert(left.speaker)
+                        concurrent.insert(right.speaker)
+                    }
+                }
+            }
+            return concurrent
         }
 
         /// First index whose element satisfies the monotone `predicate` (false...false true...true).
@@ -143,10 +176,6 @@ public enum SpeakerAligner {
 
     static func decide(_ scores: [SlotScore], source: CaptureSourceID, thresholds: Thresholds) -> Attribution {
         guard !scores.isEmpty else { return .unknown(source) }
-        let overlapping = scores.filter { $0.coverage >= thresholds.overlapCoverage }
-        if overlapping.count >= 2 {
-            return .overlap(overlapping.map { SpeakerKey(source: source, slot: $0.slot + 1) })
-        }
         let ranked = scores.sorted { a, b in
             if a.meanProbability != b.meanProbability { return a.meanProbability > b.meanProbability }
             return a.slot < b.slot

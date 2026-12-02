@@ -45,10 +45,10 @@ enum BleedMeeting {
 }
 
 @Suite struct EchoSuppressionTests {
-    private func finalize(_ suppression: EchoSuppression) async throws -> DerivedTranscript {
+    private func finalize(_ suppression: EchoSuppression, microphone: [Float] = BleedMeeting.microphone) async throws -> DerivedTranscript {
         let store = MemoryMeetingStore()
         let header = MeetingFixtures.header(sources: [.microphone, .systemAudio])
-        await store.seed(header: header, tracks: [.microphone: BleedMeeting.microphone, .systemAudio: BleedMeeting.system])
+        await store.seed(header: header, tracks: [.microphone: microphone, .systemAudio: BleedMeeting.system])
         // Both tracks "hear" the same words: "Hello there." (0–0.9 s) and "How are you?" (3–4 s).
         let scheduler = FakeScheduler(asrResult: ASRResult(text: "", words: MeetingFixtures.words, meanConfidence: 0.9))
         let finalizer = MeetingFinalizer(scheduler: scheduler, store: store, attribute: MeetingFixtures.splitAttributor, echoSuppression: suppression)
@@ -63,6 +63,15 @@ enum BleedMeeting {
 
     @Test func disabledSuppressionKeepsEverySegment() async throws {
         let transcript = try await finalize(.disabled)
+        #expect(transcript.segments.map(\.id) == ["microphone-0", "systemAudio-0", "microphone-3000", "systemAudio-3000"])
+    }
+
+    @Test func speakerphoneReplayRetainsLoudLocalSpeechDuringRemoteSpeech() async throws {
+        // Repeat the baseline replay with independently generated local speech over the remote
+        // utterance. The production finalizer must keep the mic segment when it has local evidence.
+        let local = BleedMeeting.speech(0.25...0.80, amplitude: 0.35, syllableHz: 7, seed: 15)
+        let microphone = zip(BleedMeeting.microphone, local).map(+)
+        let transcript = try await finalize(EchoSuppression(), microphone: microphone)
         #expect(transcript.segments.map(\.id) == ["microphone-0", "systemAudio-0", "microphone-3000", "systemAudio-3000"])
     }
 

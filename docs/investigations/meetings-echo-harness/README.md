@@ -5,6 +5,14 @@ the package build: SwiftPM only compiles `Sources/` and `Tests/`, so nothing her
 Everything is synthetic: generated envelopes, scripted ASR text, and no recorded audio.
 On this host, `replica/` reproduced `replica.out` byte for byte, and `variant/`, `x/` and `y/` rebuilt and ran.
 
+The regular `swift test --filter EchoSuppressionTests` suite also replays synthetic mic and system
+tracks through the production finalizer with scripted ASR. It checks that pure speaker bleed is
+removed and a loud local reply over remote speech is kept. This does not verify real speech
+recognition, quiet double-talk, or room acoustics. For a device check, compare consenting test calls
+with headphones and built-in speakers, using the same script and including a short local reply
+during remote speech and a mic mute/unmute. Compare the saved tracks with the transcript; a missing
+line in the transcript does not prove it was missing from the recording.
+
 | Folder | What it is | How to run (from the repo root) |
 |---|---|---|
 | `replica/` | REPLICA (the unmodified classifier) plus HEX-RI / FV-text-RI re-implementations, written from reading upstream; no upstream code copied | `cd docs/investigations/meetings-echo-harness/replica && git show aa31d1f:Sources/LVDSP/EchoBleedClassifier.swift > /tmp/EBC.swift && swiftc -O -o /tmp/replica main.swift Cases.swift Reimpl.swift /tmp/EBC.swift && /tmp/replica` (expected output: `replica.out`) |

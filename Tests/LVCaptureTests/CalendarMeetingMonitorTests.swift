@@ -134,6 +134,21 @@ private func event(_ id: String, _ title: String = "Sync", from: Double, to: Dou
         #expect(calendar.queries.count == 1)
     }
 
+    @Test func genericBrowserGetsOnlyAnUnambiguousCurrentCallHint() async {
+        let browser = CallDetection(appID: "com.google.chrome", provider: nil, kind: .genericBrowser, startedAt: 0, detectedAt: 20)
+        let block = event("block", "Focus time", from: -2, to: 30)
+        let later = event("later", from: 2, to: 20, url: "https://zoom.us/j/99")
+        let meet = event("meet", from: -5, to: 20, url: "https://meet.google.com/abc-defg-hij")
+        let overlapping = event("other", from: -10, to: 30, url: "https://zoom.us/j/99")
+
+        let unique = CalendarMeetingMonitor(provider: FakeCalendar(records: [block, later, meet]))
+        #expect(await unique.context(for: browser, now: now)?.eventIdentifier == "meet")
+        let ambiguous = CalendarMeetingMonitor(provider: FakeCalendar(records: [meet, overlapping]))
+        #expect(await ambiguous.context(for: browser, now: now) == nil)
+        let noCall = CalendarMeetingMonitor(provider: FakeCalendar(records: [block, later]))
+        #expect(await noCall.context(for: browser, now: now) == nil)
+    }
+
     @Test func noAccessYieldsNothingAndNeverPromptsImplicitly() async {
         let calendar = FakeCalendar(access: .notDetermined, records: [event("a", from: 0, to: 30)])
         let monitor = CalendarMeetingMonitor(provider: calendar)

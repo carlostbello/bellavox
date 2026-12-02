@@ -1,4 +1,6 @@
+import AppKit
 import CoreAudio
+import Darwin
 import Foundation
 import LVCore
 
@@ -17,10 +19,38 @@ public struct ActiveMicrophoneProbe: ActiveMicrophoneProbing {
     public func activeInputProcesses() -> [MicrophoneProcess] {
         Self.processObjects().compactMap { object in
             guard Self.uint32(object, kAudioProcessPropertyIsRunningInput) == 1 else { return nil }
-            let pid = Self.pid(object) ?? -1
-            if pid == getpid() { return nil }
-            return MicrophoneProcess(pid: pid, bundleID: Self.string(object, kAudioProcessPropertyBundleID))
+            guard let pid = Self.pid(object), pid > 0, pid != getpid() else { return nil }
+            let bundleID = Self.string(object, kAudioProcessPropertyBundleID)
+                ?? Self.browserOwner(of: pid, applicationID: { NSRunningApplication(processIdentifier: $0)?.bundleIdentifier },
+                                     parentPID: Self.parentPID)
+            return MicrophoneProcess(pid: pid, bundleID: bundleID)
         }
+    }
+
+    /// Some browser audio helpers appear in Core Audio without a bundle ID. Walk only a short
+    /// process lineage, stop at the first identified application, and fail closed on missing data.
+    /// This reads process metadata only; it doesn't inspect tabs or ask for Automation or AX.
+    static func browserOwner(of pid: pid_t, applicationID: (pid_t) -> String?, parentPID: (pid_t) -> pid_t?) -> String? {
+        var current = pid
+        var visited: Set<pid_t> = []
+        for _ in 0..<8 {
+            guard current > 1, visited.insert(current).inserted else { return nil }
+            if let bundleID = applicationID(current), !bundleID.isEmpty {
+                guard case .browser(let id) = CallAppCatalog.match(bundleID: bundleID) else { return nil }
+                return id
+            }
+            guard let parent = parentPID(current) else { return nil }
+            current = parent
+        }
+        return nil
+    }
+
+    static func parentPID(_ pid: pid_t) -> pid_t? {
+        var info = proc_bsdshortinfo()
+        let size = Int32(MemoryLayout<proc_bsdshortinfo>.size)
+        guard proc_pidinfo(pid, PROC_PIDT_SHORTBSDINFO, 0, &info, size) == size,
+              info.pbsi_pid == UInt32(exactly: pid) else { return nil }
+        return pid_t(exactly: info.pbsi_ppid)
     }
 
     private static func address(_ selector: AudioObjectPropertySelector) -> AudioObjectPropertyAddress {

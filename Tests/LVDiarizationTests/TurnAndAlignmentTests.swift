@@ -100,8 +100,9 @@ struct SpeakerAlignerTests {
         let out = SpeakerAligner.attribute(words: [word(0.5, 1.0), word(2.5, 3.0), word(1.8, 2.2)], diarization: d, source: source)
         #expect(out[0] == .speaker(SpeakerKey(source: source, slot: 1)))
         #expect(out[1] == .speaker(SpeakerKey(source: source, slot: 2)))
-        // A word straddling the handoff 50/50 keeps both candidates.
-        #expect(out[2] == .overlap([SpeakerKey(source: source, slot: 1), SpeakerKey(source: source, slot: 2)]))
+        // Both speakers cover the word, but at different times: don't call it simultaneous
+        // speech or confidently name one of them.
+        #expect(out[2] == .unknown(source))
     }
 
     @Test func simultaneousSpeechIsOverlap() {

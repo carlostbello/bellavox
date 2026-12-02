@@ -329,6 +329,29 @@ struct FixedBrowserURL: BrowserURLProviding {
 }
 
 @Suite struct MicrophoneActivityMonitorTests {
+    @Test func unnamedHelperResolvesToChromeButNotToATab() async throws {
+        let parents: [Int32: Int32] = [23: 22, 22: 21]
+        let owner = try #require(ActiveMicrophoneProbe.browserOwner(
+            of: 23, applicationID: { $0 == 21 ? "com.google.Chrome.beta" : nil }, parentPID: { parents[$0] }
+        ))
+        let probe = FakeProbe()
+        let monitor = MicrophoneActivityMonitor(probe: probe)
+        probe.set([MicrophoneProcess(pid: 23, bundleID: owner)])
+        #expect(await monitor.poll(at: 0).isEmpty)
+        #expect(await monitor.poll(at: 10).isEmpty)
+        let events = await monitor.poll(at: 20)
+        let expected = CallDetection(appID: "com.google.chrome", provider: nil, kind: .genericBrowser, startedAt: 0, detectedAt: 20)
+        #expect(events == [.callDetected(expected)])
+    }
+
+    @Test func missingProcessMetadataAndUnrelatedAppsDoNotImplyChrome() {
+        let parents: [Int32: Int32] = [23: 22, 22: 21]
+        #expect(ActiveMicrophoneProbe.browserOwner(of: 23, applicationID: { _ in nil }, parentPID: { _ in nil }) == nil)
+        #expect(ActiveMicrophoneProbe.browserOwner(of: 23, applicationID: { _ in nil }, parentPID: { $0 }) == nil)
+        let apps: [Int32: String] = [22: "com.example.unrelated", 21: "com.google.Chrome"]
+        #expect(ActiveMicrophoneProbe.browserOwner(of: 23, applicationID: { apps[$0] }, parentPID: { parents[$0] }) == nil)
+    }
+
     @Test func pollsProbeAndPublishesEvents() async {
         let probe = FakeProbe()
         let monitor = MicrophoneActivityMonitor(probe: probe, browserURLs: FixedBrowserURL(url: URL(string: "https://meet.google.com/abc-defg-hij")))

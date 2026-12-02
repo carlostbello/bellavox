@@ -186,6 +186,12 @@ public struct CalendarMeetingMonitor: Sendable {
     /// Best calendar context for a detected call happening now, or nil.
     public func context(for detection: CallDetection?, now: Date) async -> MeetingCalendarContext? {
         let meetings = await upcomingMeetings(now: now, horizon: configuration.earlyJoin)
+        if detection?.kind == .genericBrowser {
+            // Mic activity identifies the browser, not the site. A single ongoing event with a
+            // recognized call link can be shown as context; don't guess between calendar events.
+            let candidates = meetings.filter { $0.provider != nil && $0.start <= now && now < $0.end }
+            return candidates.count == 1 ? candidates.first : nil
+        }
         return Self.bestMatch(meetings, now: now, provider: detection?.provider, configuration: configuration)
     }
 
