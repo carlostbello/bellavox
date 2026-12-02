@@ -120,6 +120,8 @@ enum UIQA {
             model.windows.close(id: AppModel.onboardingWindowID)
             await pump()
 
+            await checkNoAccessibilityMode()
+
             await checkWindow("meetings", open: { self.model.openMeetings() })
             await checkWindow("history", open: { self.model.openHistory() })
             await checkWindow("settings", open: { self.model.openSettings() })
@@ -203,6 +205,74 @@ enum UIQA {
         }
 
         // MARK: Overlays
+
+        // MARK: No-Accessibility (copy) mode
+
+        /// Real app, isolated profile, whatever Accessibility state this host gives the debug
+        /// build (normally not trusted): the default mode must not prompt, poll or start the
+        /// hotkey, and dictation results must reach the real clipboard through the copy path.
+        func checkNoAccessibilityMode() async {
+            await model.refreshPermissions()
+            var entry: [String: Any] = [
+                "check": "no-accessibility-mode",
+                "accessibilityTrusted": model.accessibilityPermission == .granted,
+                "enhancedModeSetting": model.settings.accessibilityEnhancedMode,
+                "enhancedModeActive": model.enhancedModeActive,
+                "hotkeyActive": model.hotkeyActive,
+                "accessibilityPromptsSoFar": model.accessibilityPromptCount,
+                "statusLine": model.statusLine,
+            ]
+            // Real clipboard round trip through the production copy path (the host's previous
+            // plain-text clipboard is restored afterwards).
+            let pasteboard = NSPasteboard.general
+            let previous = pasteboard.string(forType: .string)
+            let probe = "Local Voice QA copy probe \(UUID().uuidString.prefix(8))"
+            await model.copy(text: probe)
+            await pump(0.3)
+            entry["clipboardHoldsProbe"] = pasteboard.string(forType: .string) == probe
+            entry["stateAfterCopy"] = "\(model.dictationState)"
+            entry["statusAfterCopy"] = model.statusLine
+            if let hud = model.hud { snapshot(hud.panelForQA, "overlay-hud-copied") }
+            entry["hudIgnoresMouseWhenCopied"] = model.hud?.panelForQA.ignoresMouseEvents ?? false
+            await model.dismissHUD()
+            // Paste Last in copy mode must copy, never paste.
+            await model.pasteLast()
+            await pump(0.3)
+            entry["pasteLastStateInCopyMode"] = "\(model.dictationState)"
+            await model.dismissHUD()
+            await model.cancelDictation()      // idle: must be a harmless no-op
+            entry["stateAfterIdleCancel"] = "\(model.dictationState)"
+            if let previous {
+                pasteboard.clearContents()
+                pasteboard.setString(previous, forType: .string)
+            }
+            // HUD wording in copy mode for a held result.
+            model.hud?.update(.held(.copyFailed))
+            await pump()
+            if let hud = model.hud { snapshot(hud.panelForQA, "overlay-hud-copy-failed") }
+            model.hud?.update(.idle)
+
+            // Setup assistant on its Permissions step, then Settings: no prompt may fire.
+            OnboardingView.initialStep = .permissions
+            model.openOnboarding()
+            await pump(1.2)
+            if let window = model.windows.window(id: AppModel.onboardingWindowID) {
+                snapshot(window, "onboarding-permissions-copy-mode")
+                scrollAll(window, toBottom: true)
+                await pump()
+                snapshot(window, "onboarding-permissions-copy-mode-scrolled")
+            }
+            model.windows.close(id: AppModel.onboardingWindowID)
+            OnboardingView.initialStep = .welcome
+            model.openSettings()
+            await pump(1.2)
+            if let window = model.windows.window(id: "settings") { snapshot(window, "settings-copy-mode") }
+            model.windows.close(id: "settings")
+            await pump()
+            entry["accessibilityPromptsAfterSetupAndSettings"] = model.accessibilityPromptCount
+            entry["hotkeyActiveAfter"] = model.hotkeyActive
+            report.append(entry)
+        }
 
         func checkOverlays() async {
             guard let capsule = model.capsule else { return }
