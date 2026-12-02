@@ -70,7 +70,14 @@ final class AppServices {
     let chapterJudge: any MeetingTopicJudging
 
     init() {
-        let paths = AppPaths.default
+        var paths = AppPaths.default
+        #if DEBUG
+        // Debug builds only: an isolated test profile (visual QA, seeded data). Release builds
+        // always use ~/Library/Application Support/LocalVoice.
+        if let root = ProcessInfo.processInfo.environment["LV_DATA_DIR"], !root.isEmpty {
+            paths = AppPaths(root: URL(fileURLWithPath: root, isDirectory: true))
+        }
+        #endif
         let settingsStore = JSONSettingsStore(paths: paths)
         let historyStore = JSONHistoryStore(paths: paths)
         let meetingStore = FileMeetingStore(paths: paths)

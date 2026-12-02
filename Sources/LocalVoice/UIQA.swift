@@ -1,0 +1,323 @@
+#if DEBUG
+import AppKit
+import LVCore
+import LVDictation
+import SwiftUI
+
+/// Debug-only visual QA driver (compiled out of release builds).
+///
+/// `LV_UI_QA=<output dir>` (together with an isolated `LV_DATA_DIR`) seeds a long meeting list,
+/// a long transcript and long history, then opens every app window and overlay, resizes the real
+/// `NSWindow`s to their default / minimum / large sizes, scrolls their scroll views, renders each
+/// window in-process to PNG and writes `report.json` with the measured frames. The app renders
+/// its own windows (`cacheDisplay`), so no Screen Recording or Accessibility grant is needed;
+/// resizing and dragging are programmatic AppKit calls and synthesized events, not physical input.
+@MainActor
+enum UIQA {
+    static func runIfRequested(_ model: AppModel) {
+        guard let dir = ProcessInfo.processInfo.environment["LV_UI_QA"], !dir.isEmpty else { return }
+        guard ProcessInfo.processInfo.environment["LV_DATA_DIR"]?.isEmpty == false else {
+            print("LV_UI_QA refused: set LV_DATA_DIR to an isolated test profile")
+            return
+        }
+        let out = URL(fileURLWithPath: dir, isDirectory: true)
+        try? FileManager.default.createDirectory(at: out, withIntermediateDirectories: true)
+        Task { @MainActor in
+            let runner = Runner(model: model, out: out)
+            await runner.run()
+            if ProcessInfo.processInfo.environment["LV_UI_QA_KEEP_OPEN"] != "1" { NSApp.terminate(nil) }
+        }
+    }
+
+    // MARK: Seeding
+
+    static let longTitle = "Quarterly planning sync with Platform, Design, Research and Customer Success: roadmap, hiring, budget and the very long list of follow-ups"
+
+    static func chapter(_ c: Int) -> MeetingChapter {
+        let start = Double(c) * 120
+        let title = "Chapter \(c + 1): discussion of item \(c + 1) on the roadmap and who owns the follow-up"
+        let summary = "Agreed next steps, owners, and dates for item \(c + 1); open risks noted for the next sync."
+        return MeetingChapter(id: MeetingChapter.stableID(startSeconds: start), title: title, startSeconds: start, endSeconds: start + 119, summary: summary)
+    }
+
+    static func seed(_ model: AppModel) async {
+        let store = model.services.meetingStore
+        if let existing = try? await store.list(), !existing.isEmpty { return }
+        let words = "so the main thing we need to decide today is whether the migration ships before the holiday freeze or whether we hold it until January and accept the risk on the old cluster".split(separator: " ").map(String.init)
+        let asr = ModelDescriptor(kind: .asr, assetSetId: "qa", componentId: "asr", revision: "qa")
+        let now = Date()
+        for index in 0..<60 {
+            let id = MeetingID()
+            let long = index == 0
+            let title = long ? longTitle : "Meeting \(index + 1): \(["Standup", "1:1", "Design review", "Customer call", "Retro"][index % 5])"
+            let attendees = long ? (1...14).map { MeetingAttendee(name: "Attendee Number \($0) Withalongname", email: nil) } : []
+            let chapters: [MeetingChapter]? = long ? (0..<30).map(Self.chapter) : nil
+            let summary = long ? Array(repeating: "The team reviewed the roadmap, hiring plan and budget, agreed to ship the migration before the freeze, and assigned owners for each follow-up.", count: 8).joined(separator: " ") : ""
+            let header = MeetingHeader(
+                id: id, title: title,
+                createdAt: now.addingTimeInterval(Double(-index) * 86_400),
+                origin: HostTime(nanos: 0),
+                sources: [.microphone, .systemAudio],
+                endedAt: now.addingTimeInterval(Double(-index) * 86_400 + 3_600),
+                calendar: long ? MeetingCalendarContext(eventIdentifier: "qa", title: title, attendees: attendees, start: now, end: now) : nil,
+                notes: long ? MeetingNotes(title: "Planning: roadmap, hiring and budget", summary: summary, isProvisional: false) : nil,
+                chapters: chapters
+            )
+            do {
+                try await store.create(header)
+                let count = long ? 400 : 6
+                let segments: [TranscriptSegment] = (0..<count).map { s in
+                    let source: CaptureSourceID = s % 2 == 0 ? .microphone : .systemAudio
+                    let text = (0..<(s % 7 == 0 ? 90 : 18)).map { words[($0 + s) % words.count] }.joined(separator: " ")
+                    return TranscriptSegment(id: "qa-\(s)", source: source, attribution: .speaker(SpeakerKey(source: source, slot: s % 4)), start: Double(s * 9), end: Double(s * 9 + 8), text: text, words: [])
+                }
+                try await store.publishDerived(DerivedTranscript(asrModel: asr, diarizerModel: nil, segments: segments, saturatedSources: long ? [.systemAudio] : []), for: id)
+            } catch {
+                print("UIQA seed meeting failed: \(error)")
+            }
+        }
+        let history = model.services.historyStore
+        if (try? await history.recent(limit: 1))?.isEmpty ?? true {
+            for index in 0..<150 {
+                let text = index == 0
+                    ? Array(repeating: "This is a deliberately long dictation used to check wrapping and scrolling in the history inspector.", count: 30).joined(separator: " ")
+                    : "Dictation \(index + 1): please send the updated deck to the team before the review tomorrow morning."
+                try? await history.append(DictationEntry(createdAt: now.addingTimeInterval(Double(-index) * 600), rawText: "um " + text, finalText: text, cleanupApplied: true, outcome: "pasted", durationSeconds: 12, targetBundleID: "com.apple.TextEdit"))
+            }
+        }
+        model.meetingsRevision += 1
+    }
+
+    // MARK: Runner
+
+    @MainActor
+    final class Runner {
+        let model: AppModel
+        let out: URL
+        var report: [[String: Any]] = []
+
+        init(model: AppModel, out: URL) {
+            self.model = model
+            self.out = out
+        }
+
+        func pump(_ seconds: Double = 0.6) async {
+            try? await Task.sleep(for: .milliseconds(Int(seconds * 1000)))
+        }
+
+        func run() async {
+            await UIQA.seed(model)
+            await model.reloadHistory()
+            await pump(1)
+            // Close the automatically opened setup assistant; it is captured explicitly below.
+            model.windows.close(id: AppModel.onboardingWindowID)
+            await pump()
+
+            await checkWindow("meetings", open: { self.model.openMeetings() })
+            await checkWindow("history", open: { self.model.openHistory() })
+            await checkWindow("settings", open: { self.model.openSettings() })
+            await checkWindow(AppModel.onboardingWindowID, open: { self.model.openOnboarding() })
+            for id in ["meetings", "history", "settings", AppModel.onboardingWindowID] { model.windows.close(id: id) }
+            await pump()
+            await checkOverlays()
+
+            let data = try? JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys])
+            try? data?.write(to: out.appendingPathComponent("report.json"))
+            print("UIQA done: \(out.path)")
+        }
+
+        // MARK: Windows
+
+        func checkWindow(_ id: String, open: () -> Void) async {
+            open()
+            await pump(1.2)
+            guard let window = model.windows.window(id: id) else {
+                report.append(["window": id, "error": "not open"])
+                return
+            }
+            var entry: [String: Any] = [
+                "window": id,
+                "title": window.title,
+                "styleMask.resizable": window.styleMask.contains(.resizable),
+                "styleMask.titled": window.styleMask.contains(.titled),
+                "isMovable": window.isMovable,
+                "contentMinSize": sizeDict(window.contentMinSize),
+                "enforcedMinSize": sizeDict(model.windows.minimumSize(id: id) ?? .zero),
+            ]
+            let minimum = model.windows.minimumSize(id: id) ?? window.contentMinSize
+            entry["default"] = frameDict(window)
+            snapshot(window, "\(id)-1-default")
+
+            // What a user drag toward 200x150 would be clamped to (the delegate's resize hook).
+            let clamped = window.delegate?.windowWillResize?(window, to: window.frameRect(forContentRect: NSRect(x: 0, y: 0, width: 200, height: 150)).size) ?? .zero
+            entry["userResizeTo200x150ClampedFrame"] = sizeDict(clamped)
+            window.setContentSize(minimum)
+            window.layoutIfNeeded()
+            await pump()
+            entry["min"] = frameDict(window)
+            snapshot(window, "\(id)-2-min")
+            scrollAll(window, toBottom: true)
+            await pump()
+            snapshot(window, "\(id)-3-min-scrolled")
+
+            // Narrow-but-tall and wide-but-short variants.
+            window.setContentSize(NSSize(width: minimum.width, height: 760))
+            await pump()
+            snapshot(window, "\(id)-4-narrow-tall")
+            window.setContentSize(NSSize(width: 1200, height: minimum.height))
+            await pump()
+            snapshot(window, "\(id)-5-wide-short")
+
+            if let screen = window.screen ?? NSScreen.main {
+                let visible = screen.visibleFrame
+                window.setFrame(NSRect(x: visible.minX + 20, y: visible.minY + 20, width: min(1600, visible.width - 40), height: min(1000, visible.height - 40)), display: true)
+            }
+            await pump()
+            scrollAll(window, toBottom: false)
+            await pump()
+            entry["large"] = frameDict(window)
+            snapshot(window, "\(id)-6-large")
+            scrollAll(window, toBottom: true)
+            await pump()
+            snapshot(window, "\(id)-7-large-scrolled")
+
+            // Move: the title bar drag is AppKit's; check the window accepts a new origin.
+            let before = window.frame.origin
+            window.setFrameOrigin(NSPoint(x: before.x + 37, y: before.y + 23))
+            entry["moved"] = abs(window.frame.origin.x - before.x - 37) < 1 && abs(window.frame.origin.y - before.y - 23) < 1
+            entry["scrollViews"] = scrollViews(in: window.contentView).map { sv in
+                ["frame": rectDict(sv.frame), "documentHeight": sv.documentView?.frame.height ?? 0]
+            }
+            report.append(entry)
+        }
+
+        func contentSize(_ window: NSWindow) -> NSSize {
+            window.contentRect(forFrameRect: window.frame).size
+        }
+
+        // MARK: Overlays
+
+        func checkOverlays() async {
+            guard let capsule = model.capsule else { return }
+            capsule.showRecording()
+            await pump()
+            await overlay("capsule-recording", window: capsule.panelForQA, dragClick: true)
+            capsule.state.expanded = true
+            await pump()
+            await overlay("capsule-recording-expanded", window: capsule.panelForQA, dragClick: false)
+            capsule.showOffer(app: "Zoom", event: "Quarterly planning sync with a very long calendar event title that keeps going")
+            await pump()
+            await overlay("capsule-offer", window: capsule.panelForQA, dragClick: false)
+            capsule.hide()
+
+            model.openPasteLastPicker()
+            await pump(1.2)
+            await overlay("paste-last-picker", window: model.pasteLastPicker?.panelForQA, dragClick: false)
+            model.pasteLastPicker?.close()
+
+            model.hud?.update(.held(.focusChanged))
+            await pump()
+            await overlay("hud-held", window: model.hud?.panelForQA, dragClick: false)
+            model.hud?.update(.recording(mode: .handsFree, muted: false))
+            await pump()
+            var hudEntry: [String: Any] = ["overlay": "hud-recording"]
+            hudEntry["ignoresMouseEvents"] = model.hud?.panelForQA.ignoresMouseEvents ?? false
+            hudEntry["canBecomeKey"] = model.hud?.panelForQA.canBecomeKey ?? true
+            if let panel = model.hud?.panelForQA { snapshot(panel, "overlay-hud-recording") }
+            report.append(hudEntry)
+            model.hud?.update(.idle)
+        }
+
+        func overlay(_ name: String, window: NSWindow?, dragClick: Bool) async {
+            guard let window else {
+                report.append(["overlay": name, "error": "not shown"])
+                return
+            }
+            var entry: [String: Any] = [
+                "overlay": name,
+                "frame": rectDict(window.frame),
+                "sharingTypeNone": window.sharingType == .none,
+                "canBecomeKey": window.canBecomeKey,
+                "appActiveBefore": NSApp.isActive,
+            ]
+            snapshot(window, "overlay-\(name)")
+            let regions = dragViews(in: window.contentView)
+            entry["dragRegions"] = regions.count
+            if let region = regions.first {
+                let before = window.frame
+                let point = region.convert(NSPoint(x: region.bounds.midX, y: region.bounds.midY), to: nil)
+                var screen = window.convertPoint(toScreen: point)
+                send(.leftMouseDown, screen, window)
+                for _ in 0..<8 {
+                    screen.x -= 25
+                    screen.y -= 15
+                    send(.leftMouseDragged, screen, window)
+                }
+                send(.leftMouseUp, screen, window)
+                await pump()
+                entry["dragDelta"] = ["dx": window.frame.midX - before.midX, "dy": window.frame.maxY - before.maxY]
+                if name.hasPrefix("capsule-recording") {
+                    // The dropped position must survive a hover expand/collapse.
+                    model.capsule?.state.expanded.toggle()
+                    await pump()
+                    model.capsule?.state.expanded.toggle()
+                    await pump()
+                    entry["afterResizeDelta"] = ["dx": window.frame.midX - before.midX, "dy": window.frame.maxY - before.maxY]
+                }
+                snapshot(window, "overlay-\(name)-dragged")
+            }
+            entry["isKeyAfterDrag"] = window.isKeyWindow
+            report.append(entry)
+        }
+
+        func send(_ type: NSEvent.EventType, _ screen: NSPoint, _ window: NSWindow) {
+            let local = window.convertPoint(fromScreen: screen)
+            guard let event = NSEvent.mouseEvent(with: type, location: local, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: type == .leftMouseUp ? 0 : 1) else { return }
+            window.sendEvent(event)
+        }
+
+        // MARK: Helpers
+
+        func snapshot(_ window: NSWindow, _ name: String) {
+            window.displayIfNeeded()
+            guard let view = window.contentView?.superview ?? window.contentView else { return }
+            view.layoutSubtreeIfNeeded()
+            guard let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { return }
+            view.cacheDisplay(in: view.bounds, to: rep)
+            try? rep.representation(using: .png, properties: [:])?.write(to: out.appendingPathComponent("\(name).png"))
+        }
+
+        func scrollViews(in view: NSView?) -> [NSScrollView] {
+            guard let view else { return [] }
+            var result: [NSScrollView] = []
+            if let sv = view as? NSScrollView { result.append(sv) }
+            for sub in view.subviews { result += scrollViews(in: sub) }
+            return result
+        }
+
+        func dragViews(in view: NSView?) -> [PanelDragRegion.DragView] {
+            guard let view else { return [] }
+            var result: [PanelDragRegion.DragView] = []
+            if let d = view as? PanelDragRegion.DragView { result.append(d) }
+            for sub in view.subviews { result += dragViews(in: sub) }
+            return result
+        }
+
+        func scrollAll(_ window: NSWindow, toBottom: Bool) {
+            for sv in scrollViews(in: window.contentView) {
+                guard let doc = sv.documentView else { continue }
+                let y = toBottom ? (doc.isFlipped ? max(0, doc.frame.height - sv.contentView.bounds.height) : 0)
+                                 : (doc.isFlipped ? 0 : max(0, doc.frame.height - sv.contentView.bounds.height))
+                sv.contentView.scroll(to: NSPoint(x: 0, y: y))
+                sv.reflectScrolledClipView(sv.contentView)
+            }
+        }
+
+        func sizeDict(_ s: NSSize) -> [String: Double] { ["w": s.width, "h": s.height] }
+        func rectDict(_ r: NSRect) -> [String: Double] { ["x": r.minX, "y": r.minY, "w": r.width, "h": r.height] }
+        func frameDict(_ w: NSWindow) -> [String: Any] {
+            ["frame": rectDict(w.frame), "content": sizeDict(contentSize(w))]
+        }
+    }
+}
+#endif
