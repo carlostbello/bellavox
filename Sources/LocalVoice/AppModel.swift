@@ -70,6 +70,8 @@ final class AppModel {
     var accessibilityPermission: PermissionState = .unknown
     /// Optional calendar access for meeting titles and attendees.
     var calendarAccess: CalendarAccess = .notDetermined
+    private(set) var requestingCalendarAccess = false
+    private(set) var calendarAccessRequestUnresolved = false
     var asrStatus: ModelAssetStatus = .notProvisioned
     var diarizerStatus: ModelAssetStatus = .notProvisioned
     var hotkeyActive = false
@@ -389,7 +391,12 @@ final class AppModel {
 
     /// The one calendar-permission request (setup assistant and Settings).
     func requestCalendarAccess() async {
+        guard !requestingCalendarAccess else { return }
+        requestingCalendarAccess = true
+        calendarAccessRequestUnresolved = false
+        defer { requestingCalendarAccess = false }
         calendarAccess = await services.calendarMonitor.requestAccess()
+        calendarAccessRequestUnresolved = calendarAccess == .notDetermined
     }
 
     func openSystemSettings(_ pane: PrivacyPane) {

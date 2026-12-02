@@ -109,13 +109,8 @@ struct SettingsView: View {
                 Text("Shows a \u{201C}Call detected\u{201D} capsule when an app such as Zoom, Teams or FaceTime starts using the microphone. Nothing records until you click Start Recording.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                HStack {
-                    Text("Calendar: \(calendarStatus)")
-                    Spacer()
-                    if model.calendarAccess == .notDetermined {
-                        Button("Allow Calendar Access…") { Task { await model.requestCalendarAccess() } }
-                    }
-                }
+                Text("Calendar: \(calendarStatus)")
+                CalendarAccessControls(model: model)
                 Text("With calendar access, meetings are named after the current event and list its attendees. Calendar data stays on this Mac.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -226,11 +221,12 @@ struct SettingsView: View {
     }
 
     private var calendarStatus: String {
+        if model.requestingCalendarAccess { return "waiting for macOS…" }
         switch model.calendarAccess {
-        case .granted: return "allowed"
-        case .notDetermined: return "not set up"
+        case .granted: return "allowed (read access is on)"
+        case .notDetermined: return model.calendarAccessRequestUnresolved ? "not granted" : "not set up"
         case .writeOnly: return "add-only access (full access needed)"
-        case .denied: return "denied (change in System Settings › Privacy & Security › Calendars)"
+        case .denied: return "not allowed"
         }
     }
 
@@ -279,6 +275,32 @@ struct SettingsView: View {
         case .rightCommand: return "Right Command"
         case .function: return "Fn"
         case .leftControlOption: return "Left Control + Option"
+        }
+    }
+}
+
+struct CalendarAccessControls: View {
+    let model: AppModel
+
+    var body: some View {
+        if model.requestingCalendarAccess {
+            ProgressView("Waiting for macOS…")
+                .controlSize(.small)
+        } else {
+            switch model.calendarAccess {
+            case .granted:
+                EmptyView()
+            case .notDetermined:
+                if model.calendarAccessRequestUnresolved {
+                    Text("macOS did not grant Calendar access. Try again or check System Settings.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Button("Open Calendar Privacy Settings") { model.openSystemSettings(.calendars) }
+                }
+                Button("Allow Calendar Access…") { Task { await model.requestCalendarAccess() } }
+            case .denied, .writeOnly:
+                Button("Open Calendar Privacy Settings") { model.openSystemSettings(.calendars) }
+            }
         }
     }
 }

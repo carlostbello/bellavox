@@ -324,14 +324,7 @@ private struct PermissionsStep: View {
                 detail: "Names meetings after calendar events and lists attendees. Read on this Mac only.",
                 badge: calendarBadge
             ) {
-                switch model.calendarAccess {
-                case .granted:
-                    EmptyView()
-                case .notDetermined:
-                    Button("Allow Calendar Access") { Task { await model.requestCalendarAccess() } }
-                case .denied, .writeOnly:
-                    Button("Open System Settings") { model.openSystemSettings(.calendars) }
-                }
+                CalendarAccessControls(model: model)
             }
         }
     }
@@ -351,9 +344,10 @@ private struct PermissionsStep: View {
     }
 
     private var calendarBadge: SetupBadge {
+        if model.requestingCalendarAccess { return .info("Waiting for macOS") }
         switch model.calendarAccess {
         case .granted: return .ok("Allowed")
-        case .notDetermined: return .info("Optional")
+        case .notDetermined: return model.calendarAccessRequestUnresolved ? .action("Not granted") : .info("Optional")
         case .denied: return .info("Off")
         case .writeOnly: return .action("Needs full access")
         }
