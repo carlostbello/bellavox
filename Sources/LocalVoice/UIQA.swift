@@ -17,7 +17,7 @@ enum UIQA {
     static func runIfRequested(_ model: AppModel) {
         guard let dir = ProcessInfo.processInfo.environment["LV_UI_QA"], !dir.isEmpty else { return }
         guard ProcessInfo.processInfo.environment["LV_DATA_DIR"]?.isEmpty == false else {
-            print("LV_UI_QA refused: set LV_DATA_DIR to an isolated test profile")
+            LVLog.app.error("LV_UI_QA requires an isolated LV_DATA_DIR")
             return
         }
         // LV_UI_QA_APPEARANCE=light|dark forces the app appearance for the pass.
@@ -79,7 +79,7 @@ enum UIQA {
                 }
                 try await store.publishDerived(DerivedTranscript(asrModel: asr, diarizerModel: nil, segments: segments, saturatedSources: long ? [.systemAudio] : []), for: id)
             } catch {
-                print("UIQA seed meeting failed: \(error)")
+                LVLog.app.error("UIQA could not seed a synthetic meeting")
             }
         }
         let history = model.services.historyStore
@@ -132,7 +132,7 @@ enum UIQA {
 
             let data = try? JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys])
             try? data?.write(to: out.appendingPathComponent("report.json"))
-            print("UIQA done: \(out.path)")
+            LVLog.app.info("UIQA report written")
         }
 
         // MARK: Windows
@@ -226,7 +226,7 @@ enum UIQA {
             // plain-text clipboard is restored afterwards).
             let pasteboard = NSPasteboard.general
             let previous = pasteboard.string(forType: .string)
-            let probe = "Local Voice QA copy probe \(UUID().uuidString.prefix(8))"
+            let probe = "BellaVox QA copy probe \(UUID().uuidString.prefix(8))"
             await model.copy(text: probe)
             await pump(0.3)
             entry["clipboardHoldsProbe"] = pasteboard.string(forType: .string) == probe

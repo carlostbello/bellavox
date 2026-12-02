@@ -1,4 +1,4 @@
-# Local Voice architecture
+# BellaVox architecture
 
 ## Scope
 

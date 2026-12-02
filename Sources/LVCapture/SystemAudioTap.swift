@@ -10,7 +10,7 @@ let unknownAudioObject = AudioObjectID(kAudioObjectUnknown)
 
 /// Which system audio a meeting records.
 public enum SystemAudioScope: Sendable, Equatable, Hashable, Codable {
-    /// Every process's output except Local Voice itself, clocked by the default output device
+    /// Every process's output except BellaVox itself, clocked by the default output device
     /// (the original behaviour and the default).
     case everything
     /// Only the given processes (e.g. one call app and its audio helpers). Each pid is translated
@@ -18,7 +18,7 @@ public enum SystemAudioScope: Sendable, Equatable, Hashable, Codable {
     /// pids without one (not running, or not yet producing audio) are skipped, and the tap fails
     /// if none resolve. Re-resolved on every tap refresh.
     case processes([pid_t])
-    /// Everything (except Local Voice) destined for one output device, by device UID.
+    /// Everything (except BellaVox) destined for one output device, by device UID.
     case device(uid: String)
 
     /// Whether the tap must be rebuilt when the default output device changes.
@@ -264,7 +264,7 @@ final class SystemAudioTap {
         )
         let description = plan.makeDescription()
         description.uuid = UUID()
-        description.name = "Local Voice System Audio"
+        description.name = "BellaVox System Audio"
         description.isPrivate = true
         description.muteBehavior = .unmuted
 
@@ -282,7 +282,7 @@ final class SystemAudioTap {
         else { throw CaptureError.converterFailed }
 
         var aggregate: [String: Any] = [
-            kAudioAggregateDeviceNameKey: "Local Voice Tap",
+            kAudioAggregateDeviceNameKey: "BellaVox Tap",
             kAudioAggregateDeviceUIDKey: "app.localvoice.tap." + UUID().uuidString,
             kAudioAggregateDeviceIsPrivateKey: true,
             kAudioAggregateDeviceIsStackedKey: false,

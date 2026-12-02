@@ -1,6 +1,6 @@
 #!/bin/bash
 # Emit BUILD-RECORD.json for the candidate on stdout.
-# usage: Scripts/build-record.sh [LocalVoice.app | binary] > build/BUILD-RECORD.json
+# usage: Scripts/build-record.sh [BellaVox.app | binary] > build/BUILD-RECORD.json
 # Records: git SHA and dirty state, OS (sw_vers), hardware (uname -m, hw.model), toolchain
 # (swift --version, xcodebuild -version if present), binary SHA-256, manifest SHA-256 (repo copy
 # and bundled copy), assetSetId and approval status, entitlements and signing summary.
@@ -8,11 +8,12 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
-target="${1:-build/LocalVoice.app}"
+target="${1:-build/BellaVox.app}"
 bin="$target"
 bundled_manifest=""
 if [ -d "$target" ]; then
-    bin="$target/Contents/MacOS/LocalVoice"
+    app_executable="$(/usr/libexec/PlistBuddy -c "Print :CFBundleExecutable" "$target/Contents/Info.plist")"
+    bin="$target/Contents/MacOS/$app_executable"
     bundled_manifest="$target/Contents/Resources/ModelManifest.json"
 fi
 

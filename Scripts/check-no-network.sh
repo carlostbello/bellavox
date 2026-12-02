@@ -6,11 +6,11 @@
 # 2. Logging gate over Sources/ except Sources/lvtool: print(, debugPrint(, NSLog( are banned
 #    (library and app code log through os.Logger with content-free messages only).
 #    Comment lines (starting with //, /// or *) are ignored by both gates.
-# 3. Optional binary gate: `Scripts/check-no-network.sh <LocalVoice.app | binary>` also checks
+# 3. Optional binary gate: `Scripts/check-no-network.sh <BellaVox.app | binary>` also checks
 #    `nm -u` for imported network symbols and `otool -L` for network frameworks, for every
-#    executable in Contents/MacOS (LocalVoice and the bundled lvtool).
+#    executable in Contents/MacOS (BellaVox and the bundled lvtool).
 #
-# usage: Scripts/check-no-network.sh [LocalVoice.app | binary]
+# usage: Scripts/check-no-network.sh [BellaVox.app | binary]
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -57,7 +57,8 @@ if [ "$#" -ge 1 ]; then
     target="$1"
     bins=()
     if [ -d "$target" ]; then
-        bins=("$target/Contents/MacOS/LocalVoice" "$target/Contents/MacOS/lvtool")
+        app_executable="$(/usr/libexec/PlistBuddy -c "Print :CFBundleExecutable" "$target/Contents/Info.plist")"
+        bins=("$target/Contents/MacOS/$app_executable" "$target/Contents/MacOS/lvtool")
     else
         bins=("$target")
     fi

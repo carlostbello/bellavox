@@ -11,6 +11,10 @@ struct SettingsView: View {
     var body: some View {
         Form {
             Section {
+                BrandHeader(iconSize: 48, wordmarkHeight: 25)
+            }
+
+            Section {
                 LabeledContent {
                     Button("Run Setup Assistant…") { model.openOnboarding() }
                 } label: {
@@ -29,7 +33,7 @@ struct SettingsView: View {
                         .foregroundStyle(.secondary)
                 }
                 if model.settings.accessibilityEnhancedMode && model.accessibilityPermission != .granted {
-                    Text("Accessibility is not allowed for this copy of Local Voice, so dictation keeps copying. Start and stop it from the menu bar.")
+                    Text("Accessibility is not allowed for this copy of BellaVox, so dictation keeps copying. Start and stop it from the menu bar.")
                         .font(.caption)
                         .foregroundStyle(.orange)
                     HStack {
@@ -129,7 +133,7 @@ struct SettingsView: View {
             }
 
             Section("Vocabulary") {
-                Text("Teach Local Voice names and terms. \u{201C}Spell as\u{201D} is the exact spelling to use. Add \u{201C}Misheard as\u{201D} when the model hears it as something else; leave it empty to only fix spelling and capitalization. Matching ignores case and whole words only.")
+                Text("Teach BellaVox names and terms. \u{201C}Spell as\u{201D} is the exact spelling to use. Add \u{201C}Misheard as\u{201D} when the model hears it as something else; leave it empty to only fix spelling and capitalization. Matching ignores case and whole words only.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 Grid(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 6) {
@@ -238,7 +242,7 @@ struct SettingsView: View {
         }
     }
 
-    /// Regular (Dock) apps currently running, for quick per-app rules. Local Voice itself excluded.
+    /// Regular (Dock) apps currently running, for quick per-app rules. BellaVox itself excluded.
     static func runningApps() -> [(name: String, bundleID: String)] {
         let own = Bundle.main.bundleIdentifier
         var seen = Set<String>()

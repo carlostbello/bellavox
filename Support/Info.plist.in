@@ -9,13 +9,15 @@
 	<key>CFBundleDevelopmentRegion</key>
 	<string>en</string>
 	<key>CFBundleDisplayName</key>
-	<string>Local Voice</string>
+	<string>BellaVox</string>
 	<key>CFBundleName</key>
-	<string>Local Voice</string>
+	<string>BellaVox</string>
 	<key>CFBundleIdentifier</key>
 	<string>app.localvoice.LocalVoice</string>
 	<key>CFBundleExecutable</key>
-	<string>LocalVoice</string>
+	<string>BellaVox</string>
+	<key>CFBundleIconFile</key>
+	<string>AppIcon</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleInfoDictionaryVersion</key>
@@ -43,10 +45,10 @@
 	<key>NSSupportsAutomaticTermination</key>
 	<false/>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>Local Voice records your microphone to transcribe dictation and meetings on this Mac. Audio is not sent anywhere.</string>
+	<string>BellaVox records your microphone to transcribe dictation and meetings on this Mac. Audio is not sent anywhere.</string>
 	<key>NSCalendarsFullAccessUsageDescription</key>
-	<string>Local Voice reads your calendar on this Mac to name meetings, list attendees and recognise call links. Calendar data is not sent anywhere.</string>
+	<string>BellaVox reads your calendar on this Mac to name meetings, list attendees and recognise call links. Calendar data is not sent anywhere.</string>
 	<key>NSAudioCaptureUsageDescription</key>
-	<string>Local Voice records system audio during a meeting you start, to transcribe other participants on this Mac. Audio is not sent anywhere.</string>
+	<string>BellaVox records system audio during a meeting you start, to transcribe other participants on this Mac. Audio is not sent anywhere.</string>
 </dict>
 </plist>

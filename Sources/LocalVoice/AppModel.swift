@@ -213,7 +213,7 @@ final class AppModel {
         }
     }
 
-    /// For the app's lifetime: whenever Local Voice becomes active again (typically after the
+    /// For the app's lifetime: whenever BellaVox becomes active again (typically after the
     /// user granted Accessibility in System Settings), refresh permissions and start the hotkey
     /// listener if it is not running yet. No relaunch needed.
     private func observeActivation() {
@@ -285,14 +285,14 @@ final class AppModel {
         return ElapsedFormat.string(meetingElapsed)
     }
 
-    var menuBarSymbol: String {
-        if meetingState.isRecording { return "record.circle" }
+    var menuBarBrandState: BrandMenuState {
+        if meetingState.isRecording { return meetingMicMuted ? .muted : .recording }
         switch dictationState {
-        case .recording(_, let muted): return muted ? "mic.slash.fill" : "mic.fill"
-        case .transcribing, .cleaning, .delivering: return "ellipsis.circle"
-        case .held, .copied: return "doc.on.clipboard"
-        case .modelMissing, .failed: return "exclamationmark.triangle"
-        case .idle, .noSpeech: return asrStatus == .ready ? "waveform" : "exclamationmark.triangle"
+        case .recording(_, let muted): return muted ? .muted : .recording
+        case .transcribing, .cleaning, .delivering: return .processing
+        case .held, .modelMissing, .failed: return .attention
+        case .copied: return .ready
+        case .idle, .noSpeech: return asrStatus == .ready ? .ready : .attention
         }
     }
 
@@ -710,7 +710,7 @@ final class AppModel {
     func exportVocabularyCSV() {
         let panel = NSSavePanel()
         panel.allowedContentTypes = [.commaSeparatedText]
-        panel.nameFieldStringValue = "Local Voice Vocabulary.csv"
+        panel.nameFieldStringValue = "BellaVox Vocabulary.csv"
         panel.canCreateDirectories = true
         guard panel.runModal() == .OK, let url = panel.url else { return }
         let entries = dictionary.filter { !$0.replacement.trimmingCharacters(in: .whitespaces).isEmpty }
@@ -936,7 +936,7 @@ final class AppModel {
         }
         let systemLost = losses.contains { $0 == .partial(.systemAudio) || $0 == .notRecorded(.systemAudio) }
         if systemAudioSilenceSeen, !systemLost, summary.header.sources.contains(.systemAudio) {
-            parts.append("No system audio reached Local Voice for part of this meeting. If the other side is missing, check Screen & System Audio Recording in System Settings.")
+            parts.append("No system audio reached BellaVox for part of this meeting. If the other side is missing, check Screen & System Audio Recording in System Settings.")
         }
         return parts.isEmpty ? nil : parts.joined(separator: " ")
     }
@@ -962,7 +962,7 @@ final class AppModel {
         case .failed:
             return active.contains(.microphone) ? "System audio stopped. Recording the microphone only." : "System audio stopped."
         case .silent:
-            return "No system audio is reaching Local Voice."
+            return "No system audio is reaching BellaVox."
         default:
             break
         }
@@ -1447,7 +1447,7 @@ final class AppModel {
             case .receivedAudio:
                 self.systemAudioTestMessage = "System audio works. Meetings will record the other participants."
             case .silent, .noAudioBlocks:
-                self.systemAudioTestMessage = "No sound reached Local Voice. If you allowed access, play something and test again; if you declined, turn on Local Voice under Screen & System Audio Recording."
+                self.systemAudioTestMessage = "No sound reached BellaVox. If you allowed access, play something and test again; if you declined, turn on BellaVox under Screen & System Audio Recording."
             case .failed:
                 self.systemAudioTestMessage = "System audio could not start. Meetings will record the microphone only until it is allowed."
             }
@@ -1554,14 +1554,14 @@ final class AppModel {
     static let onboardingWindowID = "onboarding"
 
     func openOnboarding() {
-        windows.show(id: Self.onboardingWindowID, title: "Welcome to Local Voice", size: NSSize(width: 640, height: 600), minSize: NSSize(width: 520, height: 420)) {
+        windows.show(id: Self.onboardingWindowID, title: "Welcome to BellaVox", size: NSSize(width: 640, height: 600), minSize: NSSize(width: 520, height: 420)) {
             OnboardingView(model: self)
         }
         startPermissionPolling()
     }
 
     func openSettings() {
-        windows.show(id: "settings", title: "Local Voice Settings", size: NSSize(width: 620, height: 680), minSize: NSSize(width: 480, height: 360)) {
+        windows.show(id: "settings", title: "BellaVox Settings", size: NSSize(width: 620, height: 680), minSize: NSSize(width: 480, height: 360)) {
             SettingsView(model: self)
         }
         Task { await loadSettings() }

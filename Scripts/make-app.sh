@@ -1,5 +1,5 @@
 #!/bin/bash
-# Assemble and sign build/LocalVoice.app from the SwiftPM build. Approved Apple Silicon runner only.
+# Assemble and sign build/BellaVox.app from the SwiftPM build. Approved Apple Silicon runner only.
 #
 # usage: Scripts/make-app.sh [release|debug] [signing-identity] [--adhoc] [--skip-build]
 #
@@ -11,12 +11,12 @@
 #
 # Environment: LV_VERSION (default 0.1.0), LV_BUILD (default: git commit count).
 #
-# Output bundle (exactly): Contents/{Info.plist, MacOS/{LocalVoice, lvtool},
-#   Resources/{ModelManifest.json, ThirdPartyNotices.md[, AppIcon.icns]}, _CodeSignature/}.
+# Output bundle (exactly): Contents/{Info.plist, MacOS/{BellaVox, lvtool},
+#   Resources/{ModelManifest.json, ThirdPartyNotices.md, AppIcon.icns, Artwork/}, _CodeSignature/}.
 # `lvtool` ships beside the app so users can run
-#   LocalVoice.app/Contents/MacOS/lvtool mcp | search ...
+#   BellaVox.app/Contents/MacOS/lvtool mcp | search ...
 # It is signed (hardened runtime, no entitlements) before the bundle is sealed.
-# No SwiftPM resource bundles are produced or copied (Bundle.module would break the seal).
+# Artwork is copied directly into Resources and sealed with the app.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -59,11 +59,11 @@ if [ "$(uname -m)" != "arm64" ]; then
 fi
 
 if [ "$SKIP_BUILD" -eq 0 ]; then
-    swift build -c "$CONFIG" --arch arm64 --product LocalVoice -Xswiftc -warnings-as-errors
+    swift build -c "$CONFIG" --arch arm64 --product BellaVox -Xswiftc -warnings-as-errors
     swift build -c "$CONFIG" --arch arm64 --product lvtool -Xswiftc -warnings-as-errors
 fi
 BIN_DIR="$(swift build -c "$CONFIG" --arch arm64 --show-bin-path)"
-BINARY="$BIN_DIR/LocalVoice"
+BINARY="$BIN_DIR/BellaVox"
 TOOL="$BIN_DIR/lvtool"
 for f in "$BINARY" "$TOOL"; do
     if [ ! -f "$f" ]; then
@@ -77,32 +77,28 @@ if [ -n "$(git status --porcelain)" ]; then GIT_SHA="$GIT_SHA-dirty"; fi
 VERSION="${LV_VERSION:-0.1.0}"
 BUILD="${LV_BUILD:-$(git rev-list --count HEAD)}"
 
-APP="build/LocalVoice.app"
+APP="build/BellaVox.app"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 
-cp "$BINARY" "$APP/Contents/MacOS/LocalVoice"
-chmod 0755 "$APP/Contents/MacOS/LocalVoice"
+cp "$BINARY" "$APP/Contents/MacOS/BellaVox"
+chmod 0755 "$APP/Contents/MacOS/BellaVox"
 cp "$TOOL" "$APP/Contents/MacOS/lvtool"
 chmod 0755 "$APP/Contents/MacOS/lvtool"
 cp Support/ModelManifest.json "$APP/Contents/Resources/ModelManifest.json"
 cp Support/ThirdPartyNotices.md "$APP/Contents/Resources/ThirdPartyNotices.md"
-if [ -f Support/AppIcon.icns ]; then
-    cp Support/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
-fi
+cp Support/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
+cp -R Sources/LVBrandAssets/Artwork "$APP/Contents/Resources/Artwork"
 
 sed -e "s|@VERSION@|$VERSION|g" -e "s|@BUILD@|$BUILD|g" -e "s|@GIT_SHA@|$GIT_SHA|g" \
     Support/Info.plist.in > "$APP/Contents/Info.plist"
-if [ -f Support/AppIcon.icns ]; then
-    /usr/libexec/PlistBuddy -c "Add :CFBundleIconFile string AppIcon" "$APP/Contents/Info.plist"
-fi
 plutil -lint "$APP/Contents/Info.plist"
 if grep -q '@[A-Z_]*@' "$APP/Contents/Info.plist"; then
     echo "error: unstamped placeholder in Info.plist" >&2
     exit 1
 fi
 
-for exe in LocalVoice lvtool; do
+for exe in BellaVox lvtool; do
     ARCHS="$(lipo -archs "$APP/Contents/MacOS/$exe")"
     if [ "$ARCHS" != "arm64" ]; then
         echo "error: $exe: expected arm64 only, found: $ARCHS" >&2

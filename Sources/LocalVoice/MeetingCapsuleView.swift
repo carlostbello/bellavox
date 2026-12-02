@@ -27,7 +27,7 @@ final class MeetingCapsuleState {
 }
 
 /// Floating, non-activating meeting pill (`OverlayPanel`): recording dot, live `MM:SS` and level
-/// bars; hover or click expands it to Mute Mic / Stop / Open in Local Voice. Also hosts the
+/// bars; hover or click expands it to Mute Mic / Stop / Open in BellaVox. Also hosts the
 /// "Call detected" offer and the finished card (Open / Copy Transcript / Copy Agent Prompt once a
 /// transcript exists). Hidden from screen sharing while the overlay privacy setting is on.
 @MainActor
@@ -256,7 +256,7 @@ struct MeetingCapsuleView: View {
                         Label("Stop", systemImage: "stop.fill")
                     }
                     .disabled(model.isMeetingStopping)
-                    Button("Open in Local Voice") { model.openMeetings(selecting: meetingID) }
+                    Button("Open in BellaVox") { model.openMeetings(selecting: meetingID) }
                 }
             }
         }
@@ -267,7 +267,7 @@ struct MeetingCapsuleView: View {
     private func offer(_ app: String, event: String?) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
-                Image(systemName: "phone.fill").foregroundStyle(.green)
+                Image(nsImage: Brand.mark).foregroundStyle(.green).accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 1) {
                     Text("Call detected").font(.system(size: 13, weight: .semibold))
                     Text("\(app) is using the microphone").font(.caption).foregroundStyle(.secondary)
@@ -335,7 +335,7 @@ struct MeetingCapsuleView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
             HStack(spacing: 6) {
-                Button("Open in Local Voice") {
+                Button("Open in BellaVox") {
                     model.openMeetings(selecting: id)
                     controller.hide()
                 }

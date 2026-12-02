@@ -13,7 +13,7 @@ struct OnboardingView: View {
     @ViewState private var step: OnboardingStep = Self.initialStep
     /// Debug/QA only changes this (to capture a later step); the app always starts at Welcome.
     @MainActor static var initialStep: OnboardingStep = .welcome
-    /// Set after "Start Using Local Voice" was clicked without a speech model.
+    /// Set after "Start Using BellaVox" was clicked without a speech model.
     @ViewState private var missingModelWarning = false
 
     var body: some View {
@@ -71,7 +71,7 @@ struct OnboardingView: View {
                     .keyboardShortcut(.defaultAction)
                     .buttonStyle(.borderedProminent)
             } else {
-                Button(missingModelWarning && model.asrStatus != .ready ? "Start Anyway" : "Start Using Local Voice") { finish() }
+                Button(missingModelWarning && model.asrStatus != .ready ? "Start Anyway" : "Start Using BellaVox") { finish() }
                     .keyboardShortcut(.defaultAction)
                     .buttonStyle(.borderedProminent)
             }
@@ -177,18 +177,7 @@ private struct WelcomeStep: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 22) {
-            HStack(spacing: 16) {
-                Image(systemName: "waveform.circle.fill")
-                    .font(.system(size: 54))
-                    .foregroundStyle(Color.accentColor)
-                    .accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("Welcome to Local Voice").font(.largeTitle.weight(.semibold))
-                    Text("Private dictation and meeting transcripts, entirely on this Mac.")
-                        .font(.title3)
-                        .foregroundStyle(.secondary)
-                }
-            }
+            BrandHeader(iconSize: 64, wordmarkHeight: 32, subtitleFont: .title3)
             VStack(alignment: .leading, spacing: 16) {
                 FeatureRow(
                     symbol: "lock.shield",
@@ -248,7 +237,7 @@ private struct PermissionsStep: View {
         VStack(alignment: .leading, spacing: 14) {
             StepHeader(
                 title: "Permissions",
-                subtitle: "macOS asks before Local Voice can listen. Only the microphone is needed to dictate. Status updates when you come back from System Settings."
+                subtitle: "macOS asks before BellaVox can listen. Only the microphone is needed to dictate. Status updates when you come back from System Settings."
             ) {
                 Button {
                     Task { await model.refreshSetupStatus() }
@@ -363,7 +352,7 @@ private struct ModelsStep: View {
         VStack(alignment: .leading, spacing: 14) {
             StepHeader(
                 title: "Speech Models",
-                subtitle: "Local Voice runs pinned Core ML models. Every file is checked against the bundled manifest's sizes and SHA-256 hashes before it is used."
+                subtitle: "BellaVox runs pinned Core ML models. Every file is checked against the bundled manifest's sizes and SHA-256 hashes before it is used."
             ) {
                 HStack(spacing: 8) {
                     Button {
@@ -414,7 +403,7 @@ private struct ModelsStep: View {
 
             VStack(alignment: .leading, spacing: 6) {
                 Label("Getting the model files", systemImage: "info.circle").font(.callout.weight(.semibold))
-                Text("Local Voice never downloads anything. Get the models folder from whoever gave you the app (for example on a drive or a shared folder), then click Import Models Folder… and choose it. Each file is copied and checked before it is used. Models already in ~/Library/Application Support/LocalVoice/Models are found automatically; press Refresh.")
+                Text("BellaVox never downloads anything. Get the models folder from whoever gave you the app (for example on a drive or a shared folder), then click Import Models Folder… and choose it. Each file is copied and checked before it is used. Models already in ~/Library/Application Support/LocalVoice/Models are found automatically; press Refresh.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)

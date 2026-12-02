@@ -1,4 +1,4 @@
-# Local Voice: third-party notices
+# BellaVox: third-party notices
 
 Status: **candidate notices, not a reviewed release notice.** The model assets below are listed
 in `ModelManifest.json` with `approvalStatus: "candidate"`. They must pass license and provenance
@@ -6,7 +6,7 @@ review before any distribution (see "Release gate" below).
 
 ## Code
 
-Local Voice links **no third-party code**. The Swift package has zero package dependencies; the
+BellaVox links **no third-party code**. The Swift package has zero package dependencies; the
 app uses only Apple system frameworks shipped with macOS and the Xcode toolchain (Foundation,
 SwiftUI, AppKit, AVFAudio, CoreAudio, AudioToolbox, CoreML, Accelerate, CryptoKit,
 ApplicationServices, FoundationModels, Synchronization, os).
@@ -26,7 +26,7 @@ and modification notices.
 
 ## Model weights (provisioned separately, not inside the app bundle)
 
-The weights are not stored in Git or in `LocalVoice.app`. They are provisioned into
+The weights are not stored in Git or in `BellaVox.app`. They are provisioned into
 `~/Library/Application Support/LocalVoice/Models/` (or `$LV_MODELS_DIR`) and verified file by file
 (size and SHA-256) against the signed `ModelManifest.json` before use.
 
@@ -44,7 +44,7 @@ The weights are not stored in Git or in `LocalVoice.app`. They are provisioned i
   Voice uses the converted files unmodified. The upstream snapshot inspected for reference was
   `nvidia/parakeet-tdt-0.6b-v2@c00e38779b028d48624b08ab3d9909952db43901`; that is not proof of the
   converter's source revision.
-- No warranties are given. Neither NVIDIA nor Fluid Inference endorses Local Voice.
+- No warranties are given. Neither NVIDIA nor Fluid Inference endorses BellaVox.
 
 ### NVIDIA Streaming Sortformer 4spk v2 (speaker diarization)
 
@@ -59,8 +59,8 @@ The weights are not stored in Git or in `LocalVoice.app`. They are provisioned i
   Conversion credits as published with the export: Benjamin Lee (GradientDescent2718) /
   Fluid Inference.
 - Modifications: the original checkpoint has been **converted to Core ML** (mixed float16/float32)
-  by the converter above. Local Voice uses the converted files unmodified.
-- No warranties are given. Neither NVIDIA nor Fluid Inference endorses Local Voice.
+  by the converter above. BellaVox uses the converted files unmodified.
+- No warranties are given. Neither NVIDIA nor Fluid Inference endorses BellaVox.
 
 The v2.1 variant (`nvidia/diar_streaming_sortformer_4spk-v2.1`) is under the NVIDIA Open Model
 License and is **not** used. If it is ever selected, its notice must include "Licensed by NVIDIA

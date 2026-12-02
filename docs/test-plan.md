@@ -102,10 +102,10 @@ evidence recorded.
 ```sh
 swift build -c release --product LocalVoice -Xswiftc -warnings-as-errors
 Scripts/make-app.sh release "Local Voice Verification"
-codesign --verify --strict --verbose=2 build/LocalVoice.app
-codesign -d --entitlements - build/LocalVoice.app
-Scripts/check-linkage.sh build/LocalVoice.app
-Scripts/check-no-network.sh build/LocalVoice.app
+codesign --verify --strict --verbose=2 build/BellaVox.app
+codesign -d --entitlements - build/BellaVox.app
+Scripts/check-linkage.sh build/BellaVox.app
+Scripts/check-no-network.sh build/BellaVox.app
 Scripts/build-record.sh > build/BUILD-RECORD.json
 ```
 
@@ -114,7 +114,7 @@ Scripts/build-record.sh > build/BUILD-RECORD.json
 | A1-1 | Signed app built with a stable self-signed identity | 2 | `codesign --verify --strict` passes; hardened runtime flag present | |
 | A1-2 | Entitlements | 2 | exactly `com.apple.security.device.audio-input`; no network, sandbox, JIT or library-validation exceptions | |
 | A1-3 | Linked libraries | 2 | `check-linkage.sh` OK: one arm64 Mach-O, only `/System/Library` and `/usr/lib` | |
-| A1-4 | Embedded components | 2 | `find build/LocalVoice.app -type f` lists only binary, `Info.plist`, manifest, notices (icon if present), `_CodeSignature/CodeResources` | |
+| A1-4 | Embedded components | 2 | `find build/BellaVox.app -type f` lists the two executables, `Info.plist`, manifest, notices, icon, artwork and `_CodeSignature/CodeResources` | |
 | A1-5 | Dependency notices | 2 | `ThirdPartyNotices.md` in Resources matches repo copy (SHA-256 in build record); diarizer license release gate still open or resolved and recorded | |
 | A1-6 | Model revisions and hashes recorded | 1 | build record + `assets verify` output attached | |
 | A1-7 | Missing, wrong, unavailable models fail clearly in the app | 2 | app shows a "model missing"/"model invalid" state naming the component; dictation does not start; no crash | |
@@ -147,7 +147,7 @@ Use a non-sensitive target app (TextEdit or Notes).
 | A3-8 | Hands-free mute boundary absent from inference input | 2 | speak a marker word while holding Space: absent from transcript | |
 | A3-9 | Hands-free mute boundary absent from retained audio | 2 | **Blocked in this build:** dictation audio retention is not implemented (setting is inert). Until then verify via the `LVCaptureTests` excision tests and that no dictation audio file is written | |
 | A3-10 | Permission denied/revoked (Microphone, Accessibility) | 2 | clear onboarding state; no crash; re-grant recovers | |
-| A3-11 | Escape right after a dictation pasted | 2 | Esc reaches the frontmost app immediately (not swallowed by Local Voice) | |
+| A3-11 | Escape right after a dictation pasted | 2 | Esc reaches the frontmost app immediately (not swallowed by BellaVox) | |
 
 ### A4. Apple Intelligence
 

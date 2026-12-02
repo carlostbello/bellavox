@@ -239,8 +239,15 @@ struct HUDView: View {
     var body: some View {
         HStack(spacing: 10) {
             HStack(spacing: 10) {
-                Image(systemName: HUDText.symbol(viewModel.state))
-                    .foregroundStyle(iconColor)
+                Group {
+                    if case .recording(_, false) = viewModel.state {
+                        Image(nsImage: Brand.mark)
+                    } else {
+                        Image(systemName: HUDText.symbol(viewModel.state))
+                    }
+                }
+                .foregroundStyle(iconColor)
+                .accessibilityHidden(true)
                 Text(viewModel.hint ?? HUDText.title(viewModel.state, enhanced: viewModel.enhanced))
                     .font(.system(size: 13, weight: .medium))
                     .foregroundStyle(viewModel.hint == nil ? Color.primary : Color.orange)

@@ -241,7 +241,7 @@ public struct MCPServer: Sendable {
                 "resources": ["listChanged": false, "subscribe": false],
             ],
             "serverInfo": ["name": .string(serverName), "version": .string(serverVersion)],
-            "instructions": "Read-only access to Local Voice meetings stored on this Mac. Use search_transcripts to find moments, then get_transcript for context. Times are seconds from the start of the meeting.",
+            "instructions": "Read-only access to BellaVox meetings stored on this Mac. Use search_transcripts to find moments, then get_transcript for context. Times are seconds from the start of the meeting.",
         ]
     }
 

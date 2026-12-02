@@ -63,7 +63,7 @@ enum SearchCommand {
             let history = includeHistory ? try await corpus.history() : []
             hits = TranscriptSearchIndex(meetings: meetings, history: history).search(query)
         } catch {
-            printError("error: could not read Local Voice data (\(type(of: error)))")
+            printError("error: could not read BellaVox data (\(type(of: error)))")
             return 6
         }
 

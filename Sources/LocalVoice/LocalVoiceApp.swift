@@ -53,17 +53,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 struct MenuBarLabel: View {
     let model: AppModel
 
+    private var mark: Image {
+        Image(nsImage: Brand.menuImages[model.menuBarBrandState] ?? Brand.mark)
+    }
+
     var body: some View {
         if let elapsed = model.menuBarElapsedText {
             HStack(spacing: 4) {
-                Image(systemName: model.menuBarSymbol)
+                mark
                 Text(elapsed).monospacedDigit()
             }
-            .accessibilityElement(children: .combine)
-            .accessibilityLabel("Local Voice, meeting recording \(elapsed)")
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("BellaVox, meeting recording \(elapsed)")
+            .accessibilityValue(model.meetingMicMuted ? "Microphone muted" : "")
         } else {
-            Image(systemName: model.menuBarSymbol)
-                .accessibilityLabel("Local Voice")
+            mark
+                .accessibilityLabel("BellaVox")
+                .accessibilityValue(model.menuBarBrandState.accessibilityStatus)
         }
     }
 }
@@ -124,10 +130,11 @@ struct MenuContent: View {
         .disabled(model.startingMeeting || model.isMeetingStopping)
         Button("Meetings…") { model.openMeetings() }
         Divider()
+        Button("About BellaVox") { Brand.showAbout() }
         Button("Settings…") { model.openSettings() }
         Button("Run Setup Assistant…") { model.openOnboarding() }
         Divider()
-        Button("Quit Local Voice") { NSApp.terminate(nil) }
+        Button("Quit BellaVox") { NSApp.terminate(nil) }
             .keyboardShortcut("q")
     }
 

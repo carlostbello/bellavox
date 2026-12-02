@@ -1,5 +1,5 @@
 // swift-tools-version: 6.2
-// Local Voice: zero package dependencies by policy. See docs/implementation-plan.md §6.
+// BellaVox: zero package dependencies by policy. See docs/implementation-plan.md §6.
 // Scripts/check-deps.sh fails the build record if `dependencies:` is ever non-empty.
 
 import PackageDescription
@@ -8,9 +8,10 @@ import PackageDescription
 let strict: [SwiftSetting] = []
 
 let package = Package(
-    name: "LocalVoice",
+    name: "BellaVox",
     platforms: [.macOS(.v26)],
     products: [
+        .executable(name: "BellaVox", targets: ["LocalVoice"]),
         .executable(name: "LocalVoice", targets: ["LocalVoice"]),
         .executable(name: "lvtool", targets: ["lvtool"]),
     ],
@@ -40,17 +41,18 @@ let package = Package(
         .target(name: "LVCleanup", dependencies: ["LVCore", "LVText"], swiftSettings: strict),
         .target(name: "LVDictation", dependencies: ["LVCore", "LVText"], swiftSettings: strict),
         .target(name: "LVMeetings", dependencies: ["LVCore", "LVText", "LVDSP", "LVDiarization"], swiftSettings: strict),
+        .target(name: "LVBrandAssets", resources: [.copy("Artwork")], swiftSettings: strict),
         .executableTarget(
             name: "LocalVoice",
             dependencies: [
                 "LVCore", "LVModelAssets", "LVStorage", "LVDSP", "LVInference", "LVParakeet",
                 "LVDiarization", "LVCapture", "LVInput", "LVDelivery", "LVText", "LVCleanup",
-                "LVDictation", "LVMeetings",
+                "LVDictation", "LVMeetings", "LVBrandAssets",
             ],
             swiftSettings: strict
         ),
 
-        // Verification CLI (never shipped in the .app)
+        // Verification CLI (also shipped in the .app)
         .executableTarget(
             name: "lvtool",
             dependencies: [

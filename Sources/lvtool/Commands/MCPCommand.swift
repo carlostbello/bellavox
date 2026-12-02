@@ -11,7 +11,7 @@ enum MCPCommand {
     static let help = """
     usage: lvtool mcp [--root <dir>]
 
-    Serves Local Voice meetings to an MCP client over stdin/stdout (read-only).
+    Serves BellaVox meetings to an MCP client over stdin/stdout (read-only).
     Tools: list_meetings, search_transcripts, get_transcript, get_meeting_notes, get_chapters.
     Resources: localvoice-meeting://<meeting_id> (Markdown).
 

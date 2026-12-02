@@ -2,12 +2,12 @@
 # Linkage gate: every Mach-O in the bundle (or the given binary) may link only
 # /System/Library/... and /usr/lib/...; no @rpath/@executable_path/@loader_path, no
 # Network.framework/WebKit/libcurl, arm64 only, and the bundle holds exactly the expected
-# Mach-Os: Contents/MacOS/LocalVoice and Contents/MacOS/lvtool.
-# usage: Scripts/check-linkage.sh build/LocalVoice.app | path/to/binary
+# Mach-Os: Contents/MacOS/<CFBundleExecutable> and Contents/MacOS/lvtool.
+# usage: Scripts/check-linkage.sh build/BellaVox.app | path/to/binary
 set -euo pipefail
 
 if [ "$#" -ne 1 ]; then
-    echo "usage: $0 <LocalVoice.app | binary>" >&2
+    echo "usage: $0 <BellaVox.app | binary>" >&2
     exit 64
 fi
 target="$1"
@@ -15,10 +15,11 @@ status=0
 
 binaries=()
 if [ -d "$target" ]; then
+    app_executable="$(/usr/libexec/PlistBuddy -c "Print :CFBundleExecutable" "$target/Contents/Info.plist")"
     while IFS= read -r f; do
         case "$(file -b "$f")" in *Mach-O*) binaries+=("$f") ;; esac
     done < <(find "$target" -type f)
-    expected="$(printf '%s\n' "$target/Contents/MacOS/LocalVoice" "$target/Contents/MacOS/lvtool" | sort)"
+    expected="$(printf '%s\n' "$target/Contents/MacOS/$app_executable" "$target/Contents/MacOS/lvtool" | sort)"
     found="$(printf '%s\n' ${binaries[@]+"${binaries[@]}"} | sed '/^$/d' | sort)"
     if [ "$found" != "$expected" ]; then
         echo "FAIL: expected exactly these Mach-Os in the bundle:" >&2
