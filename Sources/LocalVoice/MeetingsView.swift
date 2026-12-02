@@ -37,7 +37,7 @@ struct MeetingsView: View {
                 Divider()
                 sidebarList
             }
-            .frame(minWidth: 220, idealWidth: 240, maxWidth: 380, maxHeight: .infinity)
+            .frame(minWidth: 220, idealWidth: 260, maxWidth: 300, maxHeight: .infinity)
             detail
                 .frame(minWidth: 500, maxWidth: .infinity, maxHeight: .infinity)
         }
@@ -456,15 +456,19 @@ struct MeetingEditorView: View {
                 if !chapters.isEmpty {
                     Text("Chapters").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
                     ForEach(chapters) { chapter in
+                        // Time, then title with its summary below: wraps cleanly at any width.
                         HStack(alignment: .firstTextBaseline, spacing: 8) {
                             Text(TranscriptExporter.clock(chapter.startSeconds))
                                 .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-                            Text(chapter.title).font(.callout)
-                                .fixedSize(horizontal: false, vertical: true)
-                                .layoutPriority(1)
-                            if let detail = chapter.summary, !detail.isEmpty {
-                                Text(detail).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                                .fixedSize()
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(chapter.title).font(.callout)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                if let detail = chapter.summary, !detail.isEmpty {
+                                    Text(detail).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                                }
                             }
+                            .frame(maxWidth: .infinity, alignment: .leading)
                         }
                     }
                 }

@@ -319,7 +319,9 @@ struct MeetingCapsuleView: View {
                 Label(warning, systemImage: "exclamationmark.triangle.fill")
                     .font(.caption)
                     .foregroundStyle(.orange)
-                    .frame(maxWidth: 320, alignment: .leading)
+                    // A definite width: under the capsule's `.fixedSize()` a max-only width is
+                    // measured as one line but drawn wrapped, clipping the buttons below.
+                    .frame(width: 320, alignment: .leading)
                     .fixedSize(horizontal: false, vertical: true)
             }
             if let finalize, finalize.running {
@@ -328,7 +330,9 @@ struct MeetingCapsuleView: View {
                     Text("Transcribing…").font(.caption).foregroundStyle(.secondary)
                 }
             } else if let error = finalize?.errorMessage {
-                Text(error).font(.caption).foregroundStyle(.secondary).frame(maxWidth: 320, alignment: .leading)
+                Text(error).font(.caption).foregroundStyle(.secondary)
+                    .frame(width: 320, alignment: .leading)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             HStack(spacing: 6) {
                 Button("Open in Local Voice") {
