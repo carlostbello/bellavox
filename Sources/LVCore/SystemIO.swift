@@ -122,6 +122,271 @@ public protocol HotkeyMonitoring: Sendable {
     func stop()
 }
 
+// MARK: - Copy-mode global shortcut (Carbon RegisterEventHotKey, no Accessibility needed)
+
+/// Modifier flags for a Carbon `RegisterEventHotKey` binding. Encodes as a deterministic array of
+/// readable modifier names (`["control", "option"]`).
+public struct CopyShortcutModifiers: OptionSet, Sendable, Hashable, Codable {
+    public let rawValue: UInt8
+
+    public init(rawValue: UInt8) {
+        self.rawValue = rawValue & Self.allValidMask
+    }
+
+    public static let control = CopyShortcutModifiers(rawValue: 1 << 0)
+    public static let option = CopyShortcutModifiers(rawValue: 1 << 1)
+    public static let shift = CopyShortcutModifiers(rawValue: 1 << 2)
+    public static let command = CopyShortcutModifiers(rawValue: 1 << 3)
+
+    private static let allValidMask: UInt8 = 0b0000_1111
+    private static let namedOrder: [(CopyShortcutModifiers, name: String, symbol: String, spoken: String)] = [
+        (.control, "control", "⌃", "Control"),
+        (.option, "option", "⌥", "Option"),
+        (.shift, "shift", "⇧", "Shift"),
+        (.command, "command", "⌘", "Command"),
+    ]
+
+    public var symbols: String {
+        Self.namedOrder.compactMap { contains($0.0) ? $0.symbol : nil }.joined()
+    }
+
+    public var spokenNames: [String] {
+        Self.namedOrder.compactMap { contains($0.0) ? $0.spoken : nil }
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var container = encoder.unkeyedContainer()
+        for entry in Self.namedOrder where contains(entry.0) {
+            try container.encode(entry.name)
+        }
+    }
+
+    public init(from decoder: any Decoder) throws {
+        var container = try decoder.unkeyedContainer()
+        var result: CopyShortcutModifiers = []
+        while !container.isAtEnd {
+            if let name = try? container.decode(String.self) {
+                switch name {
+                case "control": result.insert(.control)
+                case "option": result.insert(.option)
+                case "shift": result.insert(.shift)
+                case "command": result.insert(.command)
+                default: break
+                }
+            } else {
+                _ = try? container.decode(JSONValue.self)
+            }
+        }
+        self = result
+    }
+}
+
+/// HIToolbox virtual key codes (`kVK_*`) supported by the copy-mode global shortcut.
+public enum CopyShortcutKeyCatalog {
+    /// Display label for a virtual key code on a standard macOS keyboard, or nil when unsupported.
+    public static func label(for keyCode: UInt16) -> String? {
+        labels[keyCode]
+    }
+
+    /// True for physical modifier keys (`⌘`, `⌥`, `⌃`, `⇧`, `Caps Lock`, `Fn`). Modifier-only
+    /// triggers are reserved for Enhanced Mode's event tap, not `RegisterEventHotKey`.
+    public static func isModifierKey(_ keyCode: UInt16) -> Bool {
+        switch keyCode {
+        case 0x36, 0x37, 0x38, 0x39, 0x3A, 0x3B, 0x3C, 0x3D, 0x3E, 0x3F:
+            return true
+        default:
+            return false
+        }
+    }
+
+    public static func isFunctionKey(_ keyCode: UInt16) -> Bool {
+        functionKeys.contains(keyCode)
+    }
+
+    private static let functionKeys: Set<UInt16> = [
+        0x7A, 0x78, 0x63, 0x76, 0x60, 0x61, 0x62, 0x64, 0x65, 0x6D,
+        0x67, 0x6F, 0x69, 0x6B, 0x71, 0x6A, 0x40, 0x4F, 0x50, 0x5A,
+    ]
+
+    private static let labels: [UInt16: String] = [
+        // Letters (kVK_ANSI_*)
+        0x00: "A", 0x01: "S", 0x02: "D", 0x03: "F", 0x04: "H", 0x05: "G",
+        0x06: "Z", 0x07: "X", 0x08: "C", 0x09: "V", 0x0B: "B", 0x0C: "Q",
+        0x0D: "W", 0x0E: "E", 0x0F: "R", 0x10: "Y", 0x11: "T", 0x1F: "O",
+        0x20: "U", 0x22: "I", 0x23: "P", 0x25: "L", 0x26: "J", 0x28: "K",
+        0x2D: "N", 0x2E: "M",
+        // Digits and ANSI punctuation
+        0x12: "1", 0x13: "2", 0x14: "3", 0x15: "4", 0x17: "5",
+        0x16: "6", 0x1A: "7", 0x1C: "8", 0x19: "9", 0x1D: "0",
+        0x18: "=", 0x1B: "-", 0x1E: "]", 0x21: "[", 0x27: "'",
+        0x29: ";", 0x2A: "\\", 0x2B: ",", 0x2C: "/", 0x2F: ".", 0x32: "`",
+        0x0A: "§",
+        // Layout-independent editing and navigation keys
+        0x24: "↩", 0x30: "⇥", 0x31: "Space", 0x33: "⌫", 0x35: "⎋", 0x75: "⌦",
+        0x7B: "←", 0x7C: "→", 0x7D: "↓", 0x7E: "↑",
+        0x73: "↖", 0x77: "↘", 0x74: "⇞", 0x79: "⇟",
+        // Function keys F1-F20
+        0x7A: "F1", 0x78: "F2", 0x63: "F3", 0x76: "F4", 0x60: "F5",
+        0x61: "F6", 0x62: "F7", 0x64: "F8", 0x65: "F9", 0x6D: "F10",
+        0x67: "F11", 0x6F: "F12", 0x69: "F13", 0x6B: "F14", 0x71: "F15",
+        0x6A: "F16", 0x40: "F17", 0x4F: "F18", 0x50: "F19", 0x5A: "F20",
+        // Keypad
+        0x41: "Keypad .", 0x43: "Keypad *", 0x45: "Keypad +", 0x47: "Clear",
+        0x4B: "Keypad /", 0x4C: "⌤", 0x4E: "Keypad -", 0x51: "Keypad =",
+        0x52: "Keypad 0", 0x53: "Keypad 1", 0x54: "Keypad 2", 0x55: "Keypad 3",
+        0x56: "Keypad 4", 0x57: "Keypad 5", 0x58: "Keypad 6", 0x59: "Keypad 7",
+        0x5B: "Keypad 8", 0x5C: "Keypad 9",
+        // JIS
+        0x5D: "¥", 0x5E: "_", 0x5F: "Keypad ,",
+    ]
+}
+
+public enum CopyShortcutValidationIssue: String, Sendable, Equatable {
+    /// Physical modifier key without a regular key (e.g. Right Option alone).
+    case modifierOnlyKey
+    /// Key code is not a supported keyboard shortcut key.
+    case unsupportedKey
+    /// Missing Control (⌃) and Command (⌘): macOS 15.2+ ignores Option/Shift-only Carbon hotkeys,
+    /// and bare/Shift/Option chords would interfere with normal typing.
+    case missingPrimaryModifier
+    /// Command (⌘) alone on a non-function key would swallow standard shortcuts such as ⌘V or ⌘Q.
+    case reservedCommandShortcut
+
+    public var userMessage: String {
+        switch self {
+        case .modifierOnlyKey:
+            return "Modifier-only keys are not available here; combine Control (⌃) or Command (⌘) with a letter, number or function key."
+        case .unsupportedKey:
+            return "That key cannot be used as a global shortcut."
+        case .missingPrimaryModifier:
+            return "Include Control (⌃) or Command (⌘); Option or Shift alone cannot register as a global shortcut on macOS."
+        case .reservedCommandShortcut:
+            return "Add Control (⌃), Option (⌥) or Shift (⇧) so standard ⌘ shortcuts like ⌘V keep working."
+        }
+    }
+}
+
+/// Configurable Carbon global shortcut for the default no-Accessibility copy mode (`⌃⌥D`).
+public struct CopyShortcutConfiguration: Sendable, Codable, Equatable {
+    public static let defaultKeyCode: UInt16 = 0x02 // kVK_ANSI_D
+    public static let defaultModifiers: CopyShortcutModifiers = [.control, .option]
+
+    public var isEnabled: Bool
+    public var keyCode: UInt16
+    public var modifiers: CopyShortcutModifiers
+
+    public init(
+        isEnabled: Bool = true,
+        keyCode: UInt16 = CopyShortcutConfiguration.defaultKeyCode,
+        modifiers: CopyShortcutModifiers = CopyShortcutConfiguration.defaultModifiers
+    ) {
+        self.isEnabled = isEnabled
+        self.keyCode = keyCode
+        self.modifiers = modifiers
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case isEnabled, keyCode, modifiers
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let d = CopyShortcutConfiguration()
+        isEnabled = (try? c.decodeIfPresent(Bool.self, forKey: .isEnabled)) ?? d.isEnabled
+        keyCode = (try? c.decodeIfPresent(UInt16.self, forKey: .keyCode)) ?? d.keyCode
+        modifiers = (try? c.decodeIfPresent(CopyShortcutModifiers.self, forKey: .modifiers)) ?? d.modifiers
+    }
+
+    public var validationIssue: CopyShortcutValidationIssue? {
+        if CopyShortcutKeyCatalog.isModifierKey(keyCode) {
+            return .modifierOnlyKey
+        }
+        guard CopyShortcutKeyCatalog.label(for: keyCode) != nil else {
+            return .unsupportedKey
+        }
+        guard modifiers.contains(.control) || modifiers.contains(.command) else {
+            return .missingPrimaryModifier
+        }
+        if !modifiers.contains(.control),
+           modifiers.contains(.command),
+           modifiers.isDisjoint(with: [.option, .shift]),
+           !CopyShortcutKeyCatalog.isFunctionKey(keyCode) {
+            return .reservedCommandShortcut
+        }
+        return nil
+    }
+
+    public var isValid: Bool { validationIssue == nil }
+
+    /// Compact macOS menu-style display string, e.g. `⌃⌥D`.
+    public var displayString: String {
+        let keyLabel = CopyShortcutKeyCatalog.label(for: keyCode) ?? "Key \(keyCode)"
+        return "\(modifiers.symbols)\(keyLabel)"
+    }
+
+    /// Accessible / prose form, e.g. `Control–Option–D`.
+    public var spokenDescription: String {
+        let keyLabel = CopyShortcutKeyCatalog.label(for: keyCode) ?? "Key \(keyCode)"
+        return (modifiers.spokenNames + [keyLabel]).joined(separator: "–")
+    }
+}
+
+public enum CopyShortcutConflictReason: Sendable, Equatable {
+    /// Matches an enabled macOS symbolic hotkey (Spotlight, Screenshots, Mission Control, etc.).
+    case systemShortcut
+    /// `RegisterEventHotKey` returned `eventHotKeyExistsErr` (owned by another app or the system).
+    case alreadyInUse
+}
+
+public enum CopyShortcutUnavailableReason: Sendable, Equatable {
+    case invalidShortcut(CopyShortcutValidationIssue)
+    case registrationFailed(status: Int32)
+}
+
+public enum CopyShortcutRegistrationResult: Sendable, Equatable {
+    case registered
+    case conflict(CopyShortcutConflictReason)
+    case unavailable(CopyShortcutUnavailableReason)
+}
+
+public enum CopyShortcutStatus: Sendable, Equatable {
+    case enabled(CopyShortcutConfiguration)
+    case disabled
+    case pausedForEnhancedMode
+    case recording
+    case conflict(CopyShortcutConfiguration, CopyShortcutConflictReason)
+    case unavailable(CopyShortcutConfiguration, CopyShortcutUnavailableReason)
+
+    public var isActive: Bool {
+        if case .enabled = self { return true }
+        return false
+    }
+
+    public var hasWarning: Bool {
+        switch self {
+        case .conflict, .unavailable: return true
+        case .enabled, .disabled, .pausedForEnhancedMode, .recording: return false
+        }
+    }
+
+    public var canRetry: Bool {
+        switch self {
+        case .conflict, .unavailable(_, .registrationFailed): return true
+        default: return false
+        }
+    }
+}
+
+@MainActor
+public protocol CopyShortcutMonitoring: AnyObject, Sendable {
+    var registeredShortcut: CopyShortcutConfiguration? { get }
+    var activeRegistrationID: UInt32? { get }
+    func setTriggerHandler(_ handler: (@MainActor @Sendable () -> Void)?)
+    func register(_ shortcut: CopyShortcutConfiguration) -> CopyShortcutRegistrationResult
+    func unregister()
+    func shutdown()
+}
+
 // MARK: - Delivery
 
 public struct DeliveryTarget: Sendable, Equatable {

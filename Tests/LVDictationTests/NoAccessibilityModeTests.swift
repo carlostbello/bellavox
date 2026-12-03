@@ -123,4 +123,39 @@ import Testing
         await h.coordinator.dismiss()
         #expect(await h.coordinator.state == .idle)
     }
+
+    /// Both the menu bar item and the Carbon `⌃⌥D` shortcut route through `toggleManual()`:
+    /// verify full parity across hands-free recording state, clipboard failure recovery, missing
+    /// speech model, and rapid start-while-transcribing superseding without touching paste/AX.
+    @Test func shortcutAndMenuToggleManualParityInCopyMode() async {
+        // 1. Missing model surfaces `.modelMissing` and records nothing.
+        let missing = Harness(modelAvailable: false, autoPaste: { false })
+        await missing.coordinator.toggleManual()
+        #expect(await missing.coordinator.state == .modelMissing)
+        #expect(await missing.delivery.copied.isEmpty)
+        #expect(await missing.delivery.delivered.isEmpty)
+
+        // 2. First press enters `.recording(mode: .handsFree, muted: false)`; second press stops and copies.
+        let h = Harness(delayMilliseconds: 150, autoPaste: { false })
+        await h.coordinator.toggleManual()
+        #expect(await h.coordinator.state == .recording(mode: .handsFree, muted: false))
+        await h.coordinator.toggleManual()
+        #expect(await h.coordinator.state == .transcribing)
+
+        // 3. Starting another dictation via `toggleManual()` while job 1 is transcribing supersedes
+        //    job 1 (kept in history as `superseded`) and copies only job 2's final result.
+        await h.scheduler.setASRResult(ASRResult(text: "second utterance", words: [], meanConfidence: 0.9))
+        await h.coordinator.toggleManual()
+        #expect(await h.coordinator.state == .recording(mode: .handsFree, muted: false))
+        await h.coordinator.toggleManual()
+        await h.coordinator.awaitPendingWork()
+
+        #expect(await h.delivery.delivered.isEmpty)
+        #expect(await h.delivery.copied == ["SECOND UTTERANCE"])
+        #expect(await h.coordinator.state == .copied)
+        let outcomes = await h.history.entries.map(\.outcome)
+        #expect(outcomes.contains(DictationOutcomeCode.superseded))
+        #expect(outcomes.contains(DictationOutcomeCode.copied))
+        #expect(await h.coordinator.lastResult?.finalText == "SECOND UTTERANCE")
+    }
 }

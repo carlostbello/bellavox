@@ -23,8 +23,12 @@ public struct AppSettings: Sendable, Codable, Equatable {
     /// Opt-in "enhanced" mode: the global Right Option hotkey (Esc cancel, hold-Space mute, ⌥⇧V)
     /// and automatic paste, all of which need Accessibility. Off by default and absent in older
     /// files (false): dictation then copies its result to the clipboard for a manual ⌘V and is
-    /// driven from the menu, and Accessibility is never prompted for.
+    /// driven from the copy-mode global shortcut (⌃⌥D by default) or the menu bar, and
+    /// Accessibility is never prompted for.
     public var accessibilityEnhancedMode: Bool
+    /// Carbon `RegisterEventHotKey` global shortcut for copy mode (`⌃⌥D`, enabled by default).
+    /// Absent in older files: defaults to enabled `⌃⌥D` while preserving all existing settings.
+    public var copyShortcut: CopyShortcutConfiguration
 
     public var dictationStyle: DictationStyle {
         get { output.defaultStyle }
@@ -54,7 +58,8 @@ public struct AppSettings: Sendable, Codable, Equatable {
         hideOverlaysFromScreenSharing: Bool = true,
         offerToRecordCalls: Bool = true,
         onboardingCompleted: Bool = false,
-        accessibilityEnhancedMode: Bool = false
+        accessibilityEnhancedMode: Bool = false,
+        copyShortcut: CopyShortcutConfiguration = CopyShortcutConfiguration()
     ) {
         self.hotkey = hotkey
         self.appleIntelligenceCleanup = appleIntelligenceCleanup
@@ -72,6 +77,7 @@ public struct AppSettings: Sendable, Codable, Equatable {
         self.offerToRecordCalls = offerToRecordCalls
         self.onboardingCompleted = onboardingCompleted
         self.accessibilityEnhancedMode = accessibilityEnhancedMode
+        self.copyShortcut = copyShortcut
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -79,7 +85,7 @@ public struct AppSettings: Sendable, Codable, Equatable {
         case pasteSettleMilliseconds, restoreClipboard, output
         case dictationStyle, removeFillerWords, spokenFormatting
         case hideOverlaysFromScreenSharing, offerToRecordCalls, onboardingCompleted
-        case accessibilityEnhancedMode
+        case accessibilityEnhancedMode, copyShortcut
     }
 
     public func encode(to encoder: any Encoder) throws {
@@ -96,6 +102,7 @@ public struct AppSettings: Sendable, Codable, Equatable {
         try c.encode(offerToRecordCalls, forKey: .offerToRecordCalls)
         try c.encode(onboardingCompleted, forKey: .onboardingCompleted)
         try c.encode(accessibilityEnhancedMode, forKey: .accessibilityEnhancedMode)
+        try c.encode(copyShortcut, forKey: .copyShortcut)
     }
 
     /// Tolerant decoding: a key missing from an older settings file takes its default, so adding
@@ -128,6 +135,7 @@ public struct AppSettings: Sendable, Codable, Equatable {
         onboardingCompleted = (try? c.decodeIfPresent(Bool.self, forKey: .onboardingCompleted)) ?? d.onboardingCompleted
         // Never turned on implicitly: a missing or unreadable value means the default copy mode.
         accessibilityEnhancedMode = (try? c.decodeIfPresent(Bool.self, forKey: .accessibilityEnhancedMode)) ?? false
+        copyShortcut = (try? c.decodeIfPresent(CopyShortcutConfiguration.self, forKey: .copyShortcut)) ?? d.copyShortcut
     }
 }
 

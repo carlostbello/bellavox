@@ -125,6 +125,54 @@ struct ContractTypeTests {
         #expect(settings.removeFillerWords && settings.spokenFormatting)
         #expect(settings.hideOverlaysFromScreenSharing && settings.offerToRecordCalls)
         #expect(!settings.onboardingCompleted)
+        #expect(settings.copyShortcut == CopyShortcutConfiguration())
+        #expect(settings.copyShortcut.isEnabled)
+        #expect(settings.copyShortcut.displayString == "⌃⌥D")
+    }
+
+    @Test func copyShortcutRoundTripValidationAndLegacyTolerance() throws {
+        let def = CopyShortcutConfiguration()
+        #expect(def.isEnabled)
+        #expect(def.keyCode == 0x02)
+        #expect(def.modifiers == [.control, .option])
+        #expect(def.displayString == "⌃⌥D")
+        #expect(def.spokenDescription == "Control–Option–D")
+        #expect(def.isValid)
+
+        // Custom binding and disabled state round-trip cleanly.
+        var custom = AppSettings()
+        custom.copyShortcut = CopyShortcutConfiguration(isEnabled: false, keyCode: 0x03, modifiers: [.control, .shift])
+        let decodedCustom = try JSONDecoder().decode(AppSettings.self, from: JSONEncoder().encode(custom))
+        #expect(decodedCustom == custom)
+        #expect(!decodedCustom.copyShortcut.isEnabled)
+        #expect(decodedCustom.copyShortcut.displayString == "⌃⇧F")
+
+        // Corrupt `copyShortcut` payload falls back to default without resetting other settings.
+        let corrupt = try JSONDecoder().decode(
+            AppSettings.self,
+            from: Data(#"{"restoreClipboard":false,"historyRetentionDays":14,"copyShortcut":"broken"}"#.utf8)
+        )
+        #expect(!corrupt.restoreClipboard)
+        #expect(corrupt.historyRetentionDays == 14)
+        #expect(corrupt.copyShortcut == CopyShortcutConfiguration())
+
+        // Unknown future modifier tokens are ignored while valid ones survive.
+        let futureMods = try JSONDecoder().decode(
+            CopyShortcutConfiguration.self,
+            from: Data(#"{"isEnabled":true,"keyCode":2,"modifiers":["control","hyper","option"]}"#.utf8)
+        )
+        #expect(futureMods == def)
+
+        // Validation rules: modifier-only, missing ⌃/⌘, and bare ⌘+<letter> (e.g. ⌘V) are rejected;
+        // function keys with ⌘ and multi-modifier ⌘ chords are accepted.
+        #expect(CopyShortcutConfiguration(keyCode: 0x3D, modifiers: [.option]).validationIssue == .modifierOnlyKey)
+        #expect(CopyShortcutConfiguration(keyCode: 0xFF, modifiers: [.control]).validationIssue == .unsupportedKey)
+        #expect(CopyShortcutConfiguration(keyCode: 0x02, modifiers: []).validationIssue == .missingPrimaryModifier)
+        #expect(CopyShortcutConfiguration(keyCode: 0x02, modifiers: [.option]).validationIssue == .missingPrimaryModifier)
+        #expect(CopyShortcutConfiguration(keyCode: 0x02, modifiers: [.option, .shift]).validationIssue == .missingPrimaryModifier)
+        #expect(CopyShortcutConfiguration(keyCode: 0x09 /* V */, modifiers: [.command]).validationIssue == .reservedCommandShortcut)
+        #expect(CopyShortcutConfiguration(keyCode: 0x02, modifiers: [.command, .shift]).isValid)
+        #expect(CopyShortcutConfiguration(keyCode: 0x60 /* F5 */, modifiers: [.command]).isValid)
     }
 
     @Test func onboardingCompletedRoundTripsAndToleratesBadValues() throws {

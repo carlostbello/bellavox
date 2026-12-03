@@ -65,9 +65,22 @@ struct AtomicFileTests {
         var settings = AppSettings()
         settings.historyRetentionDays = 7
         settings.hotkey.trigger = .rightCommand
+        settings.copyShortcut = CopyShortcutConfiguration(isEnabled: false, keyCode: 0x05, modifiers: [.control, .option, .shift])
         try await store.saveSettings(settings)
         #expect(await JSONSettingsStore(paths: root.paths).loadSettings() == settings)
         #expect(posixPermissions(root.paths.settingsFile) == 0o600)
+
+        // Upgrade from a pre-shortcut settings envelope preserves existing values and defaults copyShortcut to ⌃⌥D.
+        let legacyEnvelope = """
+        {"schemaVersion":1,"payload":{"restoreClipboard":false,"historyRetentionDays":21,"onboardingCompleted":true,"accessibilityEnhancedMode":false}}
+        """
+        try AtomicFile.write(Data(legacyEnvelope.utf8), to: root.paths.settingsFile)
+        let upgraded = await JSONSettingsStore(paths: root.paths).loadSettings()
+        #expect(!upgraded.restoreClipboard)
+        #expect(upgraded.historyRetentionDays == 21)
+        #expect(upgraded.onboardingCompleted)
+        #expect(!upgraded.accessibilityEnhancedMode)
+        #expect(upgraded.copyShortcut == CopyShortcutConfiguration())
 
         let dict = [DictionaryEntry(heard: "lv", replacement: "Local Voice")]
         try await store.saveDictionary(dict)
