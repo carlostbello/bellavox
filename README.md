@@ -27,11 +27,9 @@ These steps are for a new Mac with no copy of BellaVox and no speech models. The
 ### 1. Get the source
 
 ```sh
-git clone https://github.com/carlostbello/local-voice.git
-cd local-voice
+git clone https://github.com/carlostbello/bellavox.git
+cd bellavox
 ```
-
-The repository keeps its original `local-voice` name. The app it builds is BellaVox.
 
 ### 2. Build and sign the app
 
