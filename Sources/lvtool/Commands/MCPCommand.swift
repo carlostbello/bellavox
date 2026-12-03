@@ -15,6 +15,11 @@ enum MCPCommand {
     Tools: list_meetings, search_transcripts, get_transcript, get_meeting_notes, get_chapters.
     Resources: localvoice-meeting://<meeting_id> (Markdown).
 
+    Meetings that are recording right now are listed with in_progress: true and serve a
+    provisional live draft. get_transcript returns next_cursor: pass it back as `cursor` to read
+    only newer speech; cursor_reset: true (e.g. "finalized" after Stop) means replace what you hold.
+    stdout carries JSON-RPC messages only; nothing under the data root is ever written.
+
     Example client configuration:
       { "command": "/path/to/lvtool", "args": ["mcp"] }
 
@@ -27,6 +32,8 @@ enum MCPCommand {
             return 0
         }
         let server = MCPServer(corpus: StorageCorpus(paths: resolveAppPaths(args)), serverName: "localvoice", serverVersion: "0.1.0")
+        // stdout is reserved for protocol messages: one compact JSON-RPC response per line,
+        // written unbuffered so the client sees each reply immediately. Nothing else is printed.
         let stdout = FileHandle.standardOutput
         while let line = readLine(strippingNewline: true) {
             guard let response = await server.handle(line: line) else { continue }

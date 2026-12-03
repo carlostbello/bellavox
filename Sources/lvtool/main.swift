@@ -1,4 +1,6 @@
-// lvtool: headless verification CLI. Never shipped inside LocalVoice.app.
+// lvtool: headless CLI. Bundled as BellaVox.app/Contents/MacOS/lvtool, where it serves as the
+// read-only stdio MCP server (`lvtool mcp`) and read-only meetings/search CLI; the asset,
+// transcription and benchmark commands are developer verification tools.
 // Exit codes (docs/implementation-plan.md §7): 0 pass, 2 assertion failed, 3 model missing,
 // 4 hash/size mismatch, 5 unexpected file, 6 model failed to load, 64 usage.
 //
@@ -19,15 +21,17 @@ commands:
   diarize       <audio> [options]      (see `lvtool diarize --help`)
   bench         [options]              (see `lvtool bench --help`)
   search        <query> [options]      (see `lvtool search --help`)
+  meetings      list|show|chapters|notes|search   read-only meetings CLI (see `lvtool meetings --help`)
   mcp           [--root <dir>]         read-only MCP server on stdin/stdout (see `lvtool mcp --help`)
 
 environment:
   LV_MODELS_DIR  model root searched first (then ~/Library/Application Support/LocalVoice/Models)
   LV_MANIFEST    manifest path when --manifest is not given (default ./Support/ModelManifest.json)
-  LV_DATA_DIR    data root for search / mcp (default ~/Library/Application Support/LocalVoice)
+  LV_DATA_DIR    data root for search / meetings / mcp (default ~/Library/Application Support/LocalVoice)
 
 exit codes: 0 pass, 2 assertion failed, 3 model missing, 4 hash/size mismatch,
-            5 unexpected file, 6 model failed to load, 64 usage
+            5 unexpected file, 6 model failed to load (search / meetings: data unreadable),
+            64 usage (meetings: also unknown, ambiguous or invalid meeting selector)
 """
 
 let commandLineArguments = Array(ProcessInfo.processInfo.arguments.dropFirst())
@@ -45,6 +49,8 @@ case "diarize":
     exitStatus = await DiarizeCommand.run(subcommandArguments)
 case "search":
     exitStatus = await SearchCommand.run(subcommandArguments)
+case "meetings":
+    exitStatus = await MeetingsCommand.run(subcommandArguments)
 case "mcp":
     exitStatus = await MCPCommand.run(subcommandArguments)
 case "help", "-h", "--help":
