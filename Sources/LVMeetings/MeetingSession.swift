@@ -114,6 +114,10 @@ public actor MeetingSession {
     private let stopDrainTimeout: Duration
 
     private var header: MeetingHeader?
+    /// Exclusive advisory `active.lock` held while recording, so readers (CLI, MCP, launch
+    /// recovery) can tell an active meeting from an interrupted one. Released on every start
+    /// failure and at the end of stop, after the final header is stored.
+    private var activeLock: (any MeetingLockHandle)?
     private var writers: [CaptureSourceID: any TrackWriting] = [:]
     private var issues: [MeetingCaptureIssue] = []
     private var failedSources: Set<CaptureSourceID> = []
@@ -184,6 +188,7 @@ public actor MeetingSession {
         let origin = clock.now()
         let newHeader = MeetingHeader(title: title, origin: origin, sources: ordered, calendar: calendar)
         try await store.create(newHeader)
+        activeLock = try? await store.acquireActiveLock(newHeader.id)
 
         var opened: [CaptureSourceID: any TrackWriting] = [:]
         do {
@@ -195,6 +200,7 @@ public actor MeetingSession {
             var ended = newHeader
             ended.endedAt = Date()
             try? await store.updateHeader(ended)
+            await releaseActiveLock()
             throw error
         }
 
@@ -222,6 +228,7 @@ public actor MeetingSession {
             try? await store.updateHeader(ended)
             header = nil
             writers = [:]
+            await releaseActiveLock()
             LVLog.meetings.error("meeting capture start failed")
             throw error
         }
@@ -300,8 +307,22 @@ public actor MeetingSession {
         writers = [:]
         setState(.idle)
         LVLog.meetings.info("meeting stopped tracks=\(summaries.count, privacy: .public) issues=\(summary.issues.count, privacy: .public)")
-        try await store.updateHeader(finished)
+        do {
+            try await store.updateHeader(finished)
+        } catch {
+            await releaseActiveLock()
+            throw error
+        }
+        await releaseActiveLock()
         return summary
+    }
+
+    /// Releases the recording's `active.lock`, if held. Taken out before awaiting so a release
+    /// can never run twice.
+    private func releaseActiveLock() async {
+        let lock = activeLock
+        activeLock = nil
+        await lock?.release()
     }
 
     /// Waits for `consumer` to finish draining. Returns false when no event completed for

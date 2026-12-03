@@ -17,6 +17,19 @@ actor MemoryTrackWriter: TrackWriting {
     }
 }
 
+/// Lock handle for `MemoryMeetingStore`: releasing it frees the meeting's `active.lock`.
+final class MemoryLockHandle: MeetingLockHandle {
+    let id: MeetingID
+    let token: UUID
+    let store: MemoryMeetingStore
+    init(id: MeetingID, token: UUID, store: MemoryMeetingStore) {
+        self.id = id
+        self.token = token
+        self.store = store
+    }
+    func release() async { await store.releaseLock(id, token: token) }
+}
+
 /// In-memory `MeetingStoring` for meeting tests.
 actor MemoryMeetingStore: MeetingStoring {
     private(set) var headers: [MeetingID: MeetingHeader] = [:]
@@ -26,6 +39,66 @@ actor MemoryMeetingStore: MeetingStoring {
     private(set) var writers: [CaptureSourceID: MemoryTrackWriter] = [:]
     private(set) var publishCount = 0
     private(set) var headerUpdates = 0
+    private(set) var rolling: [MeetingID: RollingTranscript] = [:]
+    /// Every successful `saveRolling`, in order.
+    private(set) var rollingSaves: [RollingTranscript] = []
+    private(set) var locks: [MeetingID: UUID] = [:]
+    private(set) var lockAcquisitions = 0
+    private(set) var lockReleases = 0
+    private(set) var frameCountCalls = 0
+    private(set) var audioPurges: [Date] = []
+    /// Injected failures.
+    var trackWriterError: (any Error)?
+    var readError: (any Error)?
+    var frameCountError: (any Error)?
+    var saveRollingError: (any Error)?
+
+    func setTrackWriterError(_ error: (any Error)?) { trackWriterError = error }
+    func setReadError(_ error: (any Error)?) { readError = error }
+    func setFrameCountError(_ error: (any Error)?) { frameCountError = error }
+    func setSaveRollingError(_ error: (any Error)?) { saveRollingError = error }
+
+    /// Grows a track (simulates the capture writer appending while a meeting records).
+    func append(_ samples: [Float], to id: MeetingID, source: CaptureSourceID) {
+        tracks[id, default: [:]][source, default: []] += samples
+    }
+
+    func trackFrameCount(_ id: MeetingID, source: CaptureSourceID) async throws -> Int64 {
+        frameCountCalls += 1
+        if let frameCountError { throw frameCountError }
+        return Int64(tracks[id]?[source]?.count ?? 0)
+    }
+
+    func saveRolling(_ transcript: RollingTranscript, for id: MeetingID) async throws {
+        if let saveRollingError { throw saveRollingError }
+        rolling[id] = transcript
+        rollingSaves.append(transcript)
+    }
+
+    func loadRolling(_ id: MeetingID) async throws -> RollingTranscript? { rolling[id] }
+
+    func acquireActiveLock(_ id: MeetingID) async throws -> (any MeetingLockHandle)? {
+        guard locks[id] == nil else { return nil }
+        let token = UUID()
+        locks[id] = token
+        lockAcquisitions += 1
+        return MemoryLockHandle(id: id, token: token, store: self)
+    }
+
+    func releaseLock(_ id: MeetingID, token: UUID) {
+        guard locks[id] == token else { return }
+        locks[id] = nil
+        lockReleases += 1
+    }
+
+    func isActiveLockHeld(_ id: MeetingID) async -> Bool { locks[id] != nil }
+
+    func purgeAudioTracks(olderThan cutoff: Date) async throws {
+        audioPurges.append(cutoff)
+        for (id, header) in headers where header.endedAt != nil && header.createdAt < cutoff && locks[id] == nil {
+            tracks[id] = nil
+        }
+    }
 
     func seed(header: MeetingHeader, tracks: [CaptureSourceID: [Float]], derived: DerivedTranscript? = nil) {
         headers[header.id] = header
@@ -39,6 +112,7 @@ actor MemoryMeetingStore: MeetingStoring {
         headerUpdates += 1
     }
     func trackWriter(_ id: MeetingID, source: CaptureSourceID, origin: HostTime) async throws -> any TrackWriting {
+        if let trackWriterError { throw trackWriterError }
         let writer = MemoryTrackWriter(source: source)
         writers[source] = writer
         return writer
@@ -47,11 +121,13 @@ actor MemoryMeetingStore: MeetingStoring {
     private(set) var fullReads = 0
     private(set) var rangedReads: [Range<Int>] = []
     func readTrack(_ id: MeetingID, source: CaptureSourceID) async throws -> [Float] {
+        if let readError { throw readError }
         guard let samples = tracks[id]?[source] else { throw StorageError.notFound("track") }
         fullReads += 1
         return samples
     }
     func readTrack(_ id: MeetingID, source: CaptureSourceID, frames: Range<Int>) async throws -> [Float] {
+        if let readError { throw readError }
         guard let samples = tracks[id]?[source] else { throw StorageError.notFound("track") }
         rangedReads.append(frames)
         let lower = min(max(0, frames.lowerBound), samples.count)
@@ -63,7 +139,7 @@ actor MemoryMeetingStore: MeetingStoring {
     }
     func loadDocument(_ id: MeetingID) async throws -> MeetingDocument {
         guard let header = headers[id] else { throw StorageError.notFound("meeting") }
-        return MeetingDocument(header: header, derived: derived[id], edits: edits[id] ?? MeetingEdits(), trackURLs: [:])
+        return MeetingDocument(header: header, derived: derived[id], edits: edits[id] ?? MeetingEdits(), trackURLs: [:], rolling: rolling[id], isRecordingActive: locks[id] != nil)
     }
     func saveEdits(_ edits: MeetingEdits, for id: MeetingID) async throws { self.edits[id] = edits }
     func list() async throws -> [MeetingHeader] { Array(headers.values) }
@@ -72,6 +148,7 @@ actor MemoryMeetingStore: MeetingStoring {
         tracks[id] = nil
         derived[id] = nil
         edits[id] = nil
+        rolling[id] = nil
     }
     func purge(olderThan: Date) async throws {}
 }

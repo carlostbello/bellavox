@@ -183,7 +183,7 @@ enum DocumentFixtures {
         #expect(TranscriptExporter.srtTimestamp(3_723.0456) == "01:02:03,046")
         #expect(TranscriptExporter.clock(59.9) == "00:00:59")
         #expect(TranscriptExporter.srtTimestamp(.nan) == "00:00:00,000")
-        #expect(TranscriptExportFormat.allCases.map(\.fileExtension) == ["md", "srt", "json"])
+        #expect(TranscriptExportFormat.allCases.map(\.fileExtension) == ["md", "srt", "vtt", "json"])
     }
 }
 

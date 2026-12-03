@@ -54,6 +54,12 @@ public enum MeetingEditOperation: Sendable, Equatable {
 
 /// Derived transcript + edits overlay. Pure value; `MeetingEditor` persists changes.
 ///
+/// While a meeting is recording (or was interrupted before finalize) and only a rolling draft
+/// exists, the model projects the draft (`isLiveDraft`): rows come from the rolling segments,
+/// unattributed rows read "Mic (live)" / "System (live)", and edit operations are ignored
+/// (edits are keyed to finalized derived segments only). Once a `DerivedTranscript` is
+/// published it always wins and the draft is no longer shown.
+///
 /// Default speaker names are "Speaker N", numbered by first appearance of the model's speaker in
 /// this meeting (across both tracks). Numbers are stable under merges and reassignment, so a
 /// merge never renumbers other speakers. Every speaker carries a source badge (Mic / System):
@@ -63,18 +69,24 @@ public struct MeetingDocumentModel: Sendable, Equatable {
     public let derived: DerivedTranscript?
     public private(set) var edits: MeetingEdits
     public let trackURLs: [CaptureSourceID: URL]
+    /// Live rolling draft, shown only while no derived transcript exists.
+    public let rolling: RollingTranscript?
+    /// The meeting's `active.lock` is held (it is recording right now).
+    public let isRecordingActive: Bool
     private let numbering: [SpeakerKey: Int]
 
-    public init(header: MeetingHeader, derived: DerivedTranscript?, edits: MeetingEdits, trackURLs: [CaptureSourceID: URL] = [:]) {
+    public init(header: MeetingHeader, derived: DerivedTranscript?, edits: MeetingEdits, trackURLs: [CaptureSourceID: URL] = [:], rolling: RollingTranscript? = nil, isRecordingActive: Bool = false) {
         self.header = header
         self.derived = derived
         self.edits = edits
         self.trackURLs = trackURLs
+        self.rolling = rolling
+        self.isRecordingActive = isRecordingActive
         self.numbering = Self.computeNumbering(derived: derived, edits: edits)
     }
 
     public init(document: MeetingDocument) {
-        self.init(header: document.header, derived: document.derived, edits: document.edits, trackURLs: document.trackURLs)
+        self.init(header: document.header, derived: document.derived, edits: document.edits, trackURLs: document.trackURLs, rolling: document.rolling, isRecordingActive: document.isRecordingActive)
     }
 
     public static func sourceBadge(_ source: CaptureSourceID) -> String {
@@ -86,7 +98,20 @@ public struct MeetingDocumentModel: Sendable, Equatable {
 
     public var hasTranscript: Bool { derived != nil }
     public var saturatedSources: [CaptureSourceID] { derived?.saturatedSources ?? [] }
-    public var segments: [TranscriptSegment] { derived?.segments ?? [] }
+    /// Finalized segments, or the live draft's settled segments before finalize.
+    public var segments: [TranscriptSegment] { derived?.segments ?? rolling?.segments ?? [] }
+
+    /// Only a provisional rolling draft is available (no finalized transcript yet).
+    public var isLiveDraft: Bool { derived == nil && rolling != nil }
+    /// The live draft has at least one settled segment.
+    public var hasLiveTranscript: Bool { isLiveDraft && !(rolling?.segments.isEmpty ?? true) }
+    /// Something readable exists: a finalized transcript or a non-empty live draft.
+    public var hasAnyTranscript: Bool { hasTranscript || hasLiveTranscript }
+    /// Seconds of meeting audio the shown transcript covers: the last visible row end when
+    /// finalized, the draft's settled coverage while live.
+    public var coveredSeconds: Double? { derived != nil ? rows.map(\.end).max() : rolling?.coveredSeconds }
+    /// Non-fatal live transcription status (content-free), only while the draft is shown.
+    public var rollingError: String? { isLiveDraft ? rolling?.errorMessage : nil }
 
     /// Number of text overrides / reassignments whose segment no longer exists (e.g. after a
     /// reprocess produced different segment boundaries). They are kept, not discarded.
@@ -206,9 +231,13 @@ public struct MeetingDocumentModel: Sendable, Equatable {
                 var unique: [String] = []
                 for n in names where !unique.contains(n) { unique.append(n) }
                 label = unique.isEmpty ? "Overlap" : "Overlap: " + unique.joined(separator: " & ")
-            case .unknown:
+            case .unknown(let source):
                 isUnknown = true
-                label = "Unknown speaker"
+                if isLiveDraft {
+                    label = source == .microphone ? "Mic (live)" : "System (live)"
+                } else {
+                    label = "Unknown speaker"
+                }
             }
         }
         return MeetingRow(
@@ -231,6 +260,8 @@ public struct MeetingDocumentModel: Sendable, Equatable {
     // MARK: - Edits
 
     public mutating func apply(_ operation: MeetingEditOperation) {
+        // The live draft is read-only: its segment ids are not stable across finalize.
+        guard !isLiveDraft else { return }
         switch operation {
         case .editText(let id, let text):
             guard let segment = segments.first(where: { $0.id == id }) else { return }
@@ -335,7 +366,7 @@ public actor MeetingEditor {
         let document = try await store.loadDocument(meeting)
         let loaded: MeetingDocumentModel
         if let model, revision != editRevision {
-            loaded = MeetingDocumentModel(header: document.header, derived: document.derived, edits: model.edits, trackURLs: document.trackURLs)
+            loaded = MeetingDocumentModel(header: document.header, derived: document.derived, edits: model.edits, trackURLs: document.trackURLs, rolling: document.rolling, isRecordingActive: document.isRecordingActive)
         } else {
             loaded = MeetingDocumentModel(document: document)
         }
