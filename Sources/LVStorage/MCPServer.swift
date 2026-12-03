@@ -670,6 +670,7 @@ public struct TranscriptCursor: Sendable, Equatable {
     public static let versionPrefix = "v1:"
     static let maxEncodedLength = 4_096
 
+    public var meetingID: String?
     public var generation: String
     public var revision: Int
     /// End (milliseconds) of the last delivered segment; -1 before the first segment.
@@ -679,7 +680,8 @@ public struct TranscriptCursor: Sendable, Equatable {
     /// Index of the last delivered segment in delta order; -1 before the first segment.
     public var ordinal: Int
 
-    public init(generation: String, revision: Int, lastEndMs: Int64, lastSegmentID: String, ordinal: Int) {
+    public init(meetingID: String? = nil, generation: String, revision: Int, lastEndMs: Int64, lastSegmentID: String, ordinal: Int) {
+        self.meetingID = meetingID
         self.generation = generation
         self.revision = revision
         self.lastEndMs = lastEndMs
@@ -688,6 +690,7 @@ public struct TranscriptCursor: Sendable, Equatable {
     }
 
     private struct Payload: Codable {
+        let m: String?
         let g: String
         let r: Int
         let e: Int64
@@ -698,7 +701,7 @@ public struct TranscriptCursor: Sendable, Equatable {
     public func encode() -> String {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
-        let payload = Payload(g: generation, r: revision, e: lastEndMs, s: lastSegmentID, o: ordinal)
+        let payload = Payload(m: meetingID, g: generation, r: revision, e: lastEndMs, s: lastSegmentID, o: ordinal)
         guard let data = try? encoder.encode(payload) else { return Self.versionPrefix }
         let base64 = data.base64EncodedString()
             .replacingOccurrences(of: "+", with: "-")
@@ -721,7 +724,8 @@ public struct TranscriptCursor: Sendable, Equatable {
               let p = try? JSONDecoder().decode(Payload.self, from: data) else { return nil }
         guard !p.g.isEmpty, p.g.count <= 256, p.r >= 0, p.e >= -1, p.s.count <= 512, p.o >= -1 else { return nil }
         guard (p.o == -1) == p.s.isEmpty else { return nil }
-        return TranscriptCursor(generation: p.g, revision: p.r, lastEndMs: p.e, lastSegmentID: p.s, ordinal: p.o)
+        if let m = p.m, m.isEmpty || m.count > 128 { return nil }
+        return TranscriptCursor(meetingID: p.m, generation: p.g, revision: p.r, lastEndMs: p.e, lastSegmentID: p.s, ordinal: p.o)
     }
 }
 
@@ -826,6 +830,9 @@ extension MCPServer {
         var appliedStart = start
         if let cursor {
             guard let c = TranscriptCursor.decode(cursor) else { throw TranscriptSliceError.invalidCursor }
+            if let cursorMeetingID = c.meetingID, cursorMeetingID.caseInsensitiveCompare(meeting.id.description) != .orderedSame {
+                throw TranscriptSliceError.invalidCursor
+            }
             if c.generation == meeting.generation {
                 let cursorEnd = Double(c.lastEndMs) / 1000
                 if meeting.revision < c.revision {
@@ -882,7 +889,7 @@ extension MCPServer {
             ordinal = ordered.lastIndex { !precedes(anchor.endMs, anchor.id, $0.endMs, $0.segment.id) } ?? -1
         }
         // An empty id marks "before any segment ending after lastEndMs"; keep ordinal consistent.
-        let next = TranscriptCursor(generation: meeting.generation, revision: max(0, meeting.revision),
+        let next = TranscriptCursor(meetingID: meeting.id.description, generation: meeting.generation, revision: max(0, meeting.revision),
                                     lastEndMs: max(-1, anchor.endMs), lastSegmentID: ordinal < 0 ? "" : anchor.id, ordinal: ordinal)
 
         let display = page.sorted { a, b in

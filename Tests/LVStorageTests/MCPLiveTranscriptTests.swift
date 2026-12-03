@@ -399,6 +399,12 @@ struct TranscriptSliceHelperTests {
         let decoded = try #require(TranscriptCursor.decode(none.nextCursor))
         #expect(decoded.lastEndMs == 30_000)
         #expect(decoded.ordinal == -1)
+
+        // A cursor minted for one meeting is rejected when passed to another meeting.
+        let other = MeetingRecord(id: MeetingID(), title: "Other", createdAt: SearchFixtures.fixtureNow, endedAt: SearchFixtures.fixtureNow, segments: [L.s1])
+        #expect(throws: TranscriptSliceError.invalidCursor) {
+            try MCPServer.sliceTranscript(meeting: other, start: nil, end: nil, speaker: nil, cursor: plain.nextCursor, maxChars: 20_000)
+        }
     }
 }
 
