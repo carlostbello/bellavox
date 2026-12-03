@@ -3,7 +3,10 @@ import LVCore
 
 /// Applies the retention settings: dictation history older than `historyRetentionDays` and
 /// meetings older than `meetingRetentionDays` are deleted. A value `<= 0` disables purging for
-/// that category (keep until deleted by the user).
+/// that category (keep until deleted by the user). When `meetingAudioRetentionDays > 0`, raw
+/// audio tracks of finalized meetings older than that are removed while their transcripts,
+/// notes and edits stay. Actively recording meetings are never touched, and nothing outside the
+/// data root (e.g. an automatic Markdown export folder) is ever read or deleted.
 ///
 /// Pass the same store instances the app uses; by default new file-backed stores over `paths`
 /// are created (they hold no caches, so this is coherent).
@@ -38,6 +41,9 @@ public struct RetentionManager: Sendable {
         }
         if let cutoff = Self.cutoff(days: settings.meetingRetentionDays, now: now) {
             try await meetings.purge(olderThan: cutoff)
+        }
+        if let cutoff = Self.cutoff(days: settings.meetingAudioRetentionDays, now: now) {
+            try await meetings.purgeAudioTracks(olderThan: cutoff)
         }
     }
 

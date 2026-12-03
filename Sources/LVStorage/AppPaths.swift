@@ -13,6 +13,9 @@ import LVCore
 /// Meetings/<id>/derived/<runID>/transcript.json
 /// Meetings/<id>/current       text file holding the published runID (replaced atomically)
 /// Meetings/<id>/edits.json    versioned envelope {schemaVersion, payload: MeetingEdits}
+/// Meetings/<id>/rolling.json  versioned envelope {schemaVersion, payload: RollingTranscript}
+///                             (live draft while recording; superseded once `current` exists)
+/// Meetings/<id>/active.lock   empty advisory `flock` file; held `LOCK_EX` while recording
 /// Models/<component directory>/...            see LVModelAssets
 /// ```
 public struct AppPaths: Sendable, Equatable {
@@ -61,6 +64,14 @@ public struct AppPaths: Sendable, Equatable {
     }
     public func editsFile(_ id: MeetingID) -> URL {
         meetingDirectory(id).appendingPathComponent("edits.json")
+    }
+    /// Live rolling transcript draft, replaced atomically on every publish.
+    public func rollingFile(_ id: MeetingID) -> URL {
+        meetingDirectory(id).appendingPathComponent("rolling.json")
+    }
+    /// Advisory lock file held exclusively (`flock`) by the process recording the meeting.
+    public func activeLockFile(_ id: MeetingID) -> URL {
+        meetingDirectory(id).appendingPathComponent("active.lock")
     }
 
     /// Creates the root and the top-level directories with `0700`.

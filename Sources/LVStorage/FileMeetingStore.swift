@@ -1,6 +1,8 @@
+import Darwin
 import Foundation
 import LVCore
 import os
+import Synchronization
 
 /// File-backed `MeetingStoring` (layout in `AppPaths`).
 ///
@@ -13,6 +15,11 @@ import os
 /// - After a successful switch, older runs are pruned, keeping the new run and the one it replaced.
 /// - The `current` pointer is parsed as a UUID before use, so it can never name a path outside
 ///   `derived/`.
+/// - `saveRolling` writes only `rolling.json` (atomic, `0600`, `F_FULLFSYNC`); it never touches
+///   `tracks/`, `derived/` or `edits.json`. An unreadable draft never blocks `loadDocument`.
+/// - `active.lock` is an advisory `flock`: held `LOCK_EX` by the recording process and released
+///   by `release()`, handle deallocation, or process exit (including a crash). Retention never
+///   deletes a meeting, or its audio, while that lock is held.
 public actor FileMeetingStore: MeetingStoring {
     public let paths: AppPaths
 
@@ -169,6 +176,71 @@ public actor FileMeetingStore: MeetingStoring {
         return try CAFTrackReader(url: url).read(frames: frames)
     }
 
+    /// Frames currently in a track, from its header and file length only (no samples are
+    /// decoded). 0 when the track does not exist yet.
+    public func trackFrameCount(_ id: MeetingID, source: CaptureSourceID) async throws -> Int64 {
+        let url = paths.trackFile(id, source: source)
+        guard FileManager.default.fileExists(atPath: url.path) else { return 0 }
+        return try CAFTrackReader(url: url).frameCount
+    }
+
+    // MARK: - Rolling draft
+
+    public func saveRolling(_ transcript: RollingTranscript, for id: MeetingID) async throws {
+        guard FileManager.default.fileExists(atPath: paths.meetingHeaderFile(id).path) else {
+            throw StorageError.notFound("meeting")
+        }
+        try AtomicFile.writeVersioned(transcript, schemaVersion: RollingTranscript.schemaVersion, to: paths.rollingFile(id))
+    }
+
+    public func loadRolling(_ id: MeetingID) async throws -> RollingTranscript? {
+        try readRolling(id)
+    }
+
+    func readRolling(_ id: MeetingID) throws -> RollingTranscript? {
+        let url = paths.rollingFile(id)
+        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
+        return try AtomicFile.readVersioned(RollingTranscript.self, schemaVersion: RollingTranscript.schemaVersion, from: url)
+    }
+
+    // MARK: - Active recording lock
+
+    /// Takes `flock(LOCK_EX | LOCK_NB)` on `active.lock` (created `0600`). Throws
+    /// `StorageError.ioFailure("meeting lock held")` when another handle already holds it.
+    public func acquireActiveLock(_ id: MeetingID) async throws -> (any MeetingLockHandle)? {
+        guard FileManager.default.fileExists(atPath: paths.meetingHeaderFile(id).path) else {
+            throw StorageError.notFound("meeting")
+        }
+        let path = paths.activeLockFile(id).path
+        let fd = Darwin.open(path, O_CREAT | O_RDWR | O_CLOEXEC, mode_t(0o600))
+        guard fd >= 0 else { throw AtomicFile.ioError("open lock") }
+        guard posixFlock(fd, LOCK_EX | LOCK_NB) == 0 else {
+            let code = errno
+            _ = Darwin.close(fd)
+            if code == EWOULDBLOCK { throw StorageError.ioFailure("meeting lock held") }
+            throw StorageError.ioFailure("lock failed errno \(code)")
+        }
+        return FileMeetingLockHandle(fd: fd)
+    }
+
+    public func isActiveLockHeld(_ id: MeetingID) async -> Bool {
+        Self.lockHeld(paths.activeLockFile(id))
+    }
+
+    /// Probes the lock with a shared non-blocking `flock` on a fresh descriptor. `flock` locks
+    /// belong to the open file description, so this also detects a lock held by this process.
+    static func lockHeld(_ url: URL) -> Bool {
+        guard FileManager.default.fileExists(atPath: url.path) else { return false }
+        let fd = Darwin.open(url.path, O_RDONLY | O_CLOEXEC)
+        guard fd >= 0 else { return false }
+        defer { _ = Darwin.close(fd) }
+        if posixFlock(fd, LOCK_SH | LOCK_NB) != 0 {
+            return errno == EWOULDBLOCK
+        }
+        _ = posixFlock(fd, LOCK_UN)
+        return false
+    }
+
     // MARK: - Derived output
 
     public func publishDerived(_ transcript: DerivedTranscript, for id: MeetingID) async throws {
@@ -244,7 +316,17 @@ public actor FileMeetingStore: MeetingStoring {
             let url = paths.trackFile(id, source: source)
             if FileManager.default.fileExists(atPath: url.path) { tracks[source] = url }
         }
-        return MeetingDocument(header: header, derived: derived, edits: edits, trackURLs: tracks)
+        // A corrupt or newer-schema draft is dropped rather than blocking the meeting.
+        let rolling: RollingTranscript?
+        do {
+            rolling = try readRolling(id)
+        } catch {
+            LVLog.storage.error("rolling transcript draft unreadable; ignoring")
+            rolling = nil
+        }
+        let active = Self.lockHeld(paths.activeLockFile(id))
+        return MeetingDocument(header: header, derived: derived, edits: edits, trackURLs: tracks,
+                               rolling: rolling, isRecordingActive: active)
     }
 
     /// Headers of all readable meetings, newest first. Unreadable or newer-schema meetings are skipped.
@@ -275,12 +357,78 @@ public actor FileMeetingStore: MeetingStoring {
     }
 
     /// Deletes meetings whose `endedAt` (or `createdAt` if never ended) is before `cutoff`.
-    /// Meetings with an unreadable header are left alone.
+    /// Meetings with an unreadable header, or whose `active.lock` is held, are left alone.
     public func purge(olderThan cutoff: Date) async throws {
         for id in meetingIDs() {
             guard let header = try? loadHeader(id) else { continue }
+            if Self.lockHeld(paths.activeLockFile(id)) { continue }
             let reference = header.endedAt ?? header.createdAt
             if reference < cutoff { try await delete(id) }
         }
     }
+
+    /// Removes `tracks/*.caf` of finalized meetings (ended, with a published `current` run, not
+    /// actively locked) that ended before `cutoff`. `meeting.json`, `derived/`, `edits.json` and
+    /// `rolling.json` are kept. Every eligible meeting is attempted; the first failure is thrown
+    /// afterwards.
+    public func purgeAudioTracks(olderThan cutoff: Date) async throws {
+        let fm = FileManager.default
+        var firstError: StorageError?
+        for id in meetingIDs() {
+            guard let header = try? loadHeader(id) else { continue }
+            if Self.lockHeld(paths.activeLockFile(id)) { continue }
+            guard let endedAt = header.endedAt else { continue }
+            guard currentRunID(id) != nil else { continue }
+            guard endedAt < cutoff else { continue }
+            let tracks = paths.tracksDirectory(id)
+            guard let names = try? fm.contentsOfDirectory(atPath: tracks.path) else { continue }
+            for name in names where name.hasSuffix(".caf") && !name.hasPrefix(".") {
+                do {
+                    try fm.removeItem(at: tracks.appendingPathComponent(name))
+                } catch {
+                    if firstError == nil { firstError = StorageError.ioFailure("delete track failed") }
+                }
+            }
+        }
+        if let firstError { throw firstError }
+    }
+}
+
+/// Exclusive `flock` on a meeting's `active.lock`. `release()` unlocks and closes the descriptor
+/// (idempotent); dropping the last reference does the same. A crash releases it in the kernel.
+public final class FileMeetingLockHandle: MeetingLockHandle {
+    private let descriptor: Mutex<Int32>
+
+    init(fd: Int32) {
+        descriptor = Mutex(fd)
+    }
+
+    deinit {
+        releaseNow()
+    }
+
+    public func release() async {
+        releaseNow()
+    }
+
+    /// Synchronous release, for callers outside an async context.
+    public func releaseNow() {
+        descriptor.withLock { fd in
+            guard fd >= 0 else { return }
+            _ = posixFlock(fd, LOCK_UN)
+            _ = Darwin.close(fd)
+            fd = -1
+        }
+    }
+
+    /// True once the lock has been released.
+    public var isReleased: Bool {
+        descriptor.withLock { $0 < 0 }
+    }
+}
+
+/// `flock(2)`. A module-qualified `Darwin.flock` resolves to the `struct flock` type, so the
+/// call goes through this unqualified wrapper.
+func posixFlock(_ fd: Int32, _ operation: Int32) -> Int32 {
+    flock(fd, operation)
 }

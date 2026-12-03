@@ -42,7 +42,39 @@ public struct MeetingRecord: Sendable, Equatable {
     public let chapters: [MeetingChapter]
     public let segments: [Segment]
 
-    public init(id: MeetingID, title: String, createdAt: Date, endedAt: Date? = nil, notes: MeetingNotes? = nil, chapters: [MeetingChapter] = [], segments: [Segment] = []) {
+    // Live / final transcript metadata (see `docs/meetings-parity-plan.md` §3.3).
+    /// Which transcript `segments` come from and how settled it is.
+    public let transcriptState: MeetingTranscriptState
+    /// True iff the meeting's `active.lock` is held (recording right now).
+    public let inProgress: Bool
+    /// Settled coverage in seconds (rolling coverage while live; last segment end when final).
+    public let coveredSeconds: Double?
+    /// Opaque identity of the transcript `segments` come from: `rolling-<sessionID>`,
+    /// `final-<runID>`, `empty`, or `final` for records built without that detail.
+    public let generation: String
+    /// Rolling draft revision while live; 0 for an immutable final run.
+    public let revision: Int
+    /// Rolling revision at which earlier segments were last rewritten (0 = never).
+    public let lastRewriteRevision: Int
+    /// Earliest time (seconds) affected by that rewrite.
+    public let lastRewriteFromSeconds: Double?
+    /// Non-fatal, content-free rolling transcription status, when any.
+    public let rollingError: String?
+
+    /// True while `segments` are a live or interrupted draft rather than a finalized run.
+    public var isProvisional: Bool { transcriptState == .inProgress || transcriptState == .interrupted }
+
+    public static let emptyGeneration = "empty"
+    public static let defaultFinalGeneration = "final"
+    public static func rollingGeneration(_ sessionID: UUID) -> String { "rolling-\(sessionID.uuidString)" }
+    public static func finalGeneration(_ runID: UUID) -> String { "final-\(runID.uuidString)" }
+
+    /// When `transcriptState` is nil it is inferred: `.inProgress` if `inProgress`, else `.final`
+    /// when there are segments or the meeting ended, else `.none`.
+    public init(id: MeetingID, title: String, createdAt: Date, endedAt: Date? = nil, notes: MeetingNotes? = nil, chapters: [MeetingChapter] = [], segments: [Segment] = [],
+                transcriptState: MeetingTranscriptState? = nil, inProgress: Bool = false, coveredSeconds: Double? = nil,
+                generation: String = MeetingRecord.defaultFinalGeneration, revision: Int = 0, lastRewriteRevision: Int = 0,
+                lastRewriteFromSeconds: Double? = nil, rollingError: String? = nil) {
         self.id = id
         self.title = title
         self.createdAt = createdAt
@@ -50,12 +82,59 @@ public struct MeetingRecord: Sendable, Equatable {
         self.notes = notes
         self.chapters = chapters.sorted { $0.startSeconds < $1.startSeconds }
         self.segments = segments
+        if let transcriptState {
+            self.transcriptState = transcriptState
+        } else if inProgress {
+            self.transcriptState = .inProgress
+        } else {
+            self.transcriptState = (!segments.isEmpty || endedAt != nil) ? .final : .none
+        }
+        self.inProgress = inProgress
+        self.coveredSeconds = coveredSeconds
+        self.generation = generation
+        self.revision = revision
+        self.lastRewriteRevision = lastRewriteRevision
+        self.lastRewriteFromSeconds = lastRewriteFromSeconds
+        self.rollingError = rollingError
     }
 
     /// Projects title, dates, notes and chapters straight from the meeting header.
-    public init(header: MeetingHeader, segments: [Segment] = []) {
+    public init(header: MeetingHeader, segments: [Segment] = [],
+                transcriptState: MeetingTranscriptState? = nil, inProgress: Bool = false, coveredSeconds: Double? = nil,
+                generation: String = MeetingRecord.defaultFinalGeneration, revision: Int = 0, lastRewriteRevision: Int = 0,
+                lastRewriteFromSeconds: Double? = nil, rollingError: String? = nil) {
         self.init(id: header.id, title: header.title, createdAt: header.createdAt, endedAt: header.endedAt,
-                  notes: header.notes, chapters: header.chapters ?? [], segments: segments)
+                  notes: header.notes, chapters: header.chapters ?? [], segments: segments,
+                  transcriptState: transcriptState, inProgress: inProgress, coveredSeconds: coveredSeconds,
+                  generation: generation, revision: revision, lastRewriteRevision: lastRewriteRevision,
+                  lastRewriteFromSeconds: lastRewriteFromSeconds, rollingError: rollingError)
+    }
+
+    /// Projects a loaded document with full live/final metadata. `segments` must be the
+    /// document's display rows: from `derived` when present, else from `rolling`.
+    ///
+    /// - Finalized (`derived != nil`): `.final`, generation `final-<runID>`, revision 0,
+    ///   coverage = last segment end.
+    /// - Rolling draft only: `.inProgress` while the lock is held, else `.interrupted` (stopped or
+    ///   crashed before finalize); generation `rolling-<sessionID>` with the draft's revision,
+    ///   coverage, rewrite markers and error message.
+    /// - Neither: the document's own state (`.inProgress` / `.interrupted` / `.none`), `empty`.
+    public init(document: MeetingDocument, segments: [Segment]) {
+        let header = document.header
+        if let derived = document.derived {
+            self.init(header: header, segments: segments, transcriptState: .final, inProgress: document.isRecordingActive,
+                      coveredSeconds: segments.map(\.end).max(), generation: Self.finalGeneration(derived.runID))
+        } else if let rolling = document.rolling {
+            self.init(header: header, segments: segments,
+                      transcriptState: document.isRecordingActive ? .inProgress : .interrupted,
+                      inProgress: document.isRecordingActive, coveredSeconds: rolling.coveredSeconds,
+                      generation: Self.rollingGeneration(rolling.sessionID), revision: rolling.revision,
+                      lastRewriteRevision: rolling.lastRewriteRevision, lastRewriteFromSeconds: rolling.lastRewriteFromSeconds,
+                      rollingError: rolling.errorMessage)
+        } else {
+            self.init(header: header, segments: segments, transcriptState: document.transcriptState,
+                      inProgress: document.isRecordingActive, generation: Self.emptyGeneration)
+        }
     }
 
     /// The generated summary, trimmed; nil when there is none (e.g. a provisional title-only result).
