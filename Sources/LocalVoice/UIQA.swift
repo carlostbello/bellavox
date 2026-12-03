@@ -219,6 +219,10 @@ enum UIQA {
                 "enhancedModeSetting": model.settings.accessibilityEnhancedMode,
                 "enhancedModeActive": model.enhancedModeActive,
                 "hotkeyActive": model.hotkeyActive,
+                "copyShortcut": model.settings.copyShortcut.displayString,
+                "copyShortcutEnabledSetting": model.settings.copyShortcut.isEnabled,
+                "copyShortcutActive": model.copyShortcutActive,
+                "copyShortcutStatus": "\(model.copyShortcutStatus)",
                 "accessibilityPromptsSoFar": model.accessibilityPromptCount,
                 "statusLine": model.statusLine,
             ]
@@ -266,11 +270,41 @@ enum UIQA {
             OnboardingView.initialStep = .welcome
             model.openSettings()
             await pump(1.2)
-            if let window = model.windows.window(id: "settings") { snapshot(window, "settings-copy-mode") }
+            if let window = model.windows.window(id: "settings") {
+                snapshot(window, "settings-copy-mode")
+
+                // Exercise shortcut recorder validation, rebind, conflict/unavailable and disable
+                // against the real Carbon backend, then restore the default ⌃⌥D binding.
+                model.beginRecordingCopyShortcut()
+                await pump(0.2)
+                entry["statusWhileRecordingShortcut"] = "\(model.copyShortcutStatus)"
+                // Bare ⌘V must be rejected so paste keeps working.
+                _ = model.handleCapturedCopyShortcutKey(keyCode: 0x09, modifiers: [.command])
+                entry["rejectedCmdVMessage"] = model.copyShortcutValidationMessage ?? ""
+                entry["shortcutAfterRejectedCmdV"] = model.settings.copyShortcut.displayString
+                // Rebind to ⌃⌥⇧F19 (obscure chord guaranteed free), then test disabled & reset.
+                _ = model.handleCapturedCopyShortcutKey(keyCode: 0x50, modifiers: [.control, .option, .shift])
+                await pump(0.3)
+                entry["reboundShortcut"] = model.settings.copyShortcut.displayString
+                entry["reboundShortcutActive"] = model.copyShortcutActive
+                snapshot(window, "settings-copy-mode-rebound")
+
+                model.settings.copyShortcut.isEnabled = false
+                model.persistSettings()
+                await pump(0.3)
+                entry["disabledShortcutStatus"] = "\(model.copyShortcutStatus)"
+                snapshot(window, "settings-copy-mode-disabled")
+
+                model.resetCopyShortcutToDefault()
+                await pump(0.3)
+                entry["restoredDefaultShortcut"] = model.settings.copyShortcut.displayString
+                entry["restoredDefaultActive"] = model.copyShortcutActive
+            }
             model.windows.close(id: "settings")
             await pump()
             entry["accessibilityPromptsAfterSetupAndSettings"] = model.accessibilityPromptCount
             entry["hotkeyActiveAfter"] = model.hotkeyActive
+            entry["copyShortcutActiveAfter"] = model.copyShortcutActive
             report.append(entry)
         }
 

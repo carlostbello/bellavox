@@ -5,6 +5,7 @@ import LVCapture
 import LVCleanup
 import LVCore
 import LVDictation
+import LVInput
 import LVMeetings
 import LVStorage
 import LVText
@@ -75,16 +76,22 @@ final class AppModel {
     var asrStatus: ModelAssetStatus = .notProvisioned
     var diarizerStatus: ModelAssetStatus = .notProvisioned
     var hotkeyActive = false
+    var copyShortcutStatus: CopyShortcutStatus = .disabled
+    var copyShortcutValidationMessage: String?
+    var recordingCopyShortcut = false
+    var copyShortcutActive: Bool { copyShortcutStatus.isActive }
     #if DEBUG
     /// Debug/QA: how many times this session asked macOS to show the Accessibility prompt.
     @ObservationIgnored private(set) var accessibilityPromptCount = 0
     #endif
-    /// The input mode last applied (hotkey started/stopped), so a settings save re-applies it
-    /// only when the user actually switched modes.
-    @ObservationIgnored private var appliedEnhancedMode: Bool?
+    @ObservationIgnored private var inputController: InputModeController?
+    @ObservationIgnored private var togglingDictation = false
+    @ObservationIgnored private var shortcutCaptureMonitor: Any?
+    @ObservationIgnored private var shortcutWindowObservers: [any NSObjectProtocol] = []
 
     /// Enhanced mode is in effect: the user opted in *and* Accessibility is trusted. Otherwise
-    /// dictation copies its result (manual ⌘V) and is driven from the menu.
+    /// dictation copies its result (manual ⌘V) and is driven from the copy-mode global shortcut
+    /// (⌃⌥D by default) or the menu bar.
     var enhancedModeActive: Bool {
         settings.accessibilityEnhancedMode && accessibilityPermission == .granted
     }
@@ -162,6 +169,22 @@ final class AppModel {
 
     init(services: AppServices) {
         self.services = services
+        self.inputController = InputModeController(
+            copyHotkeys: services.copyHotkeys,
+            enhancedHotkeys: services.hotkeys,
+            onEnhancedStarted: { [weak self] intents in
+                self?.consumeEnhancedIntents(intents)
+            },
+            onEnhancedStopped: { [weak self] in
+                self?.intentTask?.cancel()
+                self?.intentTask = nil
+            }
+        )
+        services.copyHotkeys.setTriggerHandler { [weak self] in
+            Task { @MainActor in
+                await self?.toggleDictation()
+            }
+        }
     }
 
     // MARK: - Launch
@@ -200,7 +223,6 @@ final class AppModel {
         Task {
             await loadSettings()
             await refreshPermissions()
-            await startHotkeysIfPossible()
             await runRetention()
             if !settings.onboardingCompleted {
                 openOnboarding()
@@ -214,8 +236,8 @@ final class AppModel {
     }
 
     /// For the app's lifetime: whenever BellaVox becomes active again (typically after the
-    /// user granted Accessibility in System Settings), refresh permissions and start the hotkey
-    /// listener if it is not running yet. No relaunch needed.
+    /// user granted Accessibility in System Settings), refresh permissions and reconcile active
+    /// shortcuts. No relaunch needed.
     private func observeActivation() {
         guard activationObserver == nil else { return }
         activationObserver = NotificationCenter.default.addObserver(
@@ -224,7 +246,6 @@ final class AppModel {
             Task { @MainActor in
                 guard let self else { return }
                 await self.refreshPermissions()
-                await self.startHotkeysIfPossible()
             }
         }
     }
@@ -301,7 +322,15 @@ final class AppModel {
         if asrStatus != .ready { return "Speech model missing" }
         switch dictationState {
         case .idle:
-            if settings.accessibilityEnhancedMode && !hotkeyActive { return "Ready (enhanced mode paused: needs Accessibility)" }
+            if settings.accessibilityEnhancedMode && !hotkeyActive {
+                if case .enabled(let shortcut) = copyShortcutStatus {
+                    return "Ready (\(shortcut.displayString) copy fallback · needs Accessibility for Enhanced Mode)"
+                }
+                return "Ready (enhanced mode paused: needs Accessibility)"
+            }
+            if case .enabled(let shortcut) = copyShortcutStatus {
+                return "Ready (\(shortcut.displayString))"
+            }
             return "Ready"
         case .recording(let mode, let muted): return muted ? "Muted" : (mode == .handsFree ? "Recording (hands-free)" : "Recording")
         case .transcribing: return "Transcribing…"
@@ -366,9 +395,7 @@ final class AppModel {
         microphonePermission = await services.permissions.microphone()
         accessibilityPermission = services.permissions.accessibility()
         calendarAccess = services.calendarMonitor.access()
-        // Revoked while the hotkey ran: stop it (copy mode takes over; nothing is prompted).
-        if hotkeyActive && accessibilityPermission != .granted { stopHotkeys() }
-        hud?.setEnhanced(enhancedModeActive)
+        reconcileInputShortcuts()
     }
 
     /// Everything the setup assistant shows: permissions, model verification and on-device
@@ -376,7 +403,6 @@ final class AppModel {
     /// (for example after returning from System Settings).
     func refreshSetupStatus() async {
         await refreshPermissions()
-        if accessibilityPermission == .granted { await startHotkeysIfPossible() }
         refreshModelStatus()
         appleIntelligenceAvailability = await services.foundationCleaner.modelAvailability()
     }
@@ -407,6 +433,16 @@ final class AppModel {
     // MARK: - Dictation
 
     func toggleDictation() async {
+        guard !togglingDictation else { return }
+        togglingDictation = true
+        defer { togglingDictation = false }
+        if !isDictating && asrStatus != .ready {
+            refreshModelStatus()
+            if asrStatus != .ready {
+                await services.coordinator.toggleManual()
+                return
+            }
+        }
         if microphonePermission != .granted {
             microphonePermission = await services.permissions.requestMicrophone()
             guard microphonePermission == .granted else { openOnboarding(); return }
@@ -444,31 +480,21 @@ final class AppModel {
         await services.coordinator.dismiss()
     }
 
-    func startHotkeysIfPossible() async {
-        guard !hotkeyActive else { return }
-        // The global hotkey is part of the opt-in enhanced mode only.
-        guard settings.accessibilityEnhancedMode else { return }
-        guard services.permissions.accessibility() == .granted else { return }
-        do {
-            let intents = try services.hotkeys.start(settings.hotkey)
-            hotkeyActive = true
-            let coordinator = services.coordinator
-            intentTask = Task.detached { [weak self] in
-                for await intent in intents {
-                    switch intent {
-                    case .cancelArmed:
-                        await self?.hud?.showHint("Press Esc again to discard")
-                    case .openPasteLastPicker:
-                        await self?.openPasteLastPicker()
-                    default:
-                        break
-                    }
-                    await coordinator.handle(intent)
+    private func consumeEnhancedIntents(_ intents: AsyncStream<DictationIntent>) {
+        intentTask?.cancel()
+        let coordinator = services.coordinator
+        intentTask = Task.detached { [weak self] in
+            for await intent in intents {
+                switch intent {
+                case .cancelArmed:
+                    await self?.hud?.showHint("Press Esc again to discard")
+                case .openPasteLastPicker:
+                    await self?.openPasteLastPicker()
+                default:
+                    break
                 }
+                await coordinator.handle(intent)
             }
-        } catch {
-            hotkeyActive = false
-            LVLog.input.error("hotkey monitor did not start")
         }
     }
 
@@ -486,29 +512,155 @@ final class AppModel {
     }
 
     func stopHotkeys() {
-        guard hotkeyActive else { return }
-        services.hotkeys.stop()
-        intentTask?.cancel()
-        intentTask = nil
+        inputController?.stopEnhanced()
         hotkeyActive = false
     }
 
-    /// Applies the saved input mode: enhanced mode starts the hotkey when Accessibility is
-    /// trusted (and watches for a later grant); copy mode stops it. Never prompts.
-    private func applyInputMode() {
-        appliedEnhancedMode = settings.accessibilityEnhancedMode
+    /// Reconciles the copy-mode Carbon shortcut and Enhanced Mode event tap synchronously on the
+    /// main actor so the two never run concurrently and revoked Accessibility falls back to copy.
+    func reconcileInputShortcuts(forceRetryCopyShortcut: Bool = false) {
+        guard settingsLoaded, let inputController else { return }
         if settings.accessibilityEnhancedMode {
-            Task {
-                await refreshPermissions()
-                await startHotkeysIfPossible()
-                if !hotkeyActive { startPermissionPolling() }
-                hud?.setEnhanced(enhancedModeActive)
-            }
-        } else {
-            // A running permission poll ends on its own once nothing else is pending.
-            stopHotkeys()
-            hud?.setEnhanced(false)
+            accessibilityPermission = services.permissions.accessibility()
         }
+        inputController.reconcile(
+            settings: settings,
+            isAccessibilityGranted: accessibilityPermission == .granted,
+            isRecordingShortcut: recordingCopyShortcut,
+            forceRetryCopyShortcut: forceRetryCopyShortcut
+        )
+        hotkeyActive = inputController.enhancedActive
+        copyShortcutStatus = inputController.copyStatus
+        if settings.accessibilityEnhancedMode && !hotkeyActive {
+            startPermissionPolling()
+        }
+        hud?.setEnhanced(enhancedModeActive)
+        if case .enabled(let shortcut) = copyShortcutStatus {
+            hud?.setCopyShortcut(shortcut.displayString)
+        } else {
+            hud?.setCopyShortcut(nil)
+        }
+    }
+
+    func retryCopyShortcutRegistration() {
+        copyShortcutValidationMessage = nil
+        reconcileInputShortcuts(forceRetryCopyShortcut: true)
+    }
+
+    func resetCopyShortcutToDefault() {
+        cancelRecordingCopyShortcut()
+        copyShortcutValidationMessage = nil
+        let def = CopyShortcutConfiguration()
+        if settings.copyShortcut == def {
+            reconcileInputShortcuts(forceRetryCopyShortcut: true)
+        } else {
+            settings.copyShortcut = def
+            persistSettings()
+        }
+    }
+
+    func beginRecordingCopyShortcut() {
+        guard !recordingCopyShortcut else { return }
+        recordingCopyShortcut = true
+        copyShortcutValidationMessage = nil
+        reconcileInputShortcuts()
+        installCopyShortcutCaptureMonitor()
+    }
+
+    func cancelRecordingCopyShortcut() {
+        removeCopyShortcutCaptureMonitor()
+        guard recordingCopyShortcut else { return }
+        recordingCopyShortcut = false
+        copyShortcutValidationMessage = nil
+        reconcileInputShortcuts()
+    }
+
+    @discardableResult
+    func handleCapturedCopyShortcutKey(keyCode: UInt16, modifiers: CopyShortcutModifiers, isRepeat: Bool = false) -> Bool {
+        guard recordingCopyShortcut else { return false }
+        if isRepeat { return true }
+        // Bare Escape cancels rebinding and restores the previous shortcut.
+        if keyCode == 0x35 && modifiers.isEmpty {
+            cancelRecordingCopyShortcut()
+            return true
+        }
+        if CopyShortcutKeyCatalog.isModifierKey(keyCode) {
+            return true
+        }
+        let candidate = CopyShortcutConfiguration(isEnabled: true, keyCode: keyCode, modifiers: modifiers)
+        if let issue = candidate.validationIssue {
+            copyShortcutValidationMessage = issue.userMessage
+            return true
+        }
+        recordingCopyShortcut = false
+        copyShortcutValidationMessage = nil
+        removeCopyShortcutCaptureMonitor()
+        if settings.copyShortcut == candidate {
+            reconcileInputShortcuts(forceRetryCopyShortcut: true)
+        } else {
+            settings.copyShortcut = candidate
+            persistSettings()
+        }
+        return true
+    }
+
+    private func installCopyShortcutCaptureMonitor() {
+        removeCopyShortcutCaptureMonitor()
+        guard let window = windows.window(id: "settings") else { return }
+        let targetWindowNumber = window.windowNumber
+        shortcutCaptureMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            let windowNumber = event.windowNumber
+            let keyCode = event.keyCode
+            let isRepeat = event.isARepeat
+            let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+            var mods: CopyShortcutModifiers = []
+            if flags.contains(.control) { mods.insert(.control) }
+            if flags.contains(.option) { mods.insert(.option) }
+            if flags.contains(.shift) { mods.insert(.shift) }
+            if flags.contains(.command) { mods.insert(.command) }
+            let consumed = MainActor.assumeIsolated { () -> Bool in
+                guard let self, self.recordingCopyShortcut, windowNumber == targetWindowNumber else {
+                    return false
+                }
+                return self.handleCapturedCopyShortcutKey(keyCode: keyCode, modifiers: mods, isRepeat: isRepeat)
+            }
+            return consumed ? nil : event
+        }
+        let center = NotificationCenter.default
+        for name in [NSWindow.didResignKeyNotification, NSWindow.willCloseNotification] {
+            let token = center.addObserver(forName: name, object: window, queue: .main) { [weak self] _ in
+                Task { @MainActor in
+                    self?.cancelRecordingCopyShortcut()
+                }
+            }
+            shortcutWindowObservers.append(token)
+        }
+    }
+
+    private func removeCopyShortcutCaptureMonitor() {
+        if let shortcutCaptureMonitor {
+            NSEvent.removeMonitor(shortcutCaptureMonitor)
+            self.shortcutCaptureMonitor = nil
+        }
+        for observer in shortcutWindowObservers {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        shortcutWindowObservers.removeAll()
+    }
+
+    /// Releases global input registrations and observers cleanly on app quit.
+    func shutdown() {
+        removeCopyShortcutCaptureMonitor()
+        recordingCopyShortcut = false
+        permissionPoll?.cancel()
+        permissionPoll = nil
+        if let activationObserver {
+            NotificationCenter.default.removeObserver(activationObserver)
+            self.activationObserver = nil
+        }
+        inputController?.shutdown()
+        hotkeyActive = false
+        copyShortcutStatus = .disabled
     }
 
     /// Menu: discard the dictation being recorded or processed (Esc without the hotkey).
@@ -526,7 +678,6 @@ final class AppModel {
             while !Task.isCancelled {
                 guard let self else { return }
                 await self.refreshPermissions()
-                if self.accessibilityPermission == .granted { await self.startHotkeysIfPossible() }
                 let setupOpen = self.windows.isOpen(id: Self.onboardingWindowID)
                 // Copy mode never waits for Accessibility: stop once nothing else is pending.
                 let accessibilitySettled = self.accessibilityPermission == .granted || !self.settings.accessibilityEnhancedMode
@@ -664,7 +815,7 @@ final class AppModel {
         settingsLoaded = true
         applyOverlayPrivacy()
         updateCallMonitoring()
-        applyInputMode()
+        reconcileInputShortcuts()
         await services.applySettings(settings)
         await refreshCleanupAvailability()
         await reloadHistory()
@@ -674,7 +825,7 @@ final class AppModel {
         guard settingsLoaded else { return }
         applyOverlayPrivacy()
         updateCallMonitoring()
-        if settings.accessibilityEnhancedMode != appliedEnhancedMode { applyInputMode() }
+        reconcileInputShortcuts()
         let snapshot = settings
         let store = services.settingsStore
         Task {

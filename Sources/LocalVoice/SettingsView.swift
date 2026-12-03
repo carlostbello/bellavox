@@ -33,20 +33,57 @@ struct SettingsView: View {
                         .foregroundStyle(.secondary)
                 }
                 if model.settings.accessibilityEnhancedMode && model.accessibilityPermission != .granted {
-                    Text("Accessibility is not allowed for this copy of BellaVox, so dictation keeps copying. Start and stop it from the menu bar.")
-                        .font(.caption)
-                        .foregroundStyle(.orange)
+                    Text(
+                        model.copyShortcutActive
+                            ? "Accessibility is not allowed for this copy of BellaVox, so dictation stays in copy mode (\(model.settings.copyShortcut.displayString) or the menu bar, then ⌘V)."
+                            : "Accessibility is not allowed for this copy of BellaVox, so dictation keeps copying. Start and stop it from the menu bar."
+                    )
+                    .font(.caption)
+                    .foregroundStyle(.orange)
                     HStack {
                         Button("Request Accessibility") { model.promptAccessibility() }
                         Button("Open System Settings") { model.openSystemSettings(.accessibility) }
                     }
                 } else if !model.settings.accessibilityEnhancedMode {
-                    Text("Start, stop and cancel dictation, and copy earlier results, from the menu bar. No Accessibility permission is needed.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                    Text(
+                        model.copyShortcutActive
+                            ? "Press \(model.settings.copyShortcut.displayString) anywhere (or use the menu bar) to start and stop dictation, then press ⌘V to paste. No Accessibility permission is needed."
+                            : "Start, stop and cancel dictation, and copy earlier results, from the menu bar. No Accessibility permission is needed."
+                    )
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
                 }
             } header: {
                 Text("Dictation")
+            }
+
+            Section("Shortcut (copy mode)") {
+                Toggle(isOn: $model.settings.copyShortcut.isEnabled) {
+                    Text("Use global shortcut")
+                    Text("Press once to start dictation; press again to stop and copy, then paste with ⌘V. Uses macOS hotkey registration (no Accessibility or admin approval).")
+                }
+                LabeledContent("Shortcut") {
+                    CopyShortcutControls(model: model)
+                }
+                LabeledContent("Status") {
+                    CopyShortcutStatusBadge(status: model.copyShortcutStatus, configured: model.settings.copyShortcut)
+                }
+                if let detail = Self.copyShortcutDetail(status: model.copyShortcutStatus, configured: model.settings.copyShortcut, enhancedTrigger: Self.triggerName(model.settings.hotkey.trigger)) {
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Text(detail)
+                            .font(.caption)
+                            .foregroundStyle(model.copyShortcutStatus.hasWarning ? .orange : .secondary)
+                        if model.copyShortcutStatus.canRetry {
+                            Button("Retry") { model.retryCopyShortcutRegistration() }
+                                .controlSize(.small)
+                        }
+                    }
+                }
+                if let validation = model.copyShortcutValidationMessage {
+                    Text(validation)
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                }
             }
 
             Section("Hotkey (enhanced mode)") {
@@ -212,6 +249,7 @@ struct SettingsView: View {
         .formStyle(.grouped)
         .onChange(of: model.settings) { _, _ in model.persistSettings() }
         .onChange(of: model.dictionary) { _, _ in model.persistDictionary() }
+        .onDisappear { model.cancelRecordingCopyShortcut() }
         .confirmationDialog("Delete all dictation history?", isPresented: $confirmPurge) {
             Button("Delete All", role: .destructive) { Task { await model.deleteAllHistory() } }
         } message: {
@@ -279,6 +317,98 @@ struct SettingsView: View {
         case .rightCommand: return "Right Command"
         case .function: return "Fn"
         case .leftControlOption: return "Left Control + Option"
+        }
+    }
+
+    static func copyShortcutDetail(
+        status: CopyShortcutStatus,
+        configured: CopyShortcutConfiguration,
+        enhancedTrigger: String
+    ) -> String? {
+        switch status {
+        case .enabled:
+            return nil
+        case .disabled:
+            return "Menu bar Start/Stop Dictation remains available."
+        case .pausedForEnhancedMode:
+            return "Enhanced Mode is active (\(enhancedTrigger)), so \(configured.displayString) is paused to avoid duplicate triggers. It resumes automatically if Enhanced Mode is turned off or Accessibility is revoked."
+        case .recording:
+            return "Press a key combination that includes Control (⌃) or Command (⌘), or press Esc to cancel."
+        case .conflict(let shortcut, .systemShortcut):
+            return "\(shortcut.displayString) conflicts with an enabled macOS system shortcut (left unchanged). Choose another shortcut or use Start/Stop Dictation in the menu bar."
+        case .conflict(let shortcut, .alreadyInUse):
+            return "\(shortcut.displayString) is already registered by another app or macOS. Choose another shortcut, close the other app and click Retry, or use the menu bar."
+        case .unavailable(let shortcut, .invalidShortcut(let issue)):
+            return "\(shortcut.displayString): \(issue.userMessage) Menu bar dictation remains available."
+        case .unavailable(let shortcut, .registrationFailed(let code)):
+            return "\(shortcut.displayString) could not be registered with macOS (OSStatus \(code)). Choose another shortcut or use Start/Stop Dictation in the menu bar."
+        }
+    }
+}
+
+struct CopyShortcutControls: View {
+    let model: AppModel
+
+    private var isDefaultBinding: Bool {
+        let def = CopyShortcutConfiguration()
+        return model.settings.copyShortcut.keyCode == def.keyCode
+            && model.settings.copyShortcut.modifiers == def.modifiers
+    }
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Text(model.recordingCopyShortcut ? "Press shortcut…" : model.settings.copyShortcut.displayString)
+                .font(.body.monospaced())
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(
+                    RoundedRectangle(cornerRadius: 6)
+                        .fill(model.recordingCopyShortcut ? Color.accentColor.opacity(0.16) : Color.secondary.opacity(0.14))
+                )
+                .accessibilityLabel(
+                    model.recordingCopyShortcut
+                        ? "Listening for new shortcut"
+                        : "Current shortcut \(model.settings.copyShortcut.spokenDescription)"
+                )
+            if model.recordingCopyShortcut {
+                Button("Cancel") { model.cancelRecordingCopyShortcut() }
+                    .controlSize(.small)
+            } else {
+                Button("Change…") { model.beginRecordingCopyShortcut() }
+                    .controlSize(.small)
+            }
+            if !isDefaultBinding || !model.settings.copyShortcut.isValid {
+                Button("Reset to ⌃⌥D") { model.resetCopyShortcutToDefault() }
+                    .controlSize(.small)
+            }
+        }
+    }
+}
+
+struct CopyShortcutStatusBadge: View {
+    let status: CopyShortcutStatus
+    let configured: CopyShortcutConfiguration
+
+    var body: some View {
+        switch status {
+        case .enabled(let shortcut):
+            Label("Enabled (\(shortcut.displayString))", systemImage: "checkmark.circle.fill")
+                .foregroundStyle(.green)
+        case .disabled:
+            Text("Disabled")
+                .foregroundStyle(.secondary)
+        case .pausedForEnhancedMode:
+            Text("Inactive (Enhanced Mode on)")
+                .foregroundStyle(.secondary)
+        case .recording:
+            Text("Recording shortcut…")
+                .foregroundStyle(Color.accentColor)
+        case .conflict(let shortcut, _):
+            Label("Conflict (\(shortcut.displayString))", systemImage: "exclamationmark.triangle.fill")
+                .foregroundStyle(.orange)
+        case .unavailable(let shortcut, _):
+            Label("Unavailable (\(shortcut.displayString))", systemImage: "exclamationmark.triangle.fill")
+                .foregroundStyle(.orange)
         }
     }
 }

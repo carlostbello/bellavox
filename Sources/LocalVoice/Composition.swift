@@ -46,6 +46,7 @@ final class AppServices {
     let recorder: any DictationRecording
     let meetingCapture: any MeetingCapturing
     let hotkeys: any HotkeyMonitoring
+    let copyHotkeys: any CopyShortcutMonitoring
     let delivery: any TextDelivering
     let pasteboardDelivery: PasteboardDelivery
     let probe: any DeliveryTargetProbing
@@ -108,6 +109,7 @@ final class AppServices {
         let recorder = MicrophoneRecorder(config: CaptureConfig())
         let meetingCapture = MeetingCaptureEngine()
         let hotkeys = EventTapHotkeyMonitor()
+        let copyHotkeys = CarbonCopyShortcutMonitor()
         // Starts with defaults; `applySettings` pushes the stored settings once loaded.
         let delivery = PasteboardDelivery(settings: AppSettings())
         let probe = FrontmostTargetProbe()
@@ -119,6 +121,7 @@ final class AppServices {
         self.recorder = recorder
         self.meetingCapture = meetingCapture
         self.hotkeys = hotkeys
+        self.copyHotkeys = copyHotkeys
         self.delivery = delivery
         self.pasteboardDelivery = delivery
         self.probe = probe

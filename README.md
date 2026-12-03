@@ -10,8 +10,8 @@ BellaVox runs speech recognition (NVIDIA Parakeet TDT 0.6B v2) and speaker diari
 
 ## Features
 
-- **Menu bar dictation** — Start, stop, or cancel from the menu bar. BellaVox copies the result so you can paste with `⌘V`. Use **Copy Last** or the history window to recover earlier results. This mode needs no Accessibility permission.
-- **Optional enhanced dictation** — Global `CGEventTap` hotkey (default: Right Option; hold ≥ 250 ms for push-to-talk, tap to toggle hands-free, `Esc` to cancel).
+- **No-admin copy-mode dictation** — Press `⌃⌥D` (configurable in Settings, registered via macOS `RegisterEventHotKey`) or use Start/Stop/Cancel in the menu bar. BellaVox copies the result so you can paste with `⌘V`. Use **Copy Last** or the history window to recover earlier results. This mode needs no Accessibility or Input Monitoring permission.
+- **Optional enhanced dictation** — Global `CGEventTap` hotkey (default: Right Option; hold ≥ 250 ms for push-to-talk, tap to toggle hands-free, `Esc` to cancel) and guarded automatic paste when Accessibility is enabled.
 - **Capture-layer mute excision** — With enhanced mode on, hold `Space` during hands-free capture to drop muted samples before they reach ASR or retained audio.
 - **Guarded delivery** — Focus, secure-input, and pasteboard ownership handshake (`changeCount`) with layout-resolved `Cmd+V` (never `Return`) plus **Paste Last** / **Copy Last** recovery.
 - **Deterministic rules + optional Apple Intelligence cleanup** — Editable dictionary and deterministic Swift text rules always run first; optional on-device Foundation Models cleanup is strictly bounded (1,200-char cap, 3.0 s deadline, output validator) and falls back cleanly when disabled or unavailable.

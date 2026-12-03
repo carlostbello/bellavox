@@ -187,7 +187,7 @@ private struct WelcomeStep: View {
                 FeatureRow(
                     symbol: "mic",
                     title: "Dictate into any app",
-                    detail: "Start and stop dictation from the menu bar; the text is copied for you to paste with ⌘V. Optional enhanced mode adds a global hotkey and automatic paste."
+                    detail: "Press \(model.settings.copyShortcut.displayString) (or use the menu bar) to start and stop dictation; the text is copied for you to paste with ⌘V. Optional enhanced mode adds push-to-talk and automatic paste."
                 )
                 FeatureRow(
                     symbol: "person.2.wave.2",
@@ -269,7 +269,7 @@ private struct PermissionsStep: View {
                 symbol: "accessibility",
                 title: "Enhanced Mode (Accessibility)",
                 optional: true,
-                detail: "Not needed to dictate. Without it, start and stop from the menu bar and press ⌘V to paste the copied text. Turn it on only if you want the global \(SettingsView.triggerName(model.settings.hotkey.trigger)) hotkey, Esc / Space control and automatic paste; macOS then requires Accessibility, which may need an administrator.",
+                detail: "Not needed to dictate. Without it, press \(model.settings.copyShortcut.displayString) (or use the menu bar) to start and stop, then press ⌘V to paste the copied text. Turn it on only if you want the \(SettingsView.triggerName(model.settings.hotkey.trigger)) push-to-talk hotkey, Esc / Space control and automatic paste; macOS then requires Accessibility, which may need an administrator.",
                 badge: accessibilityBadge
             ) {
                 VStack(alignment: .leading, spacing: 6) {

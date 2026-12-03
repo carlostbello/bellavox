@@ -47,6 +47,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         return .terminateLater
     }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        model.shutdown()
+    }
 }
 
 /// Menu bar icon, plus the live `MM:SS` of a recording meeting beside it.

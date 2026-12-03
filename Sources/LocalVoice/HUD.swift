@@ -22,15 +22,22 @@ final class HUDViewModel {
     /// Enhanced (Accessibility) mode: hotkey + automatic paste. Otherwise copy mode: no Paste
     /// buttons and no hotkey hints.
     var enhanced = false
+    /// Active copy-mode global shortcut label (e.g. `⌃⌥D`), or nil when disabled/unavailable.
+    var copyShortcut: String?
 }
 
 enum HUDText {
-    static func title(_ state: DictationState, enhanced: Bool = true) -> String {
+    static func title(_ state: DictationState, enhanced: Bool = true, copyShortcut: String? = nil) -> String {
         switch state {
         case .idle: return ""
         case .recording(let mode, let muted):
             if muted { return "Muted" }
-            guard enhanced else { return "Recording · Stop Dictation in the menu bar" }
+            guard enhanced else {
+                if let copyShortcut, !copyShortcut.isEmpty {
+                    return "Recording · press \(copyShortcut) to stop"
+                }
+                return "Recording · Stop Dictation in the menu bar"
+            }
             return mode == .handsFree ? "Hands-free · Hold Space to mute" : "Recording"
         case .transcribing: return "Transcribing…"
         case .cleaning: return "Cleaning up…"
@@ -163,6 +170,11 @@ final class HUDController {
         viewModel.enhanced = enhanced
     }
 
+    /// Active copy-mode global shortcut label (e.g. `⌃⌥D`), or nil when disabled/unavailable.
+    func setCopyShortcut(_ shortcut: String?) {
+        viewModel.copyShortcut = shortcut
+    }
+
     func update(_ state: DictationState) {
         viewModel.state = state
         if !state.isRecording {
@@ -248,7 +260,7 @@ struct HUDView: View {
                 }
                 .foregroundStyle(iconColor)
                 .accessibilityHidden(true)
-                Text(viewModel.hint ?? HUDText.title(viewModel.state, enhanced: viewModel.enhanced))
+                Text(viewModel.hint ?? HUDText.title(viewModel.state, enhanced: viewModel.enhanced, copyShortcut: viewModel.copyShortcut))
                     .font(.system(size: 13, weight: .medium))
                     .foregroundStyle(viewModel.hint == nil ? Color.primary : Color.orange)
                     .lineLimit(1)
