@@ -228,4 +228,68 @@ struct ContractTypeTests {
         let deleted = MeetingEdits(deletedSegments: ["s2"])
         #expect(try JSONDecoder().decode(MeetingEdits.self, from: JSONEncoder().encode(deleted)) == deleted)
     }
+
+    @Test func meetingParitySettingsDefaultsAndTolerantDecoding() throws {
+        let defaults = AppSettings()
+        #expect(defaults.liveRollingTranscription)
+        #expect(!defaults.autoExportMarkdown)
+        #expect(defaults.autoExportFolderPath == nil)
+        #expect(defaults.meetingAudioRetentionDays == 0)
+        #expect(defaults.showCalendarReminders)
+
+        var custom = AppSettings()
+        custom.liveRollingTranscription = false
+        custom.autoExportMarkdown = true
+        custom.autoExportFolderPath = "/tmp/BellaVox Meetings"
+        custom.meetingAudioRetentionDays = 14
+        custom.showCalendarReminders = false
+        let decoded = try JSONDecoder().decode(AppSettings.self, from: JSONEncoder().encode(custom))
+        #expect(decoded == custom)
+
+        // Corrupt values fall back safely without disturbing other settings.
+        let corrupt = try JSONDecoder().decode(
+            AppSettings.self,
+            from: Data(#"{"liveRollingTranscription":"yes","autoExportMarkdown":123,"meetingAudioRetentionDays":-5,"showCalendarReminders":null}"#.utf8)
+        )
+        #expect(corrupt.liveRollingTranscription)
+        #expect(!corrupt.autoExportMarkdown)
+        #expect(corrupt.meetingAudioRetentionDays == 0)
+        #expect(corrupt.showCalendarReminders)
+    }
+
+    @Test func rollingTranscriptAndDocumentStateRoundTrip() throws {
+        let segment = TranscriptSegment(
+            id: "microphone-1000",
+            source: .microphone,
+            attribution: .unknown(.microphone),
+            start: 1.0,
+            end: 3.5,
+            text: "Hello world.",
+            words: [TimedWord(text: "Hello", start: 1.0, end: 1.5, confidence: 0.9), TimedWord(text: "world.", start: 1.6, end: 3.5, confidence: 0.95)]
+        )
+        let rolling = RollingTranscript(
+            revision: 3,
+            coveredSecondsBySource: [.microphone: 12.0, .systemAudio: 10.5],
+            coveredSeconds: 10.5,
+            segments: [segment],
+            lastRewriteRevision: 2,
+            lastRewriteFromSeconds: 4.0,
+            isIncomplete: false,
+            errorMessage: nil
+        )
+        let back = try JSONDecoder().decode(RollingTranscript.self, from: JSONEncoder().encode(rolling))
+        #expect(back == rolling)
+
+        let header = MeetingHeader(title: "Sync", origin: HostTime(nanos: 1), sources: [.microphone])
+        let activeDoc = MeetingDocument(header: header, derived: nil, edits: MeetingEdits(), trackURLs: [:], rolling: rolling, isRecordingActive: true)
+        #expect(activeDoc.transcriptState == .inProgress)
+
+        let interruptedDoc = MeetingDocument(header: header, derived: nil, edits: MeetingEdits(), trackURLs: [:], rolling: rolling, isRecordingActive: false)
+        #expect(interruptedDoc.transcriptState == .interrupted)
+
+        var endedHeader = header
+        endedHeader.endedAt = Date()
+        let emptyEnded = MeetingDocument(header: endedHeader, derived: nil, edits: MeetingEdits(), trackURLs: [:])
+        #expect(emptyEnded.transcriptState == .none)
+    }
 }

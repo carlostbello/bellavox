@@ -29,6 +29,21 @@ public struct AppSettings: Sendable, Codable, Equatable {
     /// Carbon `RegisterEventHotKey` global shortcut for copy mode (`⌃⌥D`, enabled by default).
     /// Absent in older files: defaults to enabled `⌃⌥D` while preserving all existing settings.
     public var copyShortcut: CopyShortcutConfiguration
+    /// Transcribe meetings live into a local rolling draft while recording (uses local ASR at
+    /// meeting priority; dictation always wins). Absent in older files: defaults to true.
+    public var liveRollingTranscription: Bool
+    /// Opt-in automatic Markdown export to a user-selected folder after finalize and edits.
+    /// Exported files live outside BellaVox retention and survive meeting expiry. Default false.
+    public var autoExportMarkdown: Bool
+    /// Absolute path of the user-selected automatic Markdown export folder, when enabled.
+    public var autoExportFolderPath: String?
+    /// Separate retention window for raw CAF audio tracks (`0` = keep audio for full meeting
+    /// retention). When > 0, finalized meetings older than this lose `tracks/*.caf` while keeping
+    /// metadata, derived transcripts and user edits. Default 0 (disabled).
+    public var meetingAudioRetentionDays: Int
+    /// Show a reminder capsule shortly before an upcoming calendar meeting with a recognized call
+    /// link, only when Calendar access is already granted (never prompts or auto-records).
+    public var showCalendarReminders: Bool
 
     public var dictationStyle: DictationStyle {
         get { output.defaultStyle }
@@ -59,7 +74,12 @@ public struct AppSettings: Sendable, Codable, Equatable {
         offerToRecordCalls: Bool = true,
         onboardingCompleted: Bool = false,
         accessibilityEnhancedMode: Bool = false,
-        copyShortcut: CopyShortcutConfiguration = CopyShortcutConfiguration()
+        copyShortcut: CopyShortcutConfiguration = CopyShortcutConfiguration(),
+        liveRollingTranscription: Bool = true,
+        autoExportMarkdown: Bool = false,
+        autoExportFolderPath: String? = nil,
+        meetingAudioRetentionDays: Int = 0,
+        showCalendarReminders: Bool = true
     ) {
         self.hotkey = hotkey
         self.appleIntelligenceCleanup = appleIntelligenceCleanup
@@ -78,6 +98,11 @@ public struct AppSettings: Sendable, Codable, Equatable {
         self.onboardingCompleted = onboardingCompleted
         self.accessibilityEnhancedMode = accessibilityEnhancedMode
         self.copyShortcut = copyShortcut
+        self.liveRollingTranscription = liveRollingTranscription
+        self.autoExportMarkdown = autoExportMarkdown
+        self.autoExportFolderPath = autoExportFolderPath
+        self.meetingAudioRetentionDays = max(0, meetingAudioRetentionDays)
+        self.showCalendarReminders = showCalendarReminders
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -86,6 +111,8 @@ public struct AppSettings: Sendable, Codable, Equatable {
         case dictationStyle, removeFillerWords, spokenFormatting
         case hideOverlaysFromScreenSharing, offerToRecordCalls, onboardingCompleted
         case accessibilityEnhancedMode, copyShortcut
+        case liveRollingTranscription, autoExportMarkdown, autoExportFolderPath
+        case meetingAudioRetentionDays, showCalendarReminders
     }
 
     public func encode(to encoder: any Encoder) throws {
@@ -103,6 +130,11 @@ public struct AppSettings: Sendable, Codable, Equatable {
         try c.encode(onboardingCompleted, forKey: .onboardingCompleted)
         try c.encode(accessibilityEnhancedMode, forKey: .accessibilityEnhancedMode)
         try c.encode(copyShortcut, forKey: .copyShortcut)
+        try c.encode(liveRollingTranscription, forKey: .liveRollingTranscription)
+        try c.encode(autoExportMarkdown, forKey: .autoExportMarkdown)
+        try c.encodeIfPresent(autoExportFolderPath, forKey: .autoExportFolderPath)
+        try c.encode(meetingAudioRetentionDays, forKey: .meetingAudioRetentionDays)
+        try c.encode(showCalendarReminders, forKey: .showCalendarReminders)
     }
 
     /// Tolerant decoding: a key missing from an older settings file takes its default, so adding
@@ -136,6 +168,11 @@ public struct AppSettings: Sendable, Codable, Equatable {
         // Never turned on implicitly: a missing or unreadable value means the default copy mode.
         accessibilityEnhancedMode = (try? c.decodeIfPresent(Bool.self, forKey: .accessibilityEnhancedMode)) ?? false
         copyShortcut = (try? c.decodeIfPresent(CopyShortcutConfiguration.self, forKey: .copyShortcut)) ?? d.copyShortcut
+        liveRollingTranscription = (try? c.decodeIfPresent(Bool.self, forKey: .liveRollingTranscription)) ?? d.liveRollingTranscription
+        autoExportMarkdown = (try? c.decodeIfPresent(Bool.self, forKey: .autoExportMarkdown)) ?? false
+        autoExportFolderPath = (try? c.decodeIfPresent(String.self, forKey: .autoExportFolderPath)) ?? nil
+        meetingAudioRetentionDays = max(0, (try? c.decodeIfPresent(Int.self, forKey: .meetingAudioRetentionDays)) ?? 0)
+        showCalendarReminders = (try? c.decodeIfPresent(Bool.self, forKey: .showCalendarReminders)) ?? d.showCalendarReminders
     }
 }
 
@@ -213,7 +250,10 @@ public struct MeetingHeader: Sendable, Codable, Equatable {
     public var notes: MeetingNotes?
     /// Live chapters, ordered by start time.
     public var chapters: [MeetingChapter]?
-    public init(id: MeetingID = MeetingID(), title: String, createdAt: Date = Date(), origin: HostTime, sources: [CaptureSourceID], gaps: [CaptureSourceID: [TimelineGap]] = [:], endedAt: Date? = nil, calendar: MeetingCalendarContext? = nil, notes: MeetingNotes? = nil, chapters: [MeetingChapter]? = nil) {
+    /// Number of automatic launch recovery attempts made for an interrupted recording (max 2).
+    /// Optional so headers written before recovery existed decode with `nil`.
+    public var recoveryAttempts: Int?
+    public init(id: MeetingID = MeetingID(), title: String, createdAt: Date = Date(), origin: HostTime, sources: [CaptureSourceID], gaps: [CaptureSourceID: [TimelineGap]] = [:], endedAt: Date? = nil, calendar: MeetingCalendarContext? = nil, notes: MeetingNotes? = nil, chapters: [MeetingChapter]? = nil, recoveryAttempts: Int? = nil) {
         self.id = id
         self.title = title
         self.createdAt = createdAt
@@ -224,6 +264,67 @@ public struct MeetingHeader: Sendable, Codable, Equatable {
         self.calendar = calendar
         self.notes = notes
         self.chapters = chapters
+        self.recoveryAttempts = recoveryAttempts
+    }
+}
+
+/// Lifecycle state of a meeting's readable transcript.
+public enum MeetingTranscriptState: String, Sendable, Codable, Equatable {
+    case none
+    case inProgress = "in_progress"
+    case interrupted
+    case final
+}
+
+/// Durable rolling transcript draft published atomically while a meeting is recording.
+/// Superseded by `DerivedTranscript` once `MeetingFinalizer` publishes the final run.
+public struct RollingTranscript: Sendable, Codable, Equatable {
+    public static let schemaVersion = 1
+    /// Unique identifier for the live rolling session.
+    public let sessionID: UUID
+    /// Monotonically increasing revision number; bumped on every atomic publish.
+    public var revision: Int
+    public var updatedAt: Date
+    public var asrModel: ModelDescriptor?
+    /// Settled audio coverage in seconds per capture source.
+    public var coveredSecondsBySource: [CaptureSourceID: Double]
+    /// Overall settled coverage in seconds.
+    public var coveredSeconds: Double
+    /// Settled, closed-sentence segments in meeting timeline order.
+    public var segments: [TranscriptSegment]
+    /// Revision at which any earlier segment was rewritten (e.g., delayed echo suppression).
+    public var lastRewriteRevision: Int
+    /// Earliest timestamp (seconds) affected by the last rewrite, if any.
+    public var lastRewriteFromSeconds: Double?
+    /// True when backlog shedding or transient ASR errors skipped any live audio window.
+    public var isIncomplete: Bool
+    /// Non-fatal rolling status or error message (content-free, safe for UI/MCP).
+    public var errorMessage: String?
+
+    public init(
+        sessionID: UUID = UUID(),
+        revision: Int = 0,
+        updatedAt: Date = Date(),
+        asrModel: ModelDescriptor? = nil,
+        coveredSecondsBySource: [CaptureSourceID: Double] = [:],
+        coveredSeconds: Double = 0,
+        segments: [TranscriptSegment] = [],
+        lastRewriteRevision: Int = 0,
+        lastRewriteFromSeconds: Double? = nil,
+        isIncomplete: Bool = false,
+        errorMessage: String? = nil
+    ) {
+        self.sessionID = sessionID
+        self.revision = revision
+        self.updatedAt = updatedAt
+        self.asrModel = asrModel
+        self.coveredSecondsBySource = coveredSecondsBySource
+        self.coveredSeconds = coveredSeconds
+        self.segments = segments
+        self.lastRewriteRevision = lastRewriteRevision
+        self.lastRewriteFromSeconds = lastRewriteFromSeconds
+        self.isIncomplete = isIncomplete
+        self.errorMessage = errorMessage
     }
 }
 
@@ -323,14 +424,38 @@ public struct MeetingEdits: Sendable, Codable, Equatable {
 public struct MeetingDocument: Sendable, Equatable {
     public let header: MeetingHeader
     public let derived: DerivedTranscript?
+    public let rolling: RollingTranscript?
+    public let isRecordingActive: Bool
     public let edits: MeetingEdits
     public let trackURLs: [CaptureSourceID: URL]
-    public init(header: MeetingHeader, derived: DerivedTranscript?, edits: MeetingEdits, trackURLs: [CaptureSourceID: URL]) {
+    public init(
+        header: MeetingHeader,
+        derived: DerivedTranscript?,
+        edits: MeetingEdits,
+        trackURLs: [CaptureSourceID: URL],
+        rolling: RollingTranscript? = nil,
+        isRecordingActive: Bool = false
+    ) {
         self.header = header
         self.derived = derived
+        self.rolling = rolling
+        self.isRecordingActive = isRecordingActive
         self.edits = edits
         self.trackURLs = trackURLs
     }
+
+    public var transcriptState: MeetingTranscriptState {
+        if derived != nil { return .final }
+        if isRecordingActive { return .inProgress }
+        if header.endedAt == nil { return .interrupted }
+        return .none
+    }
+}
+
+/// Handle representing an exclusive advisory lock held while a meeting is actively recording.
+/// Releasing the handle (or process exit/crash) unlocks the meeting immediately.
+public protocol MeetingLockHandle: Sendable {
+    func release() async
 }
 
 public struct TrackSummary: Sendable, Codable, Equatable {
@@ -361,6 +486,16 @@ public protocol MeetingStoring: Sendable {
     /// Reads `frames` of a track (clamped to its length) without decoding the rest, so long
     /// meetings can be processed in bounded windows.
     func readTrack(_ id: MeetingID, source: CaptureSourceID, frames: Range<Int>) async throws -> [Float]
+    /// Number of canonical frames currently written to a track (0 if absent).
+    func trackFrameCount(_ id: MeetingID, source: CaptureSourceID) async throws -> Int64
+    /// Atomically persists the live rolling transcript draft without touching tracks, derived runs or edits.
+    func saveRolling(_ transcript: RollingTranscript, for id: MeetingID) async throws
+    /// Reads the live rolling transcript draft, or nil when absent.
+    func loadRolling(_ id: MeetingID) async throws -> RollingTranscript?
+    /// Acquires an exclusive advisory lock for an actively recording meeting.
+    func acquireActiveLock(_ id: MeetingID) async throws -> (any MeetingLockHandle)?
+    /// Returns true iff an active recording lock is currently held for `id`.
+    func isActiveLockHeld(_ id: MeetingID) async -> Bool
     /// Writes derived output to a new run directory then atomically switches `current`.
     func publishDerived(_ transcript: DerivedTranscript, for id: MeetingID) async throws
     func loadDocument(_ id: MeetingID) async throws -> MeetingDocument
@@ -368,6 +503,9 @@ public protocol MeetingStoring: Sendable {
     func list() async throws -> [MeetingHeader]
     func delete(_ id: MeetingID) async throws
     func purge(olderThan: Date) async throws
+    /// Removes raw audio tracks (`tracks/*.caf`) for finalized meetings older than `cutoff`,
+    /// preserving headers, derived transcripts and edits. Active or unfinalized meetings are kept.
+    func purgeAudioTracks(olderThan cutoff: Date) async throws
 }
 
 extension MeetingStoring {
@@ -379,4 +517,18 @@ extension MeetingStoring {
         let upper = min(max(lower, frames.upperBound), all.count)
         return Array(all[lower..<upper])
     }
+
+    public func trackFrameCount(_ id: MeetingID, source: CaptureSourceID) async throws -> Int64 {
+        do {
+            return Int64(try await readTrack(id, source: source).count)
+        } catch StorageError.notFound {
+            return 0
+        }
+    }
+
+    public func saveRolling(_ transcript: RollingTranscript, for id: MeetingID) async throws {}
+    public func loadRolling(_ id: MeetingID) async throws -> RollingTranscript? { nil }
+    public func acquireActiveLock(_ id: MeetingID) async throws -> (any MeetingLockHandle)? { nil }
+    public func isActiveLockHeld(_ id: MeetingID) async -> Bool { false }
+    public func purgeAudioTracks(olderThan cutoff: Date) async throws {}
 }
