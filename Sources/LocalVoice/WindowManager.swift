@@ -59,9 +59,10 @@ final class WindowManager: NSObject, NSWindowDelegate {
         )
     }
 
+    func window(id: String) -> NSWindow? { windows[id] }
+
     #if DEBUG
     /// Debug-only access for the visual QA driver (`UIQA`).
-    func window(id: String) -> NSWindow? { windows[id] }
     func minimumSize(id: String) -> NSSize? { windows[id].flatMap { minimumSizes[ObjectIdentifier($0)] } }
     #endif
 
