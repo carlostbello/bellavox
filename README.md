@@ -1,17 +1,125 @@
-# BellaVox
+<p align="center">
+  <img src="Sources/LVBrandAssets/Artwork/AppIcon.png" width="128" height="128" alt="BellaVox app icon: a mint waveform tracing a V on a deep navy tile">
+</p>
 
-Private dictation and meeting notes for Mac.
+<h1 align="center">BellaVox</h1>
 
-Local-first dictation and meeting transcription for Apple Silicon Macs, written in Swift with zero third-party package dependencies.
+<p align="center"><strong>Private dictation and meeting notes for Mac.</strong></p>
 
-BellaVox runs speech recognition (NVIDIA Parakeet TDT 0.6B v2) and speaker diarization (NVIDIA Streaming Sortformer 4spk v2) locally through first-party Swift adapters over Apple Core ML. The deployment target is a single signed macOS app bundle with no separately installed runtime and no network calls; model weights are provisioned and cryptographically verified outside Git and outside the app bundle.
+BellaVox is a menu bar app for Apple Silicon Macs. It turns speech into text and records meetings with speaker-labelled transcripts. Everything runs on your Mac. It has no account, no cloud service, no telemetry and no network access.
 
-> **Status:** Candidate implementation. Tier 0 verification passes natively on macOS 27.0.1 / Swift 6.4 (debug & release builds with `-warnings-as-errors`, 727 tests across 14 targets, including six model-dependent skips, and ad-hoc signed bundle verification passing `codesign`, linkage, and no-network gates). Tiers 1–3 (real model weights, TCC permissions, live audio devices, and Apple Intelligence) have not been run yet. See [Implementation Plan §8](docs/implementation-plan.md#8-verification-status) and the [Test Plan](docs/test-plan.md).
+Speech recognition (NVIDIA Parakeet TDT 0.6B v2) and speaker diarization (NVIDIA Streaming Sortformer 4spk v2) run locally through first-party Swift adapters over Apple Core ML. The app is a single signed macOS bundle written in Swift with zero third-party package dependencies. Model weights stay outside Git and outside the app, and each file is checked against a pinned size and SHA-256 before use.
+
+> **Status:** Candidate implementation, built from source. There is no prebuilt download or GitHub release yet. Headless (Tier 0) verification passes on macOS 27.0.1 / Swift 6.4. Tiers 1–3 (real model weights, macOS permissions, live audio devices and Apple Intelligence) have not been run yet. See [Implementation Plan §8](docs/implementation-plan.md#8-verification-status) and the [Test Plan](docs/test-plan.md).
+
+## Install BellaVox
+
+These steps are for a new Mac with no copy of BellaVox and no speech models. They build the app from source, install it in `~/Applications` and run first-time setup.
+
+### Prerequisites
+
+- An Apple Silicon Mac (`arm64`) running macOS 26 or later
+- Swift 6.2 or later from Xcode or the Apple Command Line Tools. To install the Command Line Tools, run `xcode-select --install`. Check the result with `swift --version`.
+- `git`, included with the Command Line Tools
+- About 1 GB of free disk space for the speech models
+- The BellaVox model folder (about 720 MB). The app never downloads models. See [step 4](#4-add-the-speech-models).
+
+### 1. Get the source
+
+```sh
+git clone https://github.com/carlostbello/local-voice.git
+cd local-voice
+```
+
+The repository keeps its original `local-voice` name. The app it builds is BellaVox.
+
+### 2. Build and sign the app
+
+```sh
+Scripts/make-app.sh release --adhoc
+```
+
+This builds `build/BellaVox.app` and gives it an ad-hoc signature for use on this Mac. Each ad-hoc build gets a new signature, so macOS may ask for permissions again after you rebuild. To keep permissions across rebuilds, pass the name of a code-signing identity in your keychain instead of `--adhoc`:
+
+```sh
+Scripts/make-app.sh release "Your Signing Identity"
+```
+
+### 3. Install in ~/Applications
+
+```sh
+mkdir -p ~/Applications
+ditto build/BellaVox.app ~/Applications/BellaVox.app
+```
+
+Keep one installed copy. To install a newer build later, quit BellaVox from its menu first.
+
+### 4. Add the speech models
+
+Get the BellaVox model folder from the person who gave you access to BellaVox, for example on a drive or a shared folder. In step 6 the setup assistant asks for it. Choose **Import Models Folder…** and select the folder. BellaVox copies each file and checks its size and SHA-256 before using it.
+
+On a machine approved to fetch model weights, the provisioning script downloads the pinned files and checks them into `~/Library/Application Support/LocalVoice/Models`. The app then finds them on its own:
+
+```sh
+Scripts/provision-models.sh --i-am-approved
+```
+
+This script is the only part of the repository that uses the network. The app never runs it.
+
+### 5. Launch
+
+The pinned models are still marked *candidate* in [`Support/ModelManifest.json`](Support/ModelManifest.json). A release build uses them only when it is launched with `LV_ALLOW_CANDIDATE_ASSETS=1`:
+
+```sh
+open --env LV_ALLOW_CANDIDATE_ASSETS=1 ~/Applications/BellaVox.app
+```
+
+Use this command every time you start BellaVox until the models are approved. A launch from Finder, the Dock or Spotlight does not set the variable, so the models stay unavailable. If BellaVox is already running, quit it first. `open` only brings a running app forward and does not pass the variable.
+
+BellaVox lives in the menu bar and does not show a Dock icon. Look for the waveform icon near the clock.
+
+### 6. Complete first-run setup
+
+The setup assistant opens on first launch. You can reopen it later from **Settings › Setup assistant**.
+
+1. **Permissions**
+   - **Microphone** is required for dictation and meetings.
+   - **System Audio Recording** is optional. It lets meetings transcribe the other participants. Without it, meetings record your microphone only.
+   - **Calendar** is optional. It names meetings and recognizes call links.
+   - **Accessibility** is not needed. It applies only to [Enhanced Mode](#enhanced-mode-optional).
+2. **Speech Models**: choose **Import Models Folder…** (see [step 4](#4-add-the-speech-models)), or press **Refresh** if the models are already provisioned.
+3. **Defaults**: choose text cleanup (filler words, spoken formatting, optional Apple Intelligence) and meeting privacy options.
+
+### 7. Dictate
+
+1. Click into any text field.
+2. Press **`⌃⌥D`** (Control-Option-D) and speak.
+3. Press **`⌃⌥D`** again. BellaVox transcribes your speech and copies the text.
+4. Press **`⌘V`** to paste.
+
+You can also use **Start Dictation** and **Stop Dictation** in the menu bar. Use **Copy Last** or **Copy from History…** to get earlier results back.
+
+## Dictation shortcut (copy mode)
+
+Copy mode is the default. It needs no Accessibility, Input Monitoring or administrator approval.
+
+- **Default shortcut:** `⌃⌥D`. Press it once to start and again to stop and copy. BellaVox registers it with the standard macOS hotkey API, `RegisterEventHotKey`.
+- **Change it:** open **Settings › Shortcut (copy mode)**, click the shortcut and press a new combination. The combination must include Control (`⌃`) or Command (`⌘`). **Reset to ⌃⌥D** restores the default. You can turn off **Use global shortcut** to rely on the menu bar only.
+- **Conflicts:** if macOS or another app already uses the combination, Settings shows the conflict and keeps your previous shortcut. Choose another one, or close the other app and click **Retry**. The menu bar commands always work.
+
+## Enhanced Mode (optional)
+
+Enhanced Mode adds a push-to-talk hotkey and automatic paste. To turn it on, choose **Settings › Enhanced mode** and allow BellaVox under **System Settings › Privacy & Security › Accessibility**. That permission may need an administrator.
+
+- **Hotkey:** Right Option by default. Hold it for 250 ms or more to talk. A quick tap starts hands-free dictation. `Esc` cancels.
+- **Automatic paste:** BellaVox checks focus, secure input and clipboard ownership, then sends `⌘V`. It never sends `Return`. **Paste Last** and `⌥⇧V` (Paste from History) become available.
+- **Mute while hands-free:** hold `Space` to drop audio before it reaches speech recognition or saved audio.
+- While Enhanced Mode is active, the `⌃⌥D` copy-mode shortcut pauses so the two shortcuts do not both fire. It comes back on its own if you turn off Enhanced Mode or revoke Accessibility.
 
 ## Features
 
-- **No-admin copy-mode dictation** — Press `⌃⌥D` (configurable in Settings, registered via macOS `RegisterEventHotKey`) or use Start/Stop/Cancel in the menu bar. BellaVox copies the result so you can paste with `⌘V`. Use **Copy Last** or the history window to recover earlier results. This mode needs no Accessibility or Input Monitoring permission.
-- **Optional enhanced dictation** — Global `CGEventTap` hotkey (default: Right Option; hold ≥ 250 ms for push-to-talk, tap to toggle hands-free, `Esc` to cancel) and guarded automatic paste when Accessibility is enabled.
+- **No-admin copy-mode dictation** — Press `⌃⌥D` or use the menu bar, then paste with `⌘V`. See [Dictation shortcut](#dictation-shortcut-copy-mode).
+- **Optional Enhanced Mode** — Push-to-talk hotkey and guarded automatic paste with Accessibility. See [Enhanced Mode](#enhanced-mode-optional).
 - **Capture-layer mute excision** — With enhanced mode on, hold `Space` during hands-free capture to drop muted samples before they reach ASR or retained audio.
 - **Guarded delivery** — Focus, secure-input, and pasteboard ownership handshake (`changeCount`) with layout-resolved `Cmd+V` (never `Return`) plus **Paste Last** / **Copy Last** recovery.
 - **Deterministic rules + optional Apple Intelligence cleanup** — Editable dictionary and deterministic Swift text rules always run first; optional on-device Foundation Models cleanup is strictly bounded (1,200-char cap, 3.0 s deadline, output validator) and falls back cleanly when disabled or unavailable.
@@ -21,15 +129,9 @@ BellaVox runs speech recognition (NVIDIA Parakeet TDT 0.6B v2) and speaker diari
 - **Dictation history & styles** — History window with stemmed, typo-tolerant BM25 search and a stats strip (dictations, words, average WPM, streak, top app), raw-vs-final inspector and multi-select delete; Polished / Casual / Notes / Verbatim styles, filler-word removal, spoken "new line" / "new paragraph", "Spell as" / "Misheard as" vocabulary, and a second-`Esc` confirmation before discarding long dictations. Meeting segments can be deleted (restorable edits overlay) and exported as an AI agent prompt. Audio/video files can be imported as meetings (Meetings › Import Audio/Video…), and finalized meetings get an on-device title and summary when Apple Intelligence is enabled.
 - **Zero-dependency, offline-first design** — No SwiftPM dependencies, no embedded downloader, no telemetry, and no local HTTP server. Model assets are verified file-by-file (byte size + SHA-256) against [`Support/ModelManifest.json`](Support/ModelManifest.json) before loading.
 
-## Requirements
+## Developer Guide
 
-- **Hardware:** Apple Silicon Mac (`arm64`)
-- **OS:** macOS 26 or later (verified on macOS 27.0.1)
-- **Toolchain:** Swift 6.2+ (Xcode or Apple Command Line Tools; verified with Swift 6.4 / CLT 27.0 SDK)
-
-## Quick Start
-
-### 1. Build and run headless tests (Tier 0)
+### Build and run headless tests (Tier 0)
 
 ```sh
 # Verify zero third-party package dependencies
@@ -48,41 +150,22 @@ swift test --parallel
 > swift test --parallel -Xswiftc -plugin-path -Xswiftc /Library/Developer/CommandLineTools/usr/lib/swift/host/plugins/testing
 > ```
 
-### 2. Provision model weights (optional, ~720 MB)
+### Run from a checkout
 
-Model weights are not committed to Git and the app never downloads them. To fetch and SHA-256-verify the pinned Core ML exports into `~/Library/Application Support/LocalVoice/Models`:
+`swift run BellaVox` builds and launches the app without packaging it. Debug builds accept candidate models without `LV_ALLOW_CANDIDATE_ASSETS`.
 
-```sh
-Scripts/provision-models.sh --i-am-approved
-```
-
-Verify the provisioned weights with `lvtool`:
+### Verify models and the app bundle
 
 ```sh
+# Check provisioned model files against the manifest (size + SHA-256)
 LV_ALLOW_CANDIDATE_ASSETS=1 swift run -c release lvtool assets verify
-```
 
-### 3. Assemble, sign, and launch the app
-
-```sh
-# Assemble build/BellaVox.app (pass a keychain signing identity to preserve macOS TCC grants across rebuilds,
-# or --adhoc for a one-off local build)
-Scripts/make-app.sh release --adhoc
-
-# Verify linkage (only /System/Library and /usr/lib) and no-network gates
+# Check linkage (only /System/Library and /usr/lib) and no-network gates
 Scripts/check-linkage.sh build/BellaVox.app
 Scripts/check-no-network.sh build/BellaVox.app
 ```
 
-Because the pinned model manifest entries currently carry `approvalStatus: "candidate"`, launch a release build with `LV_ALLOW_CANDIDATE_ASSETS=1` to load them:
-
-```sh
-LV_ALLOW_CANDIDATE_ASSETS=1 open build/BellaVox.app
-```
-
-> Ad-hoc builds can have different signing requirements, so macOS may ask again for permissions when you use a feature that needs them. See the [replacement guide](docs/brand.md#compatibility-and-replacement) before replacing an installed copy.
-
-### 4. Search meetings and history, or expose them to an MCP client
+### Search meetings and history, or expose them to an MCP client
 
 `lvtool search` runs a stemmed, typo-tolerant, BM25-ranked search over meeting titles, notes, chapters, transcript segments and dictation history. `lvtool mcp` serves the same data read-only to an MCP client over **stdin/stdout only** (no sockets, no HTTP):
 
@@ -90,9 +173,10 @@ LV_ALLOW_CANDIDATE_ASSETS=1 open build/BellaVox.app
 swift run lvtool search "kubernetes migration" --since 7d --limit 10
 swift run lvtool search budget --meeting <meeting-uuid> --json
 # lvtool also ships inside the app bundle:
-/Applications/BellaVox.app/Contents/MacOS/lvtool search budget
-# MCP client config: { "command": "/Applications/BellaVox.app/Contents/MacOS/lvtool", "args": ["mcp"] }
+~/Applications/BellaVox.app/Contents/MacOS/lvtool search budget
 ```
+
+For an MCP client, set `command` to the absolute path of `lvtool` inside your installed app and `args` to `["mcp"]`. For example, `/Users/<you>/Applications/BellaVox.app/Contents/MacOS/lvtool`. MCP clients usually do not expand `~`.
 
 Tools: `list_meetings`, `search_transcripts`, `get_transcript`, `get_meeting_notes`, `get_chapters`; resources: `localvoice-meeting://<meeting_id>` (Markdown). Notes and chapters come from the meeting header (`meeting.json`), the same fields the app shows. Both commands read `~/Library/Application Support/LocalVoice` (override with `--root <dir>` or `LV_DATA_DIR`) and never write to it.
 
@@ -126,7 +210,7 @@ BellaVox is structured as a single SwiftPM package ([`Package.swift`](Package.sw
 
 ## Documentation
 
-- [Brand artwork, generation and upgrade compatibility](docs/brand.md)
+- [Brand artwork, asset generation and compatibility notes](docs/brand.md)
 - [Product scope and architecture](docs/architecture.md)
 - [Implementation plan & verification status](docs/implementation-plan.md)
 - [Test plan](docs/test-plan.md) and [test fixtures](Fixtures/FIXTURES.md)
