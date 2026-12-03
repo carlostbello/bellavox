@@ -7,6 +7,10 @@ import SwiftUI
 struct SettingsView: View {
     @Bindable var model: AppModel
     @ViewState private var confirmPurge = false
+    /// Audio retention being chosen with the stepper; a shorter window is applied only after
+    /// confirmation, anything else immediately.
+    @ViewState private var audioRetentionDraft: Int?
+    @ViewState private var confirmAudioRetention = false
 
     var body: some View {
         Form {
@@ -155,6 +159,37 @@ struct SettingsView: View {
                 Text("With calendar access, meetings are named after the current event and list its attendees. Calendar data stays on this Mac.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                Toggle(isOn: $model.settings.showCalendarReminders) {
+                    Text("Calendar meeting reminders")
+                    Text(model.calendarAccess == .granted
+                         ? "Shows a capsule shortly before a calendar meeting with a call link starts, with Join & Record, Record and Dismiss. Nothing records until you click."
+                         : "Works only after you allow Calendar access above; BellaVox never asks for it on its own. Nothing records until you click.")
+                }
+                Toggle(isOn: $model.settings.liveRollingTranscription) {
+                    Text("Live rolling transcription")
+                    Text("Transcribes meetings on this Mac while they record, so the Meetings window, Copy Transcript and AI agents (MCP or lvtool) can read a provisional draft before you stop. The final transcript with speaker labels still replaces it after Stop. Turn off to transcribe only after the meeting ends.")
+                }
+                Toggle(isOn: $model.settings.autoExportMarkdown) {
+                    Text("Automatically export Markdown")
+                    Text("After each meeting is finalized (and after notes or edits change), BellaVox writes or updates one Markdown file per meeting in the folder below. Off by default.")
+                }
+                LabeledContent {
+                    Button("Choose Folder\u{2026}") { model.chooseAutoExportFolder() }
+                } label: {
+                    Text("Export folder")
+                    Text(autoExportFolderDisplay)
+                        .truncationMode(.middle)
+                        .lineLimit(1)
+                        .help(model.settings.autoExportFolderPath ?? "")
+                }
+                if model.settings.autoExportMarkdown && (model.settings.autoExportFolderPath ?? "").isEmpty {
+                    Text("Choose a folder to start exporting.")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                }
+                Text("Exported files are ordinary files outside BellaVox: retention never deletes them, so they survive after a meeting expires or is deleted here. Remove them yourself if you no longer need them.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
 
             Section("Pasting") {
@@ -165,6 +200,22 @@ struct SettingsView: View {
                 Stepper(Self.retentionLabel("Keep dictation history", days: model.settings.historyRetentionDays), value: $model.settings.historyRetentionDays, in: 0...365)
                 Stepper(Self.retentionLabel("Keep meetings", days: model.settings.meetingRetentionDays), value: $model.settings.meetingRetentionDays, in: 0...3650)
                 Text("Step down to 0 to keep forever. Dictation audio is never stored; only the text is kept.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Stepper(Self.audioRetentionLabel(days: audioRetentionValue), value: audioRetentionBinding, in: 0...3650)
+                if let pending = audioRetentionDraft, pending != model.settings.meetingAudioRetentionDays {
+                    HStack {
+                        Text("Shorter than now: audio older than \(pending) day\(pending == 1 ? "" : "s") will be deleted.")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                        Spacer()
+                        Button("Cancel") { audioRetentionDraft = nil }
+                            .controlSize(.small)
+                        Button("Apply\u{2026}") { confirmAudioRetention = true }
+                            .controlSize(.small)
+                    }
+                }
+                Text("Meeting audio can expire sooner than its transcript. After that, segments can't be played back and the meeting can't be reprocessed; transcripts, edits, notes and chapters stay. 0 keeps audio as long as the meeting.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -250,11 +301,67 @@ struct SettingsView: View {
         .onChange(of: model.settings) { _, _ in model.persistSettings() }
         .onChange(of: model.dictionary) { _, _ in model.persistDictionary() }
         .onDisappear { model.cancelRecordingCopyShortcut() }
+        .alert("Delete older meeting audio?", isPresented: $confirmAudioRetention) {
+            Button("Delete Older Audio", role: .destructive) {
+                if let pending = audioRetentionDraft { model.updateAudioRetentionDays(pending) }
+                audioRetentionDraft = nil
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Meeting audio older than \(audioRetentionDraft ?? 0) day\(audioRetentionDraft == 1 ? "" : "s") will be deleted from this Mac, now and from then on. Expired audio can't be replayed or reprocessed. Transcripts, edits, notes and chapters are kept. This cannot be undone.")
+        }
         .confirmationDialog("Delete all dictation history?", isPresented: $confirmPurge) {
             Button("Delete All", role: .destructive) { Task { await model.deleteAllHistory() } }
         } message: {
             Text("This cannot be undone.")
         }
+    }
+
+    /// The audio retention shown by the stepper: a pending (unconfirmed) shorter value, or the
+    /// saved one.
+    private var audioRetentionValue: Int {
+        audioRetentionDraft ?? model.settings.meetingAudioRetentionDays
+    }
+
+    /// Lengthening or disabling applies at once; shortening the effective window is held until
+    /// the user confirms it.
+    private var audioRetentionBinding: Binding<Int> {
+        Binding(
+            get: { audioRetentionValue },
+            set: { newValue in
+                let saved = model.settings.meetingAudioRetentionDays
+                if Self.shortensAudioRetention(from: saved, to: newValue, meetingDays: model.settings.meetingRetentionDays) {
+                    audioRetentionDraft = newValue
+                } else {
+                    audioRetentionDraft = nil
+                    model.updateAudioRetentionDays(newValue)
+                }
+            }
+        )
+    }
+
+    /// Days audio is actually kept (nil = forever): the audio window capped by meeting retention.
+    static func effectiveAudioDays(_ audioDays: Int, meetingDays: Int) -> Int? {
+        let meeting = meetingDays > 0 ? meetingDays : nil
+        guard audioDays > 0 else { return meeting }
+        return min(audioDays, meeting ?? audioDays)
+    }
+
+    /// True when `new` keeps audio for less time than `old` (e.g. 0 with meetings kept forever → 30).
+    static func shortensAudioRetention(from old: Int, to new: Int, meetingDays: Int) -> Bool {
+        guard let newDays = effectiveAudioDays(new, meetingDays: meetingDays) else { return false }
+        guard let oldDays = effectiveAudioDays(old, meetingDays: meetingDays) else { return true }
+        return newDays < oldDays
+    }
+
+    /// "Keep meeting audio: Same as meetings" for 0, otherwise "Keep meeting audio for 30 days".
+    static func audioRetentionLabel(days: Int) -> String {
+        days <= 0 ? "Keep meeting audio: Same as meetings" : "Keep meeting audio for \(days) day\(days == 1 ? "" : "s")"
+    }
+
+    private var autoExportFolderDisplay: String {
+        guard let path = model.settings.autoExportFolderPath, !path.isEmpty else { return "No folder chosen" }
+        return (path as NSString).abbreviatingWithTildeInPath
     }
 
     /// "Keep meetings: Forever" for 0, otherwise "Keep meetings for 90 days".

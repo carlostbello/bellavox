@@ -83,7 +83,12 @@ struct MeetingsView: View {
                 Text(header.title).lineLimit(1)
                 HStack(spacing: 6) {
                     Text(header.createdAt.formatted(date: .abbreviated, time: .shortened))
-                    if header.endedAt == nil { Text("· recording or interrupted") }
+                    if model.isRecordingMeeting(header.id) {
+                        Text("· recording").foregroundStyle(.red)
+                    } else if header.endedAt == nil {
+                        Text("· interrupted")
+                            .help("BellaVox quit while this meeting was recording. The audio captured until then is kept; Finalize transcribes it.")
+                    }
                     if model.finalizeStates[header.id]?.running == true { Text("· finalizing") }
                 }
                 .font(.caption)
@@ -287,7 +292,12 @@ struct MeetingEditorView: View {
                 .frame(height: min(detailsHeight, max(96, proxy.size.height * 0.35)))
                 if detailsHeight > 1 { Divider() }
                 if let document {
-                    if document.hasTranscript {
+                    if document.isLiveDraft && document.hasAnyTranscript {
+                        // Provisional and read-only: speaker labels and editing unlock after the
+                        // final transcript exists (edits anchor to finalized segments only).
+                        transcript(document)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    } else if document.hasTranscript {
                         HSplitView {
                             transcript(document)
                                 .frame(minWidth: 300, maxHeight: .infinity)
@@ -364,17 +374,22 @@ struct MeetingEditorView: View {
             }
             .fixedSize()
             .accessibilityLabel("Copy Agent Prompt")
-            .help("Copy the transcript wrapped in a summarize / decisions / action-items prompt for an AI assistant. Nothing is sent anywhere.")
-            .disabled(document?.hasTranscript != true)
+            .help("Copy a short prompt that points your AI assistant at this meeting through BellaVox's local MCP server or lvtool (works while recording, too). The transcript itself is not copied and nothing is sent anywhere.")
+            .disabled(document == nil)
             Menu("Export") {
                 Button("Copy Transcript") { copyTranscript() }
+                    .disabled(document?.hasAnyTranscript != true)
+                Button("Copy Full Transcript Prompt") { copyFullTranscriptPrompt() }
+                    .disabled(document?.hasAnyTranscript != true)
+                    .help("Copy the whole transcript wrapped in a summarize / decisions / action-items prompt.")
                 Divider()
                 ForEach(TranscriptExportFormat.allCases) { format in
                     Button(format.displayName) { export(format) }
+                        .disabled(document?.hasTranscript != true)
                 }
             }
             .fixedSize()
-            .disabled(document?.hasTranscript != true)
+            .disabled(document?.hasAnyTranscript != true)
             Menu {
                 Button("Rename Meeting…") {
                     if let header = document?.header { onRename(header) }
@@ -403,6 +418,12 @@ struct MeetingEditorView: View {
             }
             if let error = finalizeState?.errorMessage {
                 Banner(symbol: "exclamationmark.triangle", text: error)
+            }
+            if let document, document.isLiveDraft {
+                Banner(symbol: "waveform", text: liveDraftText(document))
+                if let error = document.rollingError {
+                    Banner(symbol: "exclamationmark.triangle", text: error)
+                }
             }
             if let document, !document.saturatedSources.isEmpty {
                 let names = document.saturatedSources.map(MeetingDocumentModel.sourceBadge).joined(separator: " and ")
@@ -469,6 +490,16 @@ struct MeetingEditorView: View {
                                 }
                             }
                             .frame(maxWidth: .infinity, alignment: .leading)
+                            Button {
+                                copySection(chapter)
+                            } label: {
+                                Image(systemName: "doc.on.doc")
+                            }
+                            .buttonStyle(.borderless)
+                            .foregroundStyle(.secondary)
+                            .help("Copy this chapter's transcript as Markdown.")
+                            .accessibilityLabel("Copy section \(chapter.title)")
+                            .disabled(document?.hasAnyTranscript != true)
                         }
                     }
                 }
@@ -482,61 +513,139 @@ struct MeetingEditorView: View {
     private var emptyState: some View {
         VStack(alignment: .leading, spacing: 8) {
             Text("Not finalized yet").font(.headline)
-            Text(isCurrentlyRecording
-                 ? "This meeting is still recording."
-                 : "Finalize transcribes each track and labels speakers. It runs on this Mac and leaves the recording untouched.")
+            Text(emptyStateDetail)
                 .foregroundStyle(.secondary)
         }
         .padding()
     }
 
+    private var emptyStateDetail: String {
+        guard isCurrentlyRecording else {
+            return "Finalize transcribes each track and labels speakers. It runs on this Mac and leaves the recording untouched."
+        }
+        if model.settings.liveRollingTranscription {
+            return "This meeting is still recording. A provisional live transcript appears here as people speak; the final transcript with speaker labels is made after Stop."
+        }
+        return "This meeting is still recording."
+    }
+
+    /// "Live draft (provisional) · covered through 00:12:04 — …".
+    private func liveDraftText(_ document: MeetingDocumentModel) -> String {
+        let covered = document.coveredSeconds.map { " · covered through \(TranscriptExporter.clock($0))" } ?? ""
+        if isCurrentlyRecording || document.isRecordingActive {
+            return "Live draft (provisional)\(covered) — speaker labels and editing unlock after Stop."
+        }
+        if finalizeState?.running == true {
+            return "Live draft (provisional)\(covered). The final transcript with speaker labels replaces it when finalizing finishes."
+        }
+        if document.header.endedAt == nil {
+            return "Draft from an interrupted recording (provisional)\(covered). Finalize to transcribe the full recording with speaker labels and unlock editing."
+        }
+        return "Live draft (provisional)\(covered). Finalize to transcribe the full recording with speaker labels and unlock editing."
+    }
+
     // MARK: Transcript
 
     private func transcript(_ document: MeetingDocumentModel) -> some View {
-        List(document.rows) { row in
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(spacing: 8) {
-                    speakerMenu(row, document: document)
-                    Text(row.sourceBadge)
-                        .font(.caption2.weight(.semibold))
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(Capsule().fill(row.source == .microphone ? Color.blue.opacity(0.15) : Color.purple.opacity(0.15)))
-                    Text(TranscriptExporter.clock(row.start))
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                    Button {
-                        player.toggle(segmentID: row.id, url: document.trackURLs[row.source], start: row.start, end: row.end)
-                    } label: {
-                        Image(systemName: player.playingSegmentID == row.id ? "stop.fill" : "play.fill")
-                    }
-                    .buttonStyle(.borderless)
-                    .disabled(document.trackURLs[row.source] == nil)
-                    .accessibilityLabel(player.playingSegmentID == row.id ? "Stop" : "Play segment")
-                    if row.isTextEdited {
-                        Text("edited").font(.caption2).foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    Button {
-                        deleteSegment(row)
-                    } label: {
-                        Image(systemName: "trash")
-                    }
-                    .buttonStyle(.borderless)
-                    .foregroundStyle(.secondary)
-                    .help("Delete this segment from the transcript. The recording is not changed; Restore All brings it back.")
-                    .accessibilityLabel("Delete segment")
+        let live = document.isLiveDraft
+        let rows = document.rows
+        return ScrollViewReader { proxy in
+            List(rows) { row in
+                if live {
+                    liveRow(row, document: document)
+                } else {
+                    editableRow(row, document: document)
                 }
-                TextField("Text", text: draftBinding(row), axis: .vertical)
-                    .textFieldStyle(.plain)
-                    .focused($focusedRow, equals: row.id)
-                    .onSubmit { commitText(row.id) }
             }
-            .padding(.vertical, 4)
-            .contextMenu {
-                Button("Copy Text") { Task { await model.copy(text: drafts[row.id] ?? row.text) } }
-                Button("Delete Segment", role: .destructive) { deleteSegment(row) }
+            .onChange(of: rows.last?.id) { _, last in
+                // Follow the newest settled speech while the draft grows.
+                guard live, let last else { return }
+                withAnimation(.easeOut(duration: 0.2)) { proxy.scrollTo(last, anchor: .bottom) }
             }
+            .onAppear {
+                guard live, let last = rows.last?.id else { return }
+                proxy.scrollTo(last, anchor: .bottom)
+            }
+        }
+    }
+
+    /// Read-only provisional row: selectable text, no speaker reassignment or delete.
+    private func liveRow(_ row: MeetingRow, document: MeetingDocumentModel) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 8) {
+                Text(row.speakerLabel).font(.callout.weight(.semibold))
+                sourceBadge(row)
+                Text(TranscriptExporter.clock(row.start))
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                if !isCurrentlyRecording {
+                    playButton(row, document: document)
+                }
+                Spacer()
+            }
+            Text(row.text)
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(.vertical, 4)
+        .id(row.id)
+        .contextMenu {
+            Button("Copy Text") { Task { await model.copy(text: row.text) } }
+        }
+    }
+
+    private func sourceBadge(_ row: MeetingRow) -> some View {
+        Text(row.sourceBadge)
+            .font(.caption2.weight(.semibold))
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(Capsule().fill(row.source == .microphone ? Color.blue.opacity(0.15) : Color.purple.opacity(0.15)))
+    }
+
+    private func playButton(_ row: MeetingRow, document: MeetingDocumentModel) -> some View {
+        Button {
+            player.toggle(segmentID: row.id, url: document.trackURLs[row.source], start: row.start, end: row.end)
+        } label: {
+            Image(systemName: player.playingSegmentID == row.id ? "stop.fill" : "play.fill")
+        }
+        .buttonStyle(.borderless)
+        .disabled(document.trackURLs[row.source] == nil)
+        .accessibilityLabel(player.playingSegmentID == row.id ? "Stop" : "Play segment")
+    }
+
+    private func editableRow(_ row: MeetingRow, document: MeetingDocumentModel) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 8) {
+                speakerMenu(row, document: document)
+                sourceBadge(row)
+                Text(TranscriptExporter.clock(row.start))
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                playButton(row, document: document)
+                if row.isTextEdited {
+                    Text("edited").font(.caption2).foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button {
+                    deleteSegment(row)
+                } label: {
+                    Image(systemName: "trash")
+                }
+                .buttonStyle(.borderless)
+                .foregroundStyle(.secondary)
+                .help("Delete this segment from the transcript. The recording is not changed; Restore All brings it back.")
+                .accessibilityLabel("Delete segment")
+            }
+            TextField("Text", text: draftBinding(row), axis: .vertical)
+                .textFieldStyle(.plain)
+                .focused($focusedRow, equals: row.id)
+                .onSubmit { commitText(row.id) }
+        }
+        .padding(.vertical, 4)
+        .contextMenu {
+            Button("Copy Text") { Task { await model.copy(text: drafts[row.id] ?? row.text) } }
+            Button("Delete Segment", role: .destructive) { deleteSegment(row) }
         }
     }
 
@@ -676,16 +785,41 @@ struct MeetingEditorView: View {
         message = "Segment deleted. Use Restore All to bring it back."
     }
 
+    /// Pointer prompt (meeting id, MCP/CLI access, security line); works live and final.
     private func copyAgentPrompt() {
-        guard let document, document.hasTranscript else { return }
-        Task { await model.copy(text: TranscriptExporter.agentPrompt(document)) }
-        message = "Agent prompt copied. Paste it into your AI assistant."
+        guard document != nil else { return }
+        Task {
+            if await model.copyMeetingAgentPrompt(meetingID) {
+                message = "Agent prompt copied. Paste it into your AI assistant; it reads the transcript through BellaVox's local tools."
+            }
+        }
     }
 
     private func copyTranscript() {
-        guard let document, document.hasTranscript else { return }
-        Task { await model.copy(text: TranscriptExporter.plainText(document)) }
-        message = "Transcript copied."
+        guard let document, document.hasAnyTranscript else { return }
+        let live = document.isLiveDraft
+        Task {
+            if await model.copyMeetingTranscript(meetingID) {
+                message = live ? "Live draft copied (provisional)." : "Transcript copied."
+            }
+        }
+    }
+
+    private func copyFullTranscriptPrompt() {
+        guard let document, document.hasAnyTranscript else { return }
+        Task {
+            if await model.copyMeetingFullTranscriptPrompt(meetingID) {
+                message = "Full transcript prompt copied. Paste it into your AI assistant."
+            }
+        }
+    }
+
+    private func copySection(_ chapter: MeetingChapter) {
+        Task {
+            if await model.copyMeetingSection(meetingID, chapter: chapter) {
+                message = "Copied \u{201C}\(chapter.title)\u{201D}."
+            }
+        }
     }
 
     private func export(_ format: TranscriptExportFormat) {

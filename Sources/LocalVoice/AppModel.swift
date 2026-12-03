@@ -131,8 +131,30 @@ final class AppModel {
     var readyTranscripts: Set<MeetingID> = []
     /// A meeting the Meetings window should select when it next appears.
     var meetingsSelectionRequest: MeetingID?
+    /// Meetings with a provisional live (rolling) transcript draft but no finalized transcript
+    /// yet (enables the capsule's Copy Transcript while recording or finalizing).
+    var draftTranscripts: Set<MeetingID> = []
     /// Audio/video files being imported as meetings.
     var importingMeetingFiles = 0
+    /// Live rolling transcription of the current recording (nil when off or idle).
+    @ObservationIgnored private(set) var rollingTranscriber: RollingTranscriber?
+    /// The meeting `rollingTranscriber` follows; updates for any other meeting are ignored.
+    @ObservationIgnored private var rollingMeetingID: MeetingID?
+    @ObservationIgnored private var liveRollingRevision = -1
+    /// Settled live transcript coverage (seconds of meeting audio) for the capsule.
+    var liveRollingCoveredSeconds: Double = 0
+    var liveRollingSegmentCount: Int = 0
+    /// Content-free live transcription status ("paused: speech model unavailable"…).
+    var liveRollingError: String?
+    /// Opt-in Markdown auto-export, serialized and debounced per meeting.
+    @ObservationIgnored private var autoExportTasks: [MeetingID: Task<Void, Never>] = [:]
+    @ObservationIgnored private var recoveryStarted = false
+    /// Calendar reminder poll (only while enabled *and* Calendar access is already granted).
+    @ObservationIgnored private var reminderPoll: Task<Void, Never>?
+    /// The calendar event the visible reminder capsule refers to.
+    @ObservationIgnored private var activeReminder: MeetingCalendarContext?
+    /// Event occurrences already reminded about or dismissed (one reminder per occurrence).
+    @ObservationIgnored private var dismissedReminderIDs: Set<String> = []
     /// Index over dictation history (BM25, stemmed, typo-tolerant); rebuilt when history reloads.
     @ObservationIgnored private(set) var historyIndex = TranscriptSearchIndex(documents: [])
     /// The detected call the visible offer refers to, with its matched calendar event.
@@ -232,6 +254,9 @@ final class AppModel {
                 startPermissionPolling()
             }
             prewarmIfReady()
+            // After the first model status check: finish meetings a crash or power loss
+            // interrupted, one at a time, so launch stays bounded and dictation stays responsive.
+            Task { await self.recoverInterruptedMeetings() }
         }
     }
 
@@ -396,6 +421,7 @@ final class AppModel {
         accessibilityPermission = services.permissions.accessibility()
         calendarAccess = services.calendarMonitor.access()
         reconcileInputShortcuts()
+        updateCalendarReminderMonitoring()
     }
 
     /// Everything the setup assistant shows: permissions, model verification and on-device
@@ -423,6 +449,7 @@ final class AppModel {
         defer { requestingCalendarAccess = false }
         calendarAccess = await services.calendarMonitor.requestAccess()
         calendarAccessRequestUnresolved = calendarAccess == .notDetermined
+        updateCalendarReminderMonitoring()
     }
 
     func openSystemSettings(_ pane: PrivacyPane) {
@@ -815,6 +842,7 @@ final class AppModel {
         settingsLoaded = true
         applyOverlayPrivacy()
         updateCallMonitoring()
+        updateCalendarReminderMonitoring()
         reconcileInputShortcuts()
         await services.applySettings(settings)
         await refreshCleanupAvailability()
@@ -825,6 +853,7 @@ final class AppModel {
         guard settingsLoaded else { return }
         applyOverlayPrivacy()
         updateCallMonitoring()
+        updateCalendarReminderMonitoring()
         reconcileInputShortcuts()
         let snapshot = settings
         let store = services.settingsStore
@@ -985,6 +1014,54 @@ final class AppModel {
         if settings.meetingRetentionDays > 0 {
             try? await services.meetingStore.purge(olderThan: now.addingTimeInterval(-Double(settings.meetingRetentionDays) * 86_400))
         }
+        await runAudioRetention(now: now)
+    }
+
+    /// Separate, shorter retention for raw meeting audio: tracks of finalized meetings older than
+    /// `meetingAudioRetentionDays` are removed; transcripts, edits and notes stay. 0 = disabled
+    /// (audio lives as long as its meeting).
+    private func runAudioRetention(now: Date = Date()) async {
+        let days = settings.meetingAudioRetentionDays
+        guard days > 0 else { return }
+        let cutoff = now.addingTimeInterval(-Double(days) * 86_400)
+        do {
+            try await services.meetingStore.purgeAudioTracks(olderThan: cutoff)
+        } catch {
+            LVLog.storage.error("meeting audio retention failed")
+        }
+        meetingsRevision += 1
+        meetingSearchIndex = nil
+    }
+
+    /// Applies a new audio retention window. Settings asks for confirmation before calling this
+    /// with a shorter window; expired audio is removed right away.
+    func updateAudioRetentionDays(_ days: Int) {
+        let clamped = min(max(0, days), 3_650)
+        guard settings.meetingAudioRetentionDays != clamped else { return }
+        settings.meetingAudioRetentionDays = clamped
+        persistSettings()
+        guard clamped > 0 else { return }
+        Task { await self.runAudioRetention() }
+    }
+
+    /// Picks the folder that opt-in Markdown auto-export writes to (explicit user action).
+    func chooseAutoExportFolder() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.canCreateDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.prompt = "Choose"
+        panel.message = "Choose the folder where BellaVox saves a Markdown copy of each finalized meeting."
+        let fileManager = FileManager.default
+        if let current = settings.autoExportFolderPath, !current.isEmpty, fileManager.fileExists(atPath: current) {
+            panel.directoryURL = URL(fileURLWithPath: current, isDirectory: true)
+        } else {
+            panel.directoryURL = fileManager.urls(for: .documentDirectory, in: .userDomainMask).first
+        }
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        settings.autoExportFolderPath = url.path
+        persistSettings()
     }
 
     // MARK: - Meetings
@@ -1026,9 +1103,12 @@ final class AppModel {
         }
         do {
             systemAudioSilenceSeen = false
-            try await services.meetingSession.start(title: resolvedTitle, calendar: calendar)
+            let id = try await services.meetingSession.start(title: resolvedTitle, calendar: calendar)
             lastMeetingMessage = nil
             meetingsRevision += 1
+            if settings.liveRollingTranscription {
+                await startRollingTranscription(id)
+            }
             return true
         } catch {
             lastMeetingMessage = "The meeting could not start (\(String(describing: type(of: error))))."
@@ -1045,6 +1125,9 @@ final class AppModel {
         // Captured before `stop()`, whose `.idle` state resets the flag.
         let callEnded = callEndedWhileRecording
         let silenceSeen = systemAudioSilenceSeen
+        // Live transcription first: cancels any in-flight rolling ASR unit, so Stop is never
+        // blocked by it (finalize re-transcribes the full tracks anyway).
+        await stopRollingTranscription()
         let summary: MeetingRecordingSummary
         do {
             summary = try await services.meetingSession.stop()
@@ -1132,6 +1215,8 @@ final class AppModel {
                 meetingStartedAt = Date()
                 meetingElapsed = 0
             }
+            // A visible calendar reminder is answered by any recording start.
+            activeReminder = nil
             capsule?.showRecording()
             startMeetingPoll()
             if active.isEmpty, sourceLossHandled != id {
@@ -1152,8 +1237,94 @@ final class AppModel {
             meetingFromCallOffer = false
             recordingCallAppID = nil
             if capsule?.state.mode == .recording { capsule?.hide() }
+            // Normally already stopped by `stopMeeting`; covers any other way a session ends.
+            if let following = rollingMeetingID {
+                Task {
+                    guard self.rollingMeetingID == following, self.activeMeetingID != following else { return }
+                    await self.stopRollingTranscription()
+                }
+            }
         }
         updateCallMonitoring()
+    }
+
+    // MARK: - Live rolling transcription
+
+    /// The meeting being recorded or stopped, if any.
+    var activeMeetingID: MeetingID? {
+        switch meetingState {
+        case .recording(let id, _, _), .stopping(let id): return id
+        case .idle: return nil
+        }
+    }
+
+    /// True while `id` is the meeting being recorded (or stopped) in this app.
+    func isRecordingMeeting(_ id: MeetingID) -> Bool {
+        activeMeetingID == id
+    }
+
+    /// Starts following the new recording with a `RollingTranscriber`. Failures stay inside the
+    /// transcriber (content-free status on the draft); capture is never affected.
+    private func startRollingTranscription(_ id: MeetingID) async {
+        await stopRollingTranscription()
+        guard let header = try? await services.meetingStore.loadDocument(id).header else {
+            LVLog.meetings.error("live transcription not started: meeting header unreadable")
+            return
+        }
+        // The recording may have stopped while the header was read.
+        guard await services.meetingSession.currentMeeting == id else { return }
+        let transcriber = services.makeRollingTranscriber(calendar: header.calendar) { [weak self] update in
+            Task { @MainActor in self?.handleRollingUpdate(update) }
+        }
+        rollingTranscriber = transcriber
+        rollingMeetingID = id
+        liveRollingRevision = -1
+        liveRollingCoveredSeconds = 0
+        liveRollingSegmentCount = 0
+        liveRollingError = nil
+        await transcriber.start(meetingID: id, origin: header.origin, sources: header.sources)
+    }
+
+    /// Stops live transcription at once (an in-flight unit is cancelled) and clears its UI state.
+    private func stopRollingTranscription() async {
+        let transcriber = rollingTranscriber
+        rollingTranscriber = nil
+        rollingMeetingID = nil
+        liveRollingRevision = -1
+        liveRollingCoveredSeconds = 0
+        liveRollingSegmentCount = 0
+        liveRollingError = nil
+        if let transcriber { await transcriber.stop() }
+    }
+
+    private func handleRollingUpdate(_ update: RollingTranscriber.Update) {
+        let id = update.meetingID
+        guard id == rollingMeetingID, rollingTranscriber != nil else { return }
+        // Updates hop to the main actor in separate tasks; never let an older one win.
+        guard update.transcript.revision >= liveRollingRevision else { return }
+        liveRollingRevision = update.transcript.revision
+        liveRollingCoveredSeconds = update.transcript.coveredSeconds
+        liveRollingSegmentCount = update.transcript.segments.count
+        liveRollingError = update.transcript.errorMessage
+        if !update.transcript.segments.isEmpty { draftTranscripts.insert(id) }
+        // An open editor reloads the draft; the list itself does not change.
+        meetingRevisions[id, default: 0] += 1
+        meetingSearchIndex = nil
+        if update.provisionalNotes != nil || update.chapters != nil {
+            let session = services.meetingSession
+            let notes = update.provisionalNotes
+            let chapters = update.chapters
+            Task {
+                // The session owns the header while recording; it rejects a stopped meeting.
+                guard await session.currentMeeting == id else { return }
+                do {
+                    try await session.updateIntelligence(notes: notes, chapters: chapters)
+                    self.meetingChanged(id)
+                } catch {
+                    LVLog.meetings.info("live meeting intelligence not saved")
+                }
+            }
+        }
     }
 
     func toggleMeetingMute() async {
@@ -1193,6 +1364,8 @@ final class AppModel {
             // State may have changed during the calendar lookup.
             guard !meetingLifecycleBusy, settings.offerToRecordCalls, pendingCallOffer == nil else { return }
             pendingCallOffer = (detection, calendar)
+            // A call offer replaces a visible calendar reminder.
+            activeReminder = nil
             let event = calendar.map {
                 let line = Self.eventLine($0)
                 return detection.kind == .genericBrowser ? "Calendar: \(line)" : line
@@ -1256,25 +1429,208 @@ final class AppModel {
         capsule?.hide()
     }
 
-    // MARK: - Meeting transcript actions
+    // MARK: - Calendar reminders
 
-    func refreshTranscriptReadiness(_ id: MeetingID) async {
-        guard finalizeStates[id]?.running != true else { return }
-        if let document = try? await loadDocument(id), document.hasTranscript {
-            readyTranscripts.insert(id)
+    /// Reminder window around an event's start: from 2 min before to 1 min after.
+    static let reminderLeadSeconds: TimeInterval = 120
+    static let reminderLateSeconds: TimeInterval = 60
+
+    /// Polls every 30 s only while reminders are on *and* Calendar access was already granted
+    /// (from Setup or Settings). Never asks for Calendar access and never records on its own.
+    private func updateCalendarReminderMonitoring() {
+        let wanted = settingsLoaded && settings.showCalendarReminders && calendarAccess == .granted
+        if wanted {
+            guard reminderPoll == nil else { return }
+            reminderPoll = Task { [weak self] in
+                while !Task.isCancelled {
+                    guard let self else { return }
+                    await self.checkCalendarReminders()
+                    try? await Task.sleep(for: .seconds(30))
+                }
+            }
+        } else {
+            reminderPoll?.cancel()
+            reminderPoll = nil
+            if case .reminder = capsule?.state.mode { capsule?.hide() }
+            activeReminder = nil
         }
     }
 
+    /// Stable key per event occurrence (recurring events share an identifier).
+    static func reminderKey(_ context: MeetingCalendarContext) -> String {
+        "\(context.eventIdentifier)@\(Int(context.start.timeIntervalSince1970))"
+    }
+
+    /// True while nothing else owns the capsule and no meeting is starting, recording or stopping.
+    private var canShowReminder: Bool {
+        !meetingLifecycleBusy && pendingCallOffer == nil && (capsule?.state.mode ?? .hidden) == .hidden
+    }
+
+    private func checkCalendarReminders() async {
+        guard settings.showCalendarReminders, calendarAccess == .granted, canShowReminder else { return }
+        // Read-only status check; never a permission request.
+        guard services.calendarMonitor.access() == .granted else { return }
+        let now = Date()
+        calendarSuppression.prune(now: now)
+        let upcoming = await services.calendarMonitor.upcomingMeetings(now: now, horizon: 5 * 60)
+        // State may have changed during the calendar read.
+        guard settings.showCalendarReminders, calendarAccess == .granted, canShowReminder else { return }
+        let candidate = upcoming.first { event in
+            let untilStart = event.start.timeIntervalSince(now)
+            return event.joinURL != nil
+                && untilStart >= -Self.reminderLateSeconds
+                && untilStart <= Self.reminderLeadSeconds
+                && !calendarSuppression.isSuppressed(event, now: now)
+                && !dismissedReminderIDs.contains(Self.reminderKey(event))
+        }
+        guard let candidate else { return }
+        // One reminder per occurrence, even if it times out unanswered.
+        dismissedReminderIDs.insert(Self.reminderKey(candidate))
+        activeReminder = candidate
+        capsule?.showReminder(candidate)
+    }
+
+    /// "Join & Record" (opens the meeting link first) or "Record". Explicit user action only.
+    func startMeetingFromReminder(joinFirst: Bool) async {
+        var reminder = activeReminder
+        if reminder == nil, case .reminder(let shown) = capsule?.state.mode { reminder = shown }
+        guard let reminder else { capsule?.hide(); return }
+        activeReminder = nil
+        dismissedReminderIDs.insert(Self.reminderKey(reminder))
+        if joinFirst, let url = reminder.joinURL, Self.isOpenableJoinURL(url) {
+            NSWorkspace.shared.open(url)
+        }
+        let started = await startMeeting(title: reminder.title, calendar: reminder)
+        if !started, case .reminder = capsule?.state.mode { capsule?.hide() }
+    }
+
+    func dismissCalendarReminder() {
+        if let reminder = activeReminder { dismissedReminderIDs.insert(Self.reminderKey(reminder)) }
+        activeReminder = nil
+        if case .reminder = capsule?.state.mode { capsule?.hide() }
+    }
+
+    /// Call links only (the schemes `CallLinkParser` recognizes), never local files or scripts.
+    static func isOpenableJoinURL(_ url: URL) -> Bool {
+        ["https", "http", "zoommtg", "zoomus", "msteams", "facetime"].contains(url.scheme?.lowercased() ?? "")
+    }
+
+    // MARK: - Launch recovery
+
+    /// Finishes meetings interrupted while recording (crash, `kill -9`, power loss): each one gets
+    /// its end time stamped from its longest track (`MeetingRecovery`, at most 2 automatic
+    /// attempts per meeting), then is finalized when the speech model is ready. Strictly one at a
+    /// time, each finalize awaited before the next, so launch stays bounded and dictation keeps
+    /// priority on the scheduler. Meetings locked by an active recording are never touched.
+    func recoverInterruptedMeetings() async {
+        guard !recoveryStarted else { return }
+        refreshModelStatus()
+        guard asrStatus == .ready else { return }
+        recoveryStarted = true
+        let store = services.meetingStore
+        let recovery = services.meetingRecovery
+        let recoverable = await recovery.recoverableMeetings(in: store, excluding: activeMeetingID)
+        guard !recoverable.isEmpty else { return }
+        LVLog.meetings.info("recovery: interrupted meetings=\(recoverable.count, privacy: .public)")
+        for header in recoverable {
+            guard !isRecordingMeeting(header.id), finalizeTasks[header.id] == nil else { continue }
+            refreshModelStatus()
+            guard asrStatus == .ready else { break }
+            let prepared: MeetingHeader
+            do {
+                prepared = try await recovery.prepareForFinalize(header, in: store)
+            } catch {
+                LVLog.meetings.error("recovery: meeting could not be prepared")
+                continue
+            }
+            meetingChanged(prepared.id)
+            finalize(prepared.id)
+            await finalizeTasks[prepared.id]?.value
+        }
+    }
+
+    // MARK: - Meeting transcript actions
+
+    func refreshTranscriptReadiness(_ id: MeetingID) async {
+        guard let document = try? await loadDocument(id) else { return }
+        if document.hasLiveTranscript { draftTranscripts.insert(id) }
+        guard finalizeStates[id]?.running != true else { return }
+        if document.hasTranscript {
+            readyTranscripts.insert(id)
+            draftTranscripts.remove(id)
+        }
+    }
+
+    /// Plain transcript: the finalized, edited transcript, or the settled live draft while the
+    /// meeting records or finalizes.
     func copyMeetingTranscript(_ id: MeetingID) async -> Bool {
-        guard let document = try? await loadDocument(id), document.hasTranscript else { return false }
+        guard let document = try? await loadDocument(id), document.hasAnyTranscript else { return false }
         await copy(text: TranscriptExporter.plainText(document))
         return true
     }
 
+    /// Short pointer prompt (meeting id, MCP calls with a cursor, exact `lvtool` path, security
+    /// line) instead of the transcript itself. Valid while recording, finalizing and after.
     func copyMeetingAgentPrompt(_ id: MeetingID) async -> Bool {
-        guard let document = try? await loadDocument(id), document.hasTranscript else { return false }
+        guard let document = try? await loadDocument(id) else { return false }
+        let inProgress = isRecordingMeeting(id) || document.isRecordingActive
+        // Coverage only while live: it sets the "transcribed through" status and the `--from`
+        // catch-up example, which would point past the end of a finished meeting.
+        let prompt = TranscriptExporter.pointerAgentPrompt(
+            header: document.header,
+            lvtoolPath: services.lvtoolPath,
+            inProgress: inProgress,
+            coveredSeconds: inProgress ? document.coveredSeconds : nil
+        )
+        await copy(text: prompt)
+        return true
+    }
+
+    /// The whole transcript inline in a summarize / decisions / action-items prompt.
+    func copyMeetingFullTranscriptPrompt(_ id: MeetingID) async -> Bool {
+        guard let document = try? await loadDocument(id), document.hasAnyTranscript else { return false }
         await copy(text: TranscriptExporter.agentPrompt(document))
         return true
+    }
+
+    /// One chapter's transcript as Markdown.
+    func copyMeetingSection(_ id: MeetingID, chapter: MeetingChapter) async -> Bool {
+        guard let document = try? await loadDocument(id), document.hasAnyTranscript else { return false }
+        await copy(text: TranscriptExporter.sectionMarkdown(document, chapter: chapter))
+        return true
+    }
+
+    // MARK: - Automatic Markdown export (opt-in)
+
+    /// Writes (or updates) the meeting's Markdown file in the user's chosen folder when automatic
+    /// export is on. Finalized transcripts only (never a live draft). Runs serialized per meeting,
+    /// debounced by `delay`, with the file write off the main actor; failures are logged without
+    /// content and never block the UI. Exported files live outside BellaVox's retention.
+    func autoExportMeetingIfEnabled(_ id: MeetingID, delay: Duration = .milliseconds(500)) {
+        guard settings.autoExportMarkdown,
+              let path = settings.autoExportFolderPath?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !path.isEmpty else { return }
+        let previous = autoExportTasks[id]
+        previous?.cancel()
+        let directory = URL(fileURLWithPath: path, isDirectory: true)
+        autoExportTasks[id] = Task {
+            // A write already running finishes first, so two never race on the same file.
+            await previous?.value
+            try? await Task.sleep(for: delay)
+            guard !Task.isCancelled else { return }
+            // Settings may have changed during the debounce.
+            guard self.settings.autoExportMarkdown, self.settings.autoExportFolderPath == path else { return }
+            guard let document = try? await self.loadDocument(id), document.hasTranscript else { return }
+            let written = await Task.detached(priority: .utility) { () -> Bool in
+                do {
+                    try MarkdownAutoExporter.export(document, toDirectory: directory)
+                    return true
+                } catch {
+                    return false
+                }
+            }.value
+            if !written { LVLog.storage.error("meeting markdown auto-export failed") }
+        }
     }
 
     func listMeetings() async -> [MeetingHeader] {
@@ -1302,6 +1658,8 @@ final class AppModel {
             // Deleted or corrected text must not survive in generated notes or chapters.
             await invalidateMeetingIntelligence(id, shown: updated.header)
         }
+        // Debounced: a burst of edits rewrites the exported file once.
+        autoExportMeetingIfEnabled(id, delay: .seconds(2))
         return updated
     }
 
@@ -1356,9 +1714,12 @@ final class AppModel {
                     Task { @MainActor in self.finalizeStates[id]?.progress = progress }
                 })
                 self.finalizeStates[id] = nil
+                self.readyTranscripts.insert(id)
+                self.draftTranscripts.remove(id)
                 // A new transcript: anything generated from the previous one is stale.
                 self.intelligenceGeneration[id, default: 0] += 1
                 self.refreshMeetingIntelligence(id, trigger: .finalized)
+                self.autoExportMeetingIfEnabled(id)
             } catch is CancellationError {
                 self.finalizeStates[id] = FinalizeUIState(job: job, progress: nil, running: false, errorMessage: "Cancelled. The recording and any previous transcript are unchanged.")
             } catch {
@@ -1463,6 +1824,7 @@ final class AppModel {
             do {
                 try await store.updateHeader(header)
                 self.meetingChanged(id)
+                self.autoExportMeetingIfEnabled(id)
             } catch {
                 LVLog.storage.error("meeting notes save failed")
             }
@@ -1501,6 +1863,9 @@ final class AppModel {
         editors[id] = nil
         finalizeStates[id] = nil
         readyTranscripts.remove(id)
+        draftTranscripts.remove(id)
+        autoExportTasks[id]?.cancel()
+        autoExportTasks[id] = nil
         meetingRevisions[id] = nil
         if case .finished(let shown, _, _, _, _) = capsule?.state.mode, shown == id { capsule?.hide() }
         meetingsRevision += 1

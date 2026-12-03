@@ -69,6 +69,8 @@ final class AppServices {
     let notesGenerator: MeetingNotesGenerator
     /// Post-finalize chapter titles with Apple Intelligence (same toggle as notes).
     let chapterJudge: any MeetingTopicJudging
+    /// Launch recovery for meetings interrupted while recording (crash, power loss).
+    let meetingRecovery = MeetingRecovery()
 
     init() {
         var paths = AppPaths.default
@@ -204,6 +206,44 @@ final class AppServices {
     /// actor because hashing ~700 MB takes a while.
     nonisolated static func importModel(from folder: URL, kind: ModelKind, store: ModelAssetStore) async throws {
         try ModelImporter.importFolder(folder, component: kind, into: store)
+    }
+
+    /// Live rolling transcription for one recording: tails the meeting's tracks through the
+    /// store, runs bounded `.meeting`-priority ASR units on the shared scheduler (dictation
+    /// preempts), and reports each publish through `onUpdate` (called off the main actor).
+    /// Provisional titles and live chapters use Apple Intelligence only when the user enabled it
+    /// (the generator and judge check the toggle per call); a fallback title is never stored
+    /// live, because the meeting is already named after its calendar event.
+    func makeRollingTranscriber(calendar: MeetingCalendarContext? = nil, onUpdate: @escaping @Sendable (RollingTranscriber.Update) -> Void) -> RollingTranscriber {
+        let generator = notesGenerator
+        let provisionalNotes: @Sendable ([MeetingTranscriptLine]) async -> MeetingNotes? = { lines in
+            if case .generated(let notes) = await generator.provisionalNotes(from: lines, calendar: calendar) {
+                return notes
+            }
+            return nil
+        }
+        return RollingTranscriber(
+            store: meetingStore,
+            scheduler: scheduler,
+            asrModel: Self.descriptor(.asr, manifest),
+            notesGenerator: provisionalNotes,
+            chapterJudge: chapterJudge,
+            onUpdate: onUpdate
+        )
+    }
+
+    /// The `lvtool` binary agents are pointed at: `BellaVox.app/Contents/MacOS/lvtool` in the app
+    /// bundle, or the sibling `lvtool` next to the executable when run from a build directory
+    /// (`swift run`).
+    var lvtoolPath: String {
+        let fileManager = FileManager.default
+        let bundled = Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/lvtool")
+        if fileManager.isExecutableFile(atPath: bundled.path) { return bundled.path }
+        if let executable = Bundle.main.executableURL {
+            let sibling = executable.deletingLastPathComponent().appendingPathComponent("lvtool")
+            if fileManager.isExecutableFile(atPath: sibling.path) { return sibling.path }
+        }
+        return bundled.path
     }
 
     static func descriptor(_ kind: ModelKind, _ manifest: ModelManifest?) -> ModelDescriptor? {

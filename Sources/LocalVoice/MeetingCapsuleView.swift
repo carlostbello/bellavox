@@ -13,6 +13,9 @@ final class MeetingCapsuleState {
         /// A call app started using the microphone: offer to record it. `event` describes the
         /// matched calendar event, when there is one.
         case offer(app: String, event: String?)
+        /// A calendar meeting with a call link starts soon (Calendar already granted). Nothing
+        /// records until the user clicks Join & Record or Record.
+        case reminder(MeetingCalendarContext)
         /// A meeting is recording (or stopping).
         case recording
         /// The meeting just ended; quick open/copy actions until dismissed. `callEnded` is true
@@ -27,9 +30,10 @@ final class MeetingCapsuleState {
 }
 
 /// Floating, non-activating meeting pill (`OverlayPanel`): recording dot, live `MM:SS` and level
-/// bars; hover or click expands it to Mute Mic / Stop / Open in BellaVox. Also hosts the
-/// "Call detected" offer and the finished card (Open / Copy Transcript / Copy Agent Prompt once a
-/// transcript exists). Hidden from screen sharing while the overlay privacy setting is on.
+/// bars; hover or click expands it to Mute Mic / Stop / Open in BellaVox plus the live copy
+/// actions. Also hosts the "Call detected" offer, the calendar reminder and the finished card
+/// (Open / Copy Agent Prompt / Copy Transcript). Hidden from screen sharing while the overlay
+/// privacy setting is on.
 @MainActor
 final class MeetingCapsuleController {
     let state = MeetingCapsuleState()
@@ -60,6 +64,15 @@ final class MeetingCapsuleController {
         present()
         // An unanswered offer goes away on its own.
         scheduleDismiss(after: .seconds(45))
+    }
+
+    /// Calendar reminder; goes away on its own after 90 s (never under the pointer).
+    func showReminder(_ context: MeetingCalendarContext) {
+        dismissTask?.cancel()
+        state.mode = .reminder(context)
+        state.expanded = true
+        present()
+        scheduleDismiss(after: .seconds(90))
     }
 
     func showFinished(_ id: MeetingID, title: String, duration: TimeInterval, callEnded: Bool, warning: String? = nil) {
@@ -182,6 +195,8 @@ struct MeetingCapsuleView: View {
             recording
         case .offer(let app, let event):
             offer(app, event: event)
+        case .reminder(let context):
+            reminder(context)
         case .finished(let id, let title, let duration, let callEnded, let warning):
             finished(id, title: title, duration: duration, callEnded: callEnded, warning: warning)
         }
@@ -242,8 +257,9 @@ struct MeetingCapsuleView: View {
                 if model.callEndedWhileRecording {
                     Text("The call seems to have ended.").font(.caption).foregroundStyle(.secondary)
                 }
-                // Only live controls while recording; transcript actions appear on the finished
-                // card once finalize has produced a transcript.
+                if model.settings.liveRollingTranscription {
+                    liveTranscriptStatus
+                }
                 HStack(spacing: 6) {
                     Button {
                         Task { await model.toggleMeetingMute() }
@@ -258,8 +274,114 @@ struct MeetingCapsuleView: View {
                     .disabled(model.isMeetingStopping)
                     Button("Open in BellaVox") { model.openMeetings(selecting: meetingID) }
                 }
+                // The pointer prompt works from the first second; the transcript once the live
+                // draft has settled speech.
+                HStack(spacing: 6) {
+                    Button {
+                        guard let id = meetingID else { return }
+                        Task {
+                            if await model.copyMeetingAgentPrompt(id) { controller.flash("Copied agent prompt") }
+                        }
+                    } label: {
+                        Label("Copy Agent Prompt", systemImage: "sparkles")
+                    }
+                    .help("Copy a short prompt that points your AI assistant at this meeting through BellaVox's local MCP server or lvtool. The transcript itself is not copied.")
+                    Button {
+                        guard let id = meetingID else { return }
+                        Task {
+                            if await model.copyMeetingTranscript(id) {
+                                controller.flash("Copied transcript so far")
+                            } else {
+                                controller.flash("No transcript yet")
+                            }
+                        }
+                    } label: {
+                        Label("Copy Transcript", systemImage: "doc.on.doc")
+                    }
+                }
+                if let flash = state.flash {
+                    Text(flash).font(.caption).foregroundStyle(.secondary)
+                }
             }
         }
+    }
+
+    /// "Live transcript · 01:12" (settled coverage), or the content-free paused/catching-up
+    /// status in amber.
+    @ViewBuilder private var liveTranscriptStatus: some View {
+        if let error = model.liveRollingError {
+            Label(error, systemImage: "exclamationmark.triangle.fill")
+                .font(.caption)
+                .foregroundStyle(.orange)
+                .frame(width: 320, alignment: .leading)
+                .fixedSize(horizontal: false, vertical: true)
+        } else if model.rollingTranscriber != nil {
+            Label(
+                model.liveRollingCoveredSeconds > 0
+                    ? "Live transcript · \(ElapsedFormat.string(model.liveRollingCoveredSeconds))"
+                    : "Live transcript · listening…",
+                systemImage: "text.bubble"
+            )
+            .font(.caption.monospacedDigit())
+            .foregroundStyle(.secondary)
+        }
+    }
+
+    // MARK: Reminder
+
+    private func reminder(_ context: MeetingCalendarContext) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Image(systemName: "calendar").foregroundStyle(.red).accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(context.title.isEmpty ? "Calendar meeting" : context.title)
+                        .font(.system(size: 13, weight: .semibold))
+                        .lineLimit(1)
+                        .frame(maxWidth: 320, alignment: .leading)
+                    TimelineView(.periodic(from: .now, by: 15)) { timeline in
+                        Text(Self.relativeStart(context.start, now: timeline.date))
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+                .contentShape(Rectangle())
+                .overlay { PanelDragRegion(onDragEnded: { controller.capsuleDragEnded() }) }
+                Spacer(minLength: 8)
+                Button { model.dismissCalendarReminder() } label: { Image(systemName: "xmark") }
+                    .buttonStyle(.borderless)
+                    .accessibilityLabel("Dismiss")
+            }
+            HStack(spacing: 6) {
+                if context.joinURL != nil {
+                    Button {
+                        Task { await model.startMeetingFromReminder(joinFirst: true) }
+                    } label: {
+                        Label("Join & Record", systemImage: "video")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.red)
+                    .disabled(model.meetingLifecycleBusy)
+                }
+                Button {
+                    Task { await model.startMeetingFromReminder(joinFirst: false) }
+                } label: {
+                    Label("Record", systemImage: "record.circle")
+                }
+                .disabled(model.meetingLifecycleBusy)
+                Button("Dismiss") { model.dismissCalendarReminder() }
+            }
+        }
+    }
+
+    /// "Starts in 2 min", "Starting now", "Started 1 min ago".
+    static func relativeStart(_ start: Date, now: Date) -> String {
+        let delta = start.timeIntervalSince(now)
+        if delta > 30 {
+            let minutes = max(1, Int((delta / 60).rounded(.up)))
+            return "Starts in \(minutes) min"
+        }
+        if delta >= -30 { return "Starting now" }
+        let minutes = max(1, Int((-delta / 60).rounded()))
+        return "Started \(minutes) min ago"
     }
 
     // MARK: Offer
@@ -299,6 +421,8 @@ struct MeetingCapsuleView: View {
     private func finished(_ id: MeetingID, title: String, duration: TimeInterval, callEnded: Bool, warning: String?) -> some View {
         let finalize = model.finalizeStates[id]
         let transcriptReady = finalize == nil && model.readyTranscripts.contains(id)
+        // A live draft can be copied while finalize runs; the final one replaces it after.
+        let canCopyTranscript = transcriptReady || model.draftTranscripts.contains(id)
         return VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
                 Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
@@ -339,15 +463,19 @@ struct MeetingCapsuleView: View {
                     model.openMeetings(selecting: id)
                     controller.hide()
                 }
-                if transcriptReady {
+                // The pointer prompt is valid right away, even while finalizing.
+                Button("Copy Agent Prompt") {
+                    Task {
+                        if await model.copyMeetingAgentPrompt(id) { controller.flash("Copied agent prompt") }
+                    }
+                }
+                .help("Copy a short prompt that points your AI assistant at this meeting through BellaVox's local MCP server or lvtool. The transcript itself is not copied.")
+                if canCopyTranscript {
                     Button("Copy Transcript") {
                         Task {
-                            if await model.copyMeetingTranscript(id) { controller.flash("Copied transcript") }
-                        }
-                    }
-                    Button("Copy Agent Prompt") {
-                        Task {
-                            if await model.copyMeetingAgentPrompt(id) { controller.flash("Copied agent prompt") }
+                            if await model.copyMeetingTranscript(id) {
+                                controller.flash(transcriptReady ? "Copied transcript" : "Copied live draft")
+                            }
                         }
                     }
                 }
