@@ -74,6 +74,25 @@ struct Trial: Sendable, CustomStringConvertible {
 /// the remote side (like a laptop without headphones); system audio carries two remote talkers.
 enum SyntheticMeeting {
     static func tracks(seconds: Double, seed: UInt64) -> (microphone: [Float], system: [Float]) {
+        // `LV_REPRO_AUDIO=<dir>` with `mic.s16` / `system.s16` (16 kHz mono Int16, generated
+        // locally with macOS text-to-speech from made-up text): realistic speech, still non-private.
+        if let dir = ReproEnvironment.env["LV_REPRO_AUDIO"], !dir.isEmpty {
+            let n = Int(seconds * CanonicalAudio.sampleRate)
+            func load(_ name: String) -> [Float] {
+                let data = (try? Data(contentsOf: URL(fileURLWithPath: dir).appendingPathComponent(name))) ?? Data()
+                var out = [Float](repeating: 0, count: n)
+                data.withUnsafeBytes { raw in
+                    let values = raw.bindMemory(to: Int16.self)
+                    for i in 0..<min(n, values.count) { out[i] = Float(Int16(littleEndian: values[i])) / 32768 }
+                }
+                return out
+            }
+            var mic = load("mic.s16")
+            let system = load("system.s16")
+            let delay = Int(0.04 * CanonicalAudio.sampleRate)
+            for i in delay..<n { mic[i] += 0.12 * system[i - delay] }
+            return (mic, system)
+        }
         let remote = SyntheticSpeech.conversation([.mid, .high], seconds: seconds, seed: seed)
         var local = SyntheticSpeech.conversation([.low], seconds: seconds, seed: seed &+ 101).mix
         // Delayed, attenuated bleed of the far end (echo the finalizer and rolling both handle).
