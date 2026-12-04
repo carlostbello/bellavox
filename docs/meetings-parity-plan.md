@@ -113,12 +113,14 @@ Every transcript response from `MCPServer.get_transcript` and `lvtool meetings s
 - **`covered_seconds`**: `Double?` (rolling settled coverage when live; track/segment duration when final)
 - **`generation`**:
   - Live rolling: `"rolling-\(rolling.sessionID.uuidString)"`
-  - Final derived: `"final-\(derived.runID.uuidString)"`
+  - Final derived: `"final-\(derived.runID.uuidString)-<content fingerprint>"` (FNV-1a over the served rows: ids, times, speaker labels, sources and text after edits, so user edits change it and an unchanged transcript keeps it)
   - Empty: `"empty"`
 - **`revision`**: `Int` (`rolling.revision` while live; `0` for immutable final run)
 - **Opaque `cursor` token**: `v1:<generation>:<revision>:<endMs>:<ordinal>` (base64url-encoded JSON or compact delimited token, validated strictly on input).
-  - **Normal delta read:** When `cursor.generation == current.generation` and `!(current.lastRewriteRevision > cursor.revision && (current.lastRewriteFromSeconds ?? 0) <= cursor.endSeconds)`, only segments strictly after `(endMs, ordinal)` are returned. Zero repeated boundary turns!
-  - **Tail revision during live call:** If delayed echo suppression rewrote a segment at or before `cursor.endSeconds`, the response sets `cursor_reset: true`, `cursor_reset_reason: "rolling_revised"`, returns segments starting from `lastRewriteFromSeconds`, and issues a fresh `next_cursor`.
+  - **Every reset is a full replay:** the requested range and filters from their start, paged normally. The client discards everything it got from earlier reads of that request and rebuilds, so nothing before a rewrite point can be dropped.
+  - **Normal delta read:** When `cursor.generation == current.generation` and no rewrite published after `cursor.revision` starts at or before `cursor.endSeconds`, only segments strictly after `(endMs, ordinal)` are returned. Zero repeated boundary turns!
+  - **Tail revision during live call:** The draft keeps every rewrite (`rewriteHistory`, bounded; `rewriteHistoryBaseRevision` marks what was pruned). If *any* rewrite after the cursor's revision starts at or before `cursor.endSeconds`, the response sets `cursor_reset: true`, `cursor_reset_reason: "rolling_revised"`, replays the requested range, and issues a fresh `next_cursor`. A later rewrite further along the timeline can't hide an earlier one. If the history doesn't cover the cursor's revision (older drafts, pruned entries), any newer rewrite resets.
+  - **User edits to a final transcript (`final-A-x` → `final-A-y`):** sets `cursor_reset: true`, `cursor_reset_reason: "edited"`, full replay.
   - **Finalization transition (`rolling` → `final`):** `cursor.generation` starts with `"rolling-"` while current starts with `"final-"`: sets `cursor_reset: true`, `cursor_reset_reason: "finalized"`, returns finalized segments from the requested range, and issues a fresh `next_cursor`.
   - **Reprocess transition (`final-A` → `final-B`):** sets `cursor_reset: true`, `cursor_reset_reason: "reprocessed"`, returns reprocessed segments and fresh `next_cursor`.
 - **`max_chars` pagination:** Default `20_000` (configurable, min 500, max 200,000). Segments are emitted whole until the next segment would exceed `max_chars` (always emitting at least 1 segment if available), setting `has_more: true` and `next_cursor` pointing to the last returned segment.

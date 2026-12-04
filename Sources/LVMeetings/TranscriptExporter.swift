@@ -220,7 +220,7 @@ public enum TranscriptExporter {
             "",
             "Preferred: the BellaVox MCP server (read-only).",
             "- get_transcript with {\"meeting_id\": \"\(id)\", \"include_in_progress\": true} for the transcript so far.",
-            "- get_transcript with {\"meeting_id\": \"\(id)\", \"cursor\": \"\(cursorValue)\"} to read only speech added since your last read. If the response says cursor_reset: true, replace what you had with the returned segments.",
+            "- get_transcript with {\"meeting_id\": \"\(id)\", \"cursor\": \"\(cursorValue)\"} to read only speech added since your last read. If the response says cursor_reset: true, discard everything you got from earlier reads and rebuild from the returned segments: they replay the transcript from the start (keep reading with next_cursor while has_more is true).",
             "- get_meeting_notes and get_chapters with {\"meeting_id\": \"\(id)\"} for notes and chapters.",
             "",
             "CLI fallback:",

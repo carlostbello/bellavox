@@ -277,6 +277,17 @@ public enum MeetingTranscriptState: String, Sendable, Codable, Equatable {
 }
 
 /// Durable rolling transcript draft published atomically while a meeting is recording.
+/// One published rewrite of a rolling draft: at `revision`, segments from `fromSeconds` on were
+/// changed or removed.
+public struct RollingRewrite: Sendable, Codable, Equatable {
+    public let revision: Int
+    public let fromSeconds: Double
+    public init(revision: Int, fromSeconds: Double) {
+        self.revision = revision
+        self.fromSeconds = fromSeconds
+    }
+}
+
 /// Superseded by `DerivedTranscript` once `MeetingFinalizer` publishes the final run.
 public struct RollingTranscript: Sendable, Codable, Equatable {
     public static let schemaVersion = 1
@@ -296,6 +307,13 @@ public struct RollingTranscript: Sendable, Codable, Equatable {
     public var lastRewriteRevision: Int
     /// Earliest timestamp (seconds) affected by the last rewrite, if any.
     public var lastRewriteFromSeconds: Double?
+    /// Every rewrite published after `rewriteHistoryBaseRevision`, oldest first (bounded), so a
+    /// reader holding an older revision can tell whether *any* later rewrite touched what it
+    /// already read, not only the latest one. Nil in drafts written before this field existed:
+    /// readers then treat any rewrite newer than their revision as affecting them.
+    public var rewriteHistory: [RollingRewrite]?
+    /// Rewrites at or before this revision may have been pruned from `rewriteHistory`.
+    public var rewriteHistoryBaseRevision: Int?
     /// True when backlog shedding or transient ASR errors skipped any live audio window.
     public var isIncomplete: Bool
     /// Non-fatal rolling status or error message (content-free, safe for UI/MCP).
@@ -311,6 +329,8 @@ public struct RollingTranscript: Sendable, Codable, Equatable {
         segments: [TranscriptSegment] = [],
         lastRewriteRevision: Int = 0,
         lastRewriteFromSeconds: Double? = nil,
+        rewriteHistory: [RollingRewrite]? = nil,
+        rewriteHistoryBaseRevision: Int? = nil,
         isIncomplete: Bool = false,
         errorMessage: String? = nil
     ) {
@@ -323,6 +343,8 @@ public struct RollingTranscript: Sendable, Codable, Equatable {
         self.segments = segments
         self.lastRewriteRevision = lastRewriteRevision
         self.lastRewriteFromSeconds = lastRewriteFromSeconds
+        self.rewriteHistory = rewriteHistory
+        self.rewriteHistoryBaseRevision = rewriteHistoryBaseRevision
         self.isIncomplete = isIncomplete
         self.errorMessage = errorMessage
     }

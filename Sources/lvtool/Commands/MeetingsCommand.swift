@@ -39,8 +39,8 @@ enum MeetingsCommand {
                --final-only keeps finalized meetings only (no live or interrupted drafts).
     show       Markdown by default. A meeting that is still recording serves its provisional
                live draft. Every read prints a next_cursor: pass it back with --cursor to get only
-               newer speech; a cursor reset (e.g. after the meeting is finalized) means replace
-               what you have. --max-chars (500-200000, default 20000 with --cursor) pages whole
+               newer speech; a cursor reset (finalized, edited, revised draft) replays the
+               requested range from its start: discard what you had and rebuild from it. --max-chars (500-200000, default 20000 with --cursor) pages whole
                segments. --chapter N (1-based, see `chapters`) cannot be combined with
                --from / --to / --cursor.
     search     meetings only unless --include-history.
@@ -477,8 +477,7 @@ enum MeetingsCommand {
         lines += ["", "---", ""]
         if slice.cursorReset {
             let reason = slice.cursorResetReason ?? "reset"
-            let from = slice.appliedStartSeconds.map { " from \(MCPServer.timestamp($0))" } ?? ""
-            lines.append("cursor reset (\(reason)): the transcript changed since that cursor; replace what you have\(from) with the segments above.")
+            lines.append("cursor reset (\(reason)): the transcript changed since that cursor. The segments above replay the requested range from its start: discard what you had from earlier reads and rebuild from them\(slice.hasMore ? " (more pages follow)" : "").")
         }
         if slice.hasMore {
             let remaining = slice.totalMatching - slice.segments.count
@@ -504,7 +503,7 @@ enum MeetingsCommand {
             let covered = m.coveredSeconds.map { " through \(MCPServer.timestamp($0))" } ?? ""
             printError("note: provisional draft\(covered); it may change before the final transcript")
         }
-        if let reason = slice.cursorResetReason { printError("note: cursor reset (\(reason)); replace what you have") }
+        if let reason = slice.cursorResetReason { printError("note: cursor reset (\(reason)); this output replays the requested range from its start: discard what you had and rebuild") }
         if slice.hasMore { printError("note: more segments match; continue with --cursor \(slice.nextCursor)") }
     }
 

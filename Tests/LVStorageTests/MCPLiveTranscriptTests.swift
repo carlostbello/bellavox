@@ -25,11 +25,12 @@ struct MCPLiveTranscriptTests {
     static let s5 = seg("microphone-240000", 15, 18, "Sounds good.")
 
     static func live(_ segments: [MeetingRecord.Segment], session: UUID = sessionA, revision: Int, covered: Double = 20,
-                     rewriteRevision: Int = 0, rewriteFrom: Double? = nil, inProgress: Bool = true, error: String? = nil) -> MeetingRecord {
+                     rewriteRevision: Int = 0, rewriteFrom: Double? = nil, history: [RollingRewrite]? = nil, inProgress: Bool = true, error: String? = nil) -> MeetingRecord {
         MeetingRecord(id: liveID, title: "Live standup", createdAt: F.date("2026-12-01T15:00:00Z"), segments: segments,
                       transcriptState: inProgress ? nil : .interrupted, inProgress: inProgress, coveredSeconds: covered,
                       generation: MeetingRecord.rollingGeneration(session), revision: revision,
-                      lastRewriteRevision: rewriteRevision, lastRewriteFromSeconds: rewriteFrom, rollingError: error)
+                      lastRewriteRevision: rewriteRevision, lastRewriteFromSeconds: rewriteFrom,
+                      rewriteHistory: history, rewriteHistoryBaseRevision: history == nil ? nil : 0, rollingError: error)
     }
 
     static func final(_ segments: [MeetingRecord.Segment], run: UUID = runA) -> MeetingRecord {
@@ -249,18 +250,25 @@ struct MCPLiveTranscriptTests {
         let r = try await transcript(revised, ["cursor": cursor])
         #expect(r["cursor_reset"] == true)
         #expect(r["cursor_reset_reason"] == "rolling_revised")
-        #expect(ids(r) == [Self.s3.id, Self.s4.id])
+        // Full replay of the requested range (everything here), not only from the rewrite point.
+        #expect(ids(r) == [Self.s1.id, Self.s3.id, Self.s4.id])
         // The fresh cursor continues normally (no repeated reset for the same rewrite).
         let next = try #require(r["next_cursor"])
         let steady = try await transcript(Self.live([Self.s1, Self.s3, Self.s4, Self.s5], revision: 5, rewriteRevision: 4, rewriteFrom: 4), ["cursor": next])
         #expect(steady["cursor_reset"] == false)
         #expect(ids(steady) == [Self.s5.id])
 
-        // A rewrite entirely after the cursor is just new speech.
-        let afterCursor = Self.live([Self.s1, Self.s2, Self.s3, Self.s5], revision: 4, rewriteRevision: 4, rewriteFrom: 13)
+        // A rewrite entirely after the cursor is just new speech, when the draft's rewrite
+        // history proves no other rewrite touched what the reader has.
+        let afterCursor = Self.live([Self.s1, Self.s2, Self.s3, Self.s5], revision: 4, rewriteRevision: 4, rewriteFrom: 13,
+                                    history: [RollingRewrite(revision: 4, fromSeconds: 13)])
         let plain = try await transcript(afterCursor, ["cursor": cursor])
         #expect(plain["cursor_reset"] == false)
         #expect(ids(plain) == [Self.s5.id])
+        // Without that history (a draft from an older build) safety can't be proven: reset.
+        let unproven = try await transcript(Self.live([Self.s1, Self.s2, Self.s3, Self.s5], revision: 4, rewriteRevision: 4, rewriteFrom: 13), ["cursor": cursor])
+        #expect(unproven["cursor_reset"] == true)
+        #expect(ids(unproven) == [Self.s1.id, Self.s2.id, Self.s3.id, Self.s5.id])
     }
 
     @Test func generationChangesResetCursor() async throws {
@@ -389,8 +397,10 @@ struct TranscriptSliceHelperTests {
         let reset = try MCPServer.sliceTranscript(meeting: revised, start: nil, end: nil, speaker: nil, cursor: plain.nextCursor, maxChars: 20_000)
         #expect(reset.cursorReset)
         #expect(reset.cursorResetReason == "rolling_revised")
-        #expect(reset.appliedStartSeconds == 6)
-        #expect(reset.segments.map(\.id) == [L.s3.id])
+        // A reset replays the requested range from its start (here: everything), never only the
+        // part after the rewrite point.
+        #expect(reset.appliedStartSeconds == nil)
+        #expect(reset.segments.map(\.id) == [L.s1.id, L.s3.id])
 
         // An empty first read with a range leaves the cursor at the range start, not before it.
         let empty = L.live([], revision: 0)

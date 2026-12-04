@@ -320,6 +320,10 @@ enum RollingFixtures {
         #expect(second.revision > first.revision)
         #expect(second.lastRewriteRevision == second.revision)
         #expect(second.lastRewriteFromSeconds == 0)
+        // Every published rewrite is kept for readers holding older revisions.
+        #expect(first.rewriteHistory == [])
+        #expect(second.rewriteHistory == [RollingRewrite(revision: second.revision, fromSeconds: 0)])
+        #expect(second.rewriteHistoryBaseRevision == 0)
     }
 
     @Test func disabledEchoSuppressionPublishesMicImmediately() async throws {

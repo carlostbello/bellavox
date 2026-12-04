@@ -186,6 +186,10 @@ public actor RollingTranscriber {
     private var pendingRewriteFrom: Double?
     private var lastRewriteRevision = 0
     private var lastRewriteFromSeconds: Double?
+    /// Published rewrites (bounded; see `RollingTranscript.rewriteHistory`).
+    private var rewriteHistory: [RollingRewrite] = []
+    private var rewriteHistoryBase = 0
+    static let rewriteHistoryLimit = 256
     private var coveredOverall: Double = 0
     private var publishedCoverage: [CaptureSourceID: Double] = [:]
     private var lastPublishAt: ContinuousClock.Instant?
@@ -263,6 +267,8 @@ public actor RollingTranscriber {
         pendingRewriteFrom = nil
         lastRewriteRevision = 0
         lastRewriteFromSeconds = nil
+        rewriteHistory = []
+        rewriteHistoryBase = 0
         coveredOverall = 0
         publishedCoverage = [:]
         lastPublishAt = nil
@@ -733,6 +739,8 @@ public actor RollingTranscriber {
             segments: SegmentBuilder.merge(published),
             lastRewriteRevision: lastRewriteRevision,
             lastRewriteFromSeconds: lastRewriteFromSeconds,
+            rewriteHistory: rewriteHistory,
+            rewriteHistoryBaseRevision: rewriteHistoryBase,
             isIncomplete: isIncomplete,
             errorMessage: errorMessage
         )
@@ -754,6 +762,18 @@ public actor RollingTranscriber {
         let nextRevision = revision + 1
         let nextRewriteRevision = pendingRewriteFrom != nil ? nextRevision : lastRewriteRevision
         let nextRewriteFrom = pendingRewriteFrom ?? lastRewriteFromSeconds
+        // Every rewrite is kept (not only the latest), so a reader that missed several can't
+        // have an earlier one hidden by a later one further along the timeline.
+        var nextHistory = rewriteHistory
+        var nextHistoryBase = rewriteHistoryBase
+        if let from = pendingRewriteFrom {
+            nextHistory.append(RollingRewrite(revision: nextRevision, fromSeconds: from))
+            if nextHistory.count > Self.rewriteHistoryLimit {
+                let pruned = nextHistory.prefix(nextHistory.count - Self.rewriteHistoryLimit)
+                nextHistoryBase = max(nextHistoryBase, pruned.map(\.revision).max() ?? nextHistoryBase)
+                nextHistory.removeFirst(pruned.count)
+            }
+        }
         let next = RollingTranscript(
             sessionID: sessionID,
             revision: nextRevision,
@@ -764,6 +784,8 @@ public actor RollingTranscriber {
             segments: SegmentBuilder.merge(published),
             lastRewriteRevision: nextRewriteRevision,
             lastRewriteFromSeconds: nextRewriteFrom,
+            rewriteHistory: nextHistory,
+            rewriteHistoryBaseRevision: nextHistoryBase,
             isIncomplete: isIncomplete,
             errorMessage: errorMessage
         )
@@ -779,6 +801,8 @@ public actor RollingTranscriber {
         if pendingRewriteFrom != nil {
             lastRewriteRevision = nextRewriteRevision
             lastRewriteFromSeconds = nextRewriteFrom
+            rewriteHistory = nextHistory
+            rewriteHistoryBase = nextHistoryBase
             pendingRewriteFrom = nil
         }
         latestTranscript = next

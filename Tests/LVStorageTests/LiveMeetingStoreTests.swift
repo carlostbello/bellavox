@@ -220,7 +220,8 @@ struct LiveMeetingStoreTests {
         let record = MeetingRecord(document: doc, segments: [.init(id: "microphone-0", start: 0, end: 1, speaker: "Speaker 1", source: "microphone", text: "final")])
         #expect(record.transcriptState == .final)
         #expect(!record.isProvisional)
-        #expect(record.generation == MeetingRecord.finalGeneration(final.runID))
+        #expect(record.generation == MeetingRecord.finalGeneration(final.runID, segments: record.segments))
+        #expect(record.generation.hasPrefix(MeetingRecord.finalGeneration(final.runID) + "-"))
         #expect(record.revision == 0)
         #expect(record.coveredSeconds == 1)
     }

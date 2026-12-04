@@ -58,6 +58,10 @@ public struct MeetingRecord: Sendable, Equatable {
     public let lastRewriteRevision: Int
     /// Earliest time (seconds) affected by that rewrite.
     public let lastRewriteFromSeconds: Double?
+    /// Every rewrite after `rewriteHistoryBaseRevision` (rolling drafts that record it); nil for
+    /// older drafts, whose readers are reset conservatively.
+    public let rewriteHistory: [RollingRewrite]?
+    public let rewriteHistoryBaseRevision: Int?
     /// Non-fatal, content-free rolling transcription status, when any.
     public let rollingError: String?
 
@@ -69,12 +73,51 @@ public struct MeetingRecord: Sendable, Equatable {
     public static func rollingGeneration(_ sessionID: UUID) -> String { "rolling-\(sessionID.uuidString)" }
     public static func finalGeneration(_ runID: UUID) -> String { "final-\(runID.uuidString)" }
 
+    /// `final-<runID>-<fingerprint>`: the fingerprint covers exactly what is served (ids, times,
+    /// speaker labels, sources, text after the user's edits), so an edit, delete, restore,
+    /// rename, merge or reassignment that changes the output gives a new generation and stale
+    /// cursors reset, while an unchanged transcript keeps its generation across reloads.
+    public static func finalGeneration(_ runID: UUID, segments: [Segment]) -> String {
+        "\(finalGeneration(runID))-\(contentFingerprint(segments))"
+    }
+
+    /// The run id part of a `final-*` generation (with or without a content fingerprint).
+    static func finalRunPart(_ generation: String) -> Substring? {
+        guard generation.hasPrefix("final-") else { return nil }
+        return generation.dropFirst("final-".count).prefix(36)
+    }
+
+    /// Deterministic 64-bit FNV-1a over the served fields (stable across processes, unlike
+    /// `Hasher`). Hex, 16 characters.
+    static func contentFingerprint(_ segments: [Segment]) -> String {
+        var hash: UInt64 = 0xcbf2_9ce4_8422_2325
+        func mix(_ text: String) {
+            for byte in text.utf8 {
+                hash ^= UInt64(byte)
+                hash = hash &* 0x0000_0100_0000_01b3
+            }
+            hash ^= 0x1f
+            hash = hash &* 0x0000_0100_0000_01b3
+        }
+        for segment in segments {
+            mix(segment.id)
+            mix(String(Int64((segment.start * 1000).rounded())))
+            mix(String(Int64((segment.end * 1000).rounded())))
+            mix(segment.speaker)
+            mix(segment.source)
+            mix(segment.text)
+            hash ^= 0x1e
+        }
+        return String(format: "%016llx", hash)
+    }
+
     /// When `transcriptState` is nil it is inferred: `.inProgress` if `inProgress`, else `.final`
     /// when there are segments or the meeting ended, else `.none`.
     public init(id: MeetingID, title: String, createdAt: Date, endedAt: Date? = nil, notes: MeetingNotes? = nil, chapters: [MeetingChapter] = [], segments: [Segment] = [],
                 transcriptState: MeetingTranscriptState? = nil, inProgress: Bool = false, coveredSeconds: Double? = nil,
                 generation: String = MeetingRecord.defaultFinalGeneration, revision: Int = 0, lastRewriteRevision: Int = 0,
-                lastRewriteFromSeconds: Double? = nil, rollingError: String? = nil) {
+                lastRewriteFromSeconds: Double? = nil, rewriteHistory: [RollingRewrite]? = nil,
+                rewriteHistoryBaseRevision: Int? = nil, rollingError: String? = nil) {
         self.id = id
         self.title = title
         self.createdAt = createdAt
@@ -95,6 +138,8 @@ public struct MeetingRecord: Sendable, Equatable {
         self.revision = revision
         self.lastRewriteRevision = lastRewriteRevision
         self.lastRewriteFromSeconds = lastRewriteFromSeconds
+        self.rewriteHistory = rewriteHistory
+        self.rewriteHistoryBaseRevision = rewriteHistoryBaseRevision
         self.rollingError = rollingError
     }
 
@@ -102,19 +147,22 @@ public struct MeetingRecord: Sendable, Equatable {
     public init(header: MeetingHeader, segments: [Segment] = [],
                 transcriptState: MeetingTranscriptState? = nil, inProgress: Bool = false, coveredSeconds: Double? = nil,
                 generation: String = MeetingRecord.defaultFinalGeneration, revision: Int = 0, lastRewriteRevision: Int = 0,
-                lastRewriteFromSeconds: Double? = nil, rollingError: String? = nil) {
+                lastRewriteFromSeconds: Double? = nil, rewriteHistory: [RollingRewrite]? = nil,
+                rewriteHistoryBaseRevision: Int? = nil, rollingError: String? = nil) {
         self.init(id: header.id, title: header.title, createdAt: header.createdAt, endedAt: header.endedAt,
                   notes: header.notes, chapters: header.chapters ?? [], segments: segments,
                   transcriptState: transcriptState, inProgress: inProgress, coveredSeconds: coveredSeconds,
                   generation: generation, revision: revision, lastRewriteRevision: lastRewriteRevision,
-                  lastRewriteFromSeconds: lastRewriteFromSeconds, rollingError: rollingError)
+                  lastRewriteFromSeconds: lastRewriteFromSeconds, rewriteHistory: rewriteHistory,
+                  rewriteHistoryBaseRevision: rewriteHistoryBaseRevision, rollingError: rollingError)
     }
 
     /// Projects a loaded document with full live/final metadata. `segments` must be the
     /// document's display rows: from `derived` when present, else from `rolling`.
     ///
-    /// - Finalized (`derived != nil`): `.final`, generation `final-<runID>`, revision 0,
-    ///   coverage = last segment end.
+    /// - Finalized (`derived != nil`): `.final`, generation `final-<runID>-<content fingerprint>`
+    ///   (changes when the user's edits change the served rows), revision 0, coverage = last
+    ///   segment end.
     /// - Rolling draft only: `.inProgress` while the lock is held, else `.interrupted` (stopped or
     ///   crashed before finalize); generation `rolling-<sessionID>` with the draft's revision,
     ///   coverage, rewrite markers and error message.
@@ -123,13 +171,14 @@ public struct MeetingRecord: Sendable, Equatable {
         let header = document.header
         if let derived = document.derived {
             self.init(header: header, segments: segments, transcriptState: .final, inProgress: document.isRecordingActive,
-                      coveredSeconds: segments.map(\.end).max(), generation: Self.finalGeneration(derived.runID))
+                      coveredSeconds: segments.map(\.end).max(), generation: Self.finalGeneration(derived.runID, segments: segments))
         } else if let rolling = document.rolling {
             self.init(header: header, segments: segments,
                       transcriptState: document.isRecordingActive ? .inProgress : .interrupted,
                       inProgress: document.isRecordingActive, coveredSeconds: rolling.coveredSeconds,
                       generation: Self.rollingGeneration(rolling.sessionID), revision: rolling.revision,
                       lastRewriteRevision: rolling.lastRewriteRevision, lastRewriteFromSeconds: rolling.lastRewriteFromSeconds,
+                      rewriteHistory: rolling.rewriteHistory, rewriteHistoryBaseRevision: rolling.rewriteHistoryBaseRevision,
                       rollingError: rolling.errorMessage)
         } else {
             self.init(header: header, segments: segments, transcriptState: document.transcriptState,
