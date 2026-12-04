@@ -245,6 +245,16 @@ public actor MeetingSession {
         return newHeader.id
     }
 
+    /// Stops only if the session is recording (or already stopping) exactly `id`; otherwise
+    /// throws `notRecording` and leaves any other recording untouched. The check and the stop
+    /// start run without a suspension in between (actor-isolated), so a deferred stop for an
+    /// earlier recording can never stop a newer one.
+    @discardableResult
+    public func stop(expecting id: MeetingID) async throws -> MeetingRecordingSummary {
+        guard header?.id == id else { throw MeetingSessionError.notRecording }
+        return try await stop()
+    }
+
     @discardableResult
     public func stop() async throws -> MeetingRecordingSummary {
         guard !starting else { throw MeetingSessionError.startInProgress }

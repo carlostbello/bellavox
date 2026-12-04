@@ -3,7 +3,9 @@
 // page text, captions, names or media.
 (function () {
   "use strict";
-  const { meetingCode, findLeaveControl, leaveControlFor, isInsideMenuOrDialog, MeetPageTracker } = globalThis.BellaVoxMeet;
+  const { meetingCode, findLeaveControl, leaveControlFor, isInsideMenuOrDialog, isChooserOpen, MeetPageTracker, randomId } = globalThis.BellaVoxMeet;
+  // Random per page load: lets the worker drop late messages from a superseded document.
+  const doc = randomId();
 
   const tracker = new MeetPageTracker();
   let lastSentPhase = null;
@@ -20,14 +22,14 @@
     lastSentCode = code;
     lastSentAt = now;
     try {
-      chrome.runtime.sendMessage({ type: "phase", code, phase }).catch(() => {});
+      chrome.runtime.sendMessage({ type: "phase", code, phase, doc }).catch(() => {});
     } catch (_) {
       // Extension reloaded/disabled: this page's script is orphaned; nothing to do.
     }
   }
 
   function evaluate() {
-    const changed = tracker.observe(findLeaveControl(document) !== null, Date.now());
+    const changed = tracker.observe(findLeaveControl(document) !== null, Date.now(), isChooserOpen(document));
     report(changed !== null);
   }
 

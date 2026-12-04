@@ -42,8 +42,26 @@ and leaving a call while the app keeps running would still not be detected.
 - Each recording binds afresh. An exit for an earlier call, or an event delivered late after an
   app restart, can't stop a different recording. Events are ordered per call (`seq`) and per
   native-host process (`hostSeq`). Duplicates and older replays are dropped.
+- Binding happens only on a **complete snapshot** (the heartbeat the extension sends after every
+  batch of changes), never on a lone phase change. A call that was already in progress in another
+  tab is therefore known before anything binds, and turns into a conflict instead of a binding.
+- Every message carries the time the extension **observed** it. An exit observed before the
+  current recording started can't stop it, even if it is delivered late (for example, a call left
+  while idle whose notification arrived after the next recording bound to that call). The same
+  applies to a buffered replay after an app restart.
+- In the extension, a late report from a tab's previous page (an earlier meeting in the same tab)
+  is dropped. The tab's current URL from the tabs API, plus a per-page-load id, decide which page
+  is current. So a stale report can never invent a "navigated away" for the current meeting.
+- A Leave click stays "armed" only while it can still lead to leaving. If no menu or dialog is
+  open and the call controls are still there 3 s after the click (or after Meet's host chooser
+  closed), the Leave was cancelled and is forgotten. A later reconnect then gives the unconfirmed
+  reminder, not a stop. If Meet takes longer than 3 s to remove the controls after a plain Leave,
+  the result is the same fail-safe reminder.
 - Manual Stop, a confirmed exit and a total source loss can race. Only the first one stops the
-  recording (`MeetingStopGate`), so it drains and finalizes **once**. The finished card says why
+  recording (`MeetingStopGate`), so it drains and finalizes **once**. Callers that lose the
+  race (e.g. quitting the app during an automatic stop) wait for that drain to finish. A stop
+  meant for one recording is checked against the session atomically
+  (`MeetingSession.stop(expecting:)`), so it can never stop a newer recording. The finished card says why
   it stopped ("Stopped automatically: you left the Google Meet call.").
 
 The capsule shows the state while recording:
@@ -117,9 +135,9 @@ Don't work around these. An administrator would have to allow the extension id a
   unconfirmed reminder. Neither case stops a recording. Tab close and navigation use Chrome APIs
   and don't depend on Meet's page.
 - **Verified:**
-  - 15 Node tests of the extension's pure logic, using simulated page states:
+  - 19 Node tests of the extension's pure logic, using simulated page states:
     `node --test Support/ChromeExtension/tests/*.test.js`.
-  - 30 Swift tests of the binder, protocol, native host, banners and the captured replay, using simulated events sent
+  - 33 Swift tests of the binder, protocol, native host, banners and the captured replay, using simulated events sent
     through the real framing/envelope path.
   - A real Chrome for Testing run with the real extension and the real bundled `lvtool` host, against a synthetic Meet-like page served locally (no Google contact). It produced `left` (Leave with the tab open), `tabClosed`, `navigatedAway`, and `uiGone` → `inCall` → `lobby` exactly as designed. The capture is replayed by `CapturedChromiumBridgeReplayTests` (Fixtures/callbridge/chromium-synthetic-meet.jsonl).
   - The built `lvtool` binary, driven like Chrome drives it: it forwards valid frames as

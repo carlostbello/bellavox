@@ -26,6 +26,15 @@ import LVCore
 /// Ordering: per call session, a `seq` at or below the last seen one is dropped (duplicates,
 /// stale replays after a worker restart); per bridge process, a `hostSeq` at or below the last
 /// is dropped. Bridges silent for `livenessTimeout` count as disconnected.
+///
+/// Freshness: every message carries the wall-clock time the extension observed it. An exit
+/// observed before the current recording started can't stop it, even if it is delivered late
+/// (e.g. the user left call A while idle, the notification was delayed, and recording B then
+/// bound to the cached A), and a buffered replay after an app restart is equally inert.
+///
+/// Completeness: binding happens only on a full heartbeat snapshot from a bridge (the extension
+/// sends one after every batch of phase changes), never on a lone phase delta, so a call that
+/// was already in progress in another tab can't be missed and turn a conflict into a binding.
 public struct CallExitBinder: Sendable, Equatable {
     public enum ConfirmedExit: String, Sendable, Equatable {
         case leftCall
@@ -89,6 +98,8 @@ public struct CallExitBinder: Sendable, Equatable {
         var lastHostSeq: Int
         var lastSeen: Double
         var connected: Bool
+        /// A complete heartbeat snapshot has been received from this bridge process.
+        var snapshotSeen = false
     }
 
     struct Binding: Sendable, Equatable {
@@ -98,6 +109,8 @@ public struct CallExitBinder: Sendable, Equatable {
     public var livenessTimeout: Double
     public private(set) var enabled = false
     public private(set) var recording: MeetingID?
+    /// Wall-clock start of the current recording (ms since 1970).
+    public private(set) var recordingStartedAt: Double?
     private(set) var calls: [String: TrackedCall] = [:]
     private(set) var bridges: [String: BridgeState] = [:]
     private(set) var binding: Binding?
@@ -137,10 +150,12 @@ public struct CallExitBinder: Sendable, Equatable {
         if value { _ = tryBind() }
     }
 
-    /// A new recording started. Any previous binding, conflict or stop request is discarded.
+    /// A new recording started at wall-clock `startedAt` (ms since 1970). Any previous binding,
+    /// conflict or stop request is discarded.
     @discardableResult
-    public mutating func recordingStarted(_ id: MeetingID) -> [Decision] {
+    public mutating func recordingStarted(_ id: MeetingID, at startedAt: Double) -> [Decision] {
         recording = id
+        recordingStartedAt = startedAt
         resetRecordingScope()
         _ = tryBind()
         return []
@@ -149,29 +164,33 @@ public struct CallExitBinder: Sendable, Equatable {
     /// The recording is stopping or stopped (by any path). Later events can't stop anything.
     public mutating func recordingEnded() {
         recording = nil
+        recordingStartedAt = nil
         resetRecordingScope()
     }
 
     public mutating func receive(_ envelope: CallBridgeEnvelope, at now: Double) -> [Decision] {
         _ = expireSilentBridges(now: now)
         if let state = bridges[envelope.bridge], envelope.hostSeq <= state.lastHostSeq { return [] }
+        let snapshotSeen = bridges[envelope.bridge]?.snapshotSeen ?? false
         switch envelope.body {
         case .disconnected:
-            bridges[envelope.bridge] = BridgeState(lastHostSeq: envelope.hostSeq, lastSeen: now, connected: false)
+            bridges[envelope.bridge] = BridgeState(lastHostSeq: envelope.hostSeq, lastSeen: now, connected: false, snapshotSeen: snapshotSeen)
             bridgeWentAway(envelope.bridge, reason: .bridgeDisconnected)
             return []
         case .message(let message):
-            bridges[envelope.bridge] = BridgeState(lastHostSeq: envelope.hostSeq, lastSeen: now, connected: true)
+            bridges[envelope.bridge] = BridgeState(lastHostSeq: envelope.hostSeq, lastSeen: now, connected: true, snapshotSeen: snapshotSeen)
             switch message {
-            case .call(let id, let seq, let phase, _):
-                return apply(call: id, seq: seq, phase: phase, bridge: envelope.bridge)
-            case .heartbeat(_, let snapshots):
+            case .call(let id, let seq, let phase, _, let at):
+                // Deltas never bind: the heartbeat that follows carries the complete picture.
+                return apply(call: id, seq: seq, phase: phase, bridge: envelope.bridge, observedAt: at, bind: false)
+            case .heartbeat(_, let snapshots, let at):
+                bridges[envelope.bridge]?.snapshotSeen = true
                 var decisions: [Decision] = []
                 let listed = Set(snapshots.map(\.id))
                 // Apply the whole snapshot before binding, so two in-call sessions listed together
                 // are a conflict rather than a binding to whichever came first.
                 for snapshot in snapshots {
-                    decisions += apply(call: snapshot.id, seq: snapshot.seq, phase: snapshot.phase, bridge: envelope.bridge, bind: false)
+                    decisions += apply(call: snapshot.id, seq: snapshot.seq, phase: snapshot.phase, bridge: envelope.bridge, observedAt: at, bind: false)
                 }
                 // Unlisted calls from this bridge: unbound ones are forgotten (keeps stale
                 // entries from causing false conflicts); a bound one becomes ambiguous.
@@ -202,7 +221,7 @@ public struct CallExitBinder: Sendable, Equatable {
         stopIssued = nil
     }
 
-    private mutating func apply(call id: String, seq: Int, phase: CallBridgePhase, bridge: String, bind: Bool = true) -> [Decision] {
+    private mutating func apply(call id: String, seq: Int, phase: CallBridgePhase, bridge: String, observedAt: Double, bind: Bool) -> [Decision] {
         if ended.contains(id) { return [] }
         if let existing = calls[id] {
             if seq < existing.seq { return [] }
@@ -231,6 +250,12 @@ public struct CallExitBinder: Sendable, Equatable {
             trimEnded()
             guard wasTracked, binding?.call == id, let recording, stopIssued == nil, enabled,
                   let exit = ConfirmedExit(phase) else { return [] }
+            // Observed before this recording started: it ended an earlier stretch of the call,
+            // not this recording. Drop the binding (that call is over) and keep recording.
+            if let startedAt = recordingStartedAt, observedAt < startedAt {
+                binding = nil
+                return []
+            }
             stopIssued = exit
             ambiguous = nil
             return [.stop(recording, exit)]
@@ -254,7 +279,11 @@ public struct CallExitBinder: Sendable, Equatable {
     /// Binds when exactly one live call is in progress; two or more is a sticky conflict.
     private mutating func tryBind() -> Bool {
         guard enabled, recording != nil, binding == nil, !conflict, stopIssued == nil else { return false }
-        let inCall = calls.filter { $0.value.phase == .inCall && bridges[$0.value.bridge]?.connected == true }
+        // Only from bridges that have delivered a complete snapshot, and only when every live
+        // bridge has: otherwise an in-progress call elsewhere could still be unknown.
+        let live = bridges.filter { $0.value.connected }
+        guard live.values.allSatisfy(\.snapshotSeen) else { return false }
+        let inCall = calls.filter { $0.value.phase == .inCall && live[$0.value.bridge] != nil }
         if inCall.count == 1, let id = inCall.keys.first {
             binding = Binding(call: id)
             ambiguous = nil

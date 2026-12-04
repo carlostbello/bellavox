@@ -6,7 +6,7 @@ importScripts("meet-state.js");
 
 const HOST = "app.bellavox.call_bridge";
 const HEARTBEAT_MS = 5000;
-const { CallSessions } = globalThis.BellaVoxMeet;
+const { CallSessions, meetingCode } = globalThis.BellaVoxMeet;
 
 let port = null;
 let heartbeatTimer = null;
@@ -100,7 +100,13 @@ chrome.runtime.onMessage.addListener((message, sender) => {
   const phase = ["lobby", "inCall", "left", "uiGone"].includes(message.phase) ? message.phase : null;
   if (!phase) return;
   const code = typeof message.code === "string" ? message.code : null;
-  withSessions((sessions) => sessions.pagePhase(tabId, code, phase));
+  const doc = typeof message.doc === "string" ? message.doc.slice(0, 64) : null;
+  // The tab's URL right now (readable only on meet.google.com) decides whether this report is
+  // from the tab's current document; a late report from a previous meeting is dropped.
+  chrome.tabs.get(tabId).then(
+    (tab) => withSessions((sessions) => sessions.pagePhase(tabId, code, phase, meetingCode(tab && tab.url), doc)),
+    () => {}
+  );
 });
 
 chrome.tabs.onRemoved.addListener((tabId) => {

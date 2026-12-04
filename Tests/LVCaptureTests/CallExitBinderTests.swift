@@ -17,15 +17,27 @@ private final class Harness {
     var binder = CallExitBinder(livenessTimeout: 15)
     var host = CallBridgeNativeHost(bridge: "bridge0000000001")
     var now: Double = 100
+    /// Wall clock in ms (the extension's `at` and the app's recording start share it).
+    var wall: Double = 1_800_000_000_000
+    /// What the extension tracks (non-terminal sessions), to send a heartbeat after every
+    /// delta exactly like background.js does.
+    var tracked: [String: (seq: Int, phase: CallBridgePhase)] = [:]
+    var autoHeartbeat = true
 
     init(enabled: Bool = true) {
         binder.setEnabled(enabled)
+    }
+
+    func startRecording(_ id: MeetingID) {
+        wall += 1
+        binder.recordingStarted(id, at: wall)
     }
 
     /// Frames `message` like Chrome would, runs it through the host core and the envelope
     /// string round trip, then into the binder.
     func send(_ message: CallBridgeMessage, advance: Double = 1) -> [CallExitBinder.Decision] {
         now += advance
+        wall += advance * 1000
         let frame = NativeMessageFramer.frame(message.encoded())
         var decisions: [CallExitBinder.Decision] = []
         for envelope in try! host.consume(frame) {
@@ -35,12 +47,21 @@ private final class Harness {
         return decisions
     }
 
-    func call(_ id: String, _ seq: Int, _ phase: CallBridgePhase) -> [CallExitBinder.Decision] {
-        send(.call(id: id, seq: seq, phase: phase, provider: .googleMeet))
+    /// A phase delta stamped now (or at `observedAt`), followed (like the extension) by a
+    /// heartbeat of everything still tracked.
+    func call(_ id: String, _ seq: Int, _ phase: CallBridgePhase, observedAt: Double? = nil) -> [CallExitBinder.Decision] {
+        var decisions = send(.call(id: id, seq: seq, phase: phase, provider: .googleMeet, at: observedAt ?? wall + 1000))
+        if seq > (tracked[id]?.seq ?? -1) {
+            if phase.isConfirmedExit { tracked[id] = nil } else { tracked[id] = (seq, phase) }
+        }
+        if autoHeartbeat, !tracked.isEmpty {
+            decisions += heartbeat(tracked.map { ($0.key, $0.value.seq, $0.value.phase) }.sorted { $0.0 < $1.0 })
+        }
+        return decisions
     }
 
-    func heartbeat(_ calls: [(String, Int, CallBridgePhase)]) -> [CallExitBinder.Decision] {
-        send(.heartbeat(extensionInstance: ext, calls: calls.map { .init(id: $0.0, seq: $0.1, phase: $0.2) }))
+    func heartbeat(_ calls: [(String, Int, CallBridgePhase)], observedAt: Double? = nil) -> [CallExitBinder.Decision] {
+        send(.heartbeat(extensionInstance: ext, calls: calls.map { .init(id: $0.0, seq: $0.1, phase: $0.2) }, at: observedAt ?? wall + 1000))
     }
 
     func disconnect() -> [CallExitBinder.Decision] {
@@ -62,7 +83,7 @@ private final class Harness {
         let h = Harness()
         let rec = MeetingID()
         #expect(h.call(callA, 1, .inCall).isEmpty)
-        h.binder.recordingStarted(rec)
+        h.startRecording(rec)
         #expect(h.binder.status == .bound)
         #expect(h.call(callA, 2, .left) == [.stop(rec, .leftCall)])
         #expect(h.binder.status == .stopping(.leftCall))
@@ -74,7 +95,7 @@ private final class Harness {
     @Test func boundTabClosedStops() {
         let h = Harness()
         let rec = MeetingID()
-        h.binder.recordingStarted(rec)
+        h.startRecording(rec)
         #expect(h.binder.status == .integrationUnavailable)
         _ = h.call(callA, 1, .inCall) // joined after pressing Start
         #expect(h.binder.status == .bound)
@@ -85,7 +106,7 @@ private final class Harness {
         let h = Harness()
         let rec = MeetingID()
         _ = h.call(callA, 1, .inCall)
-        h.binder.recordingStarted(rec)
+        h.startRecording(rec)
         #expect(h.call(callA, 2, .navigatedAway) == [.stop(rec, .navigatedAway)])
     }
 
@@ -93,7 +114,7 @@ private final class Harness {
         let h = Harness()
         let rec = MeetingID()
         _ = h.call(callA, 1, .inCall)
-        h.binder.recordingStarted(rec)
+        h.startRecording(rec)
         // A call that ended before being seen in progress, and an unknown call id.
         #expect(h.call(callB, 5, .tabClosed).isEmpty)
         #expect(h.call("cccccccccccccccc", 1, .left).isEmpty)
@@ -104,7 +125,7 @@ private final class Harness {
         let h = Harness()
         let rec = MeetingID()
         _ = h.call(callA, 1, .inCall)
-        h.binder.recordingStarted(rec)
+        h.startRecording(rec)
         _ = h.call(callB, 1, .inCall)
         #expect(h.call(callB, 2, .left).isEmpty)
         #expect(h.binder.status == .bound)
@@ -117,7 +138,7 @@ private final class Harness {
         let h = Harness()
         let rec = MeetingID()
         _ = h.call(callA, 1, .inCall)
-        h.binder.recordingStarted(rec)
+        h.startRecording(rec)
         // Two hours of heartbeats with the call in progress: no audio input exists in this
         // path at all, so silence and mute can't matter.
         for _ in 0..<(2 * 60 * 60 / 5) {
@@ -132,7 +153,7 @@ private final class Harness {
         let h = Harness()
         let rec = MeetingID()
         _ = h.call(callA, 1, .inCall)
-        h.binder.recordingStarted(rec)
+        h.startRecording(rec)
         #expect(h.call(callA, 2, .uiGone).isEmpty)
         #expect(h.binder.status == .ambiguous(.callUIGone))
         #expect(h.call(callA, 3, .inCall).isEmpty)
@@ -146,7 +167,7 @@ private final class Harness {
         let h = Harness()
         let rec = MeetingID()
         _ = h.call(callA, 1, .inCall)
-        h.binder.recordingStarted(rec)
+        h.startRecording(rec)
         #expect(h.disconnect().isEmpty)
         #expect(h.binder.status == .ambiguous(.bridgeDisconnected))
         // Worker restart: new host process, same call id and seq, still in the call.
@@ -161,7 +182,7 @@ private final class Harness {
         let h = Harness()
         let rec = MeetingID()
         _ = h.call(callA, 1, .inCall)
-        h.binder.recordingStarted(rec)
+        h.startRecording(rec)
         h.binder.tick(now: h.now + 16)
         #expect(h.binder.status == .ambiguous(.bridgeSilent))
     }
@@ -170,7 +191,7 @@ private final class Harness {
         let h = Harness()
         let rec = MeetingID()
         _ = h.call(callA, 1, .inCall)
-        h.binder.recordingStarted(rec)
+        h.startRecording(rec)
         #expect(h.heartbeat([]).isEmpty)
         #expect(h.binder.status == .ambiguous(.callNoLongerReported))
     }
@@ -181,7 +202,7 @@ private final class Harness {
         let h = Harness()
         let rec = MeetingID()
         _ = h.call(callA, 3, .inCall)
-        h.binder.recordingStarted(rec)
+        h.startRecording(rec)
         // Older seqs (replayed after a worker restart) can't change state or stop.
         #expect(h.call(callA, 2, .uiGone).isEmpty)
         #expect(h.binder.status == .bound)
@@ -189,7 +210,7 @@ private final class Harness {
         #expect(h.call(callA, 3, .uiGone).isEmpty)
         #expect(h.binder.status == .bound)
         // Duplicate host frames (same hostSeq) are dropped before reaching the call logic.
-        let env = CallBridgeEnvelope(bridge: h.host.bridge, hostSeq: 1, body: .message(.call(id: callA, seq: 9, phase: .left, provider: .googleMeet)))
+        let env = CallBridgeEnvelope(bridge: h.host.bridge, hostSeq: 1, body: .message(.call(id: callA, seq: 9, phase: .left, provider: .googleMeet, at: h.wall + 1)))
         let replayed = h.binder.receive(env, at: h.now)
         #expect(replayed.isEmpty)
         #expect(h.binder.status == .bound)
@@ -201,7 +222,7 @@ private final class Harness {
         let h = Harness()
         #expect(h.call(callA, 7, .left).isEmpty)
         let rec = MeetingID()
-        h.binder.recordingStarted(rec)
+        h.startRecording(rec)
         #expect(h.binder.status == .integrationUnavailable || h.binder.status == .waitingForCall)
         // An even older non-terminal replay for that ended call can't resurrect or bind it.
         #expect(h.call(callA, 6, .inCall).isEmpty)
@@ -212,17 +233,61 @@ private final class Harness {
         let h = Harness()
         let first = MeetingID()
         _ = h.call(callA, 1, .inCall)
-        h.binder.recordingStarted(first)
+        h.startRecording(first)
         h.binder.recordingEnded() // manual stop
         let second = MeetingID()
-        h.binder.recordingStarted(second) // still in the same call: binds again
+        h.startRecording(second) // still in the same call: binds again
         #expect(h.call(callA, 2, .left) == [.stop(second, .leftCall)])
         // A new recording after that call ended is not bound to it.
         h.binder.recordingEnded()
         let third = MeetingID()
-        h.binder.recordingStarted(third)
+        h.startRecording(third)
         #expect(h.call(callA, 3, .tabClosed).isEmpty)
         #expect(h.binder.status != .bound)
+    }
+
+    // MARK: Review regressions
+
+    @Test func delayedExitObservedBeforeTheRecordingStartedCannotStopIt() {
+        // A is in a call; recording 1 stops manually; the user leaves A while idle but that
+        // notification is delayed until after recording 2 started (and bound the cached A).
+        let h = Harness()
+        _ = h.call(callA, 1, .inCall)
+        let first = MeetingID()
+        h.startRecording(first)
+        h.binder.recordingEnded()
+        let leftAt = h.wall + 500 // observed while idle
+        h.wall += 2000
+        let second = MeetingID()
+        h.startRecording(second)
+        #expect(h.binder.status == .bound)
+        #expect(h.call(callA, 2, .left, observedAt: leftAt).isEmpty, "a pre-start exit must not stop the new recording")
+        #expect(h.binder.status != .bound, "that call is over; nothing is bound")
+    }
+
+    @Test func bufferedReplayAfterAppRestartCannotStopANewRecording() {
+        // Fresh binder (app restarted). Old inCall/left for A are delivered after a recording
+        // started, both observed before it.
+        let h = Harness()
+        let oldIn = h.wall - 60_000, oldLeft = h.wall - 30_000
+        let rec = MeetingID()
+        h.startRecording(rec)
+        #expect(h.call(callA, 1, .inCall, observedAt: oldIn).isEmpty)
+        #expect(h.call(callA, 2, .left, observedAt: oldLeft).isEmpty)
+    }
+
+    @Test func aDeltaBeforeTheFirstSnapshotCannotBindPastAnUnknownCall() {
+        // B was already in a call when the app started listening; A joins. The extension sends
+        // A's delta and then the heartbeat listing A and B.
+        let h = Harness()
+        h.autoHeartbeat = false
+        let rec = MeetingID()
+        h.startRecording(rec)
+        _ = h.call(callA, 1, .inCall)
+        #expect(h.binder.status != .bound, "no binding on a lone delta")
+        _ = h.heartbeat([(callA, 1, .inCall), (callB, 3, .inCall)])
+        #expect(h.binder.status == .conflict)
+        #expect(h.call(callA, 2, .left).isEmpty)
     }
 
     // MARK: Conflicts, consent, availability
@@ -232,7 +297,7 @@ private final class Harness {
         _ = h.call(callA, 1, .inCall)
         _ = h.call(callB, 1, .inCall)
         let rec = MeetingID()
-        h.binder.recordingStarted(rec)
+        h.startRecording(rec)
         #expect(h.binder.status == .conflict)
         #expect(h.call(callA, 2, .left).isEmpty)
         // Sticky: even with one call left, we can't know which one was recorded.
@@ -243,7 +308,7 @@ private final class Harness {
     @Test func conflictWhileWaitingIsManualOnly() {
         let h = Harness()
         let rec = MeetingID()
-        h.binder.recordingStarted(rec)
+        h.startRecording(rec)
         _ = h.heartbeat([(callA, 1, .inCall), (callB, 1, .inCall)])
         #expect(h.binder.status == .conflict)
     }
@@ -252,7 +317,7 @@ private final class Harness {
         let h = Harness(enabled: false)
         let rec = MeetingID()
         _ = h.call(callA, 1, .inCall)
-        h.binder.recordingStarted(rec)
+        h.startRecording(rec)
         #expect(h.binder.status == .disabled)
         #expect(h.call(callA, 2, .left).isEmpty)
     }
@@ -261,7 +326,7 @@ private final class Harness {
         let h = Harness()
         let rec = MeetingID()
         _ = h.call(callA, 1, .inCall)
-        h.binder.recordingStarted(rec)
+        h.startRecording(rec)
         h.binder.setEnabled(false)
         #expect(h.call(callA, 2, .left).isEmpty)
     }
@@ -269,7 +334,7 @@ private final class Harness {
     @Test func noBridgeMeansIntegrationUnavailable() {
         var binder = CallExitBinder()
         binder.setEnabled(true)
-        binder.recordingStarted(MeetingID())
+        binder.recordingStarted(MeetingID(), at: 1)
         #expect(binder.status == .integrationUnavailable)
     }
 
@@ -277,7 +342,7 @@ private final class Harness {
         let h = Harness()
         _ = h.call(callA, 1, .inCall)
         _ = h.disconnect()
-        h.binder.recordingStarted(MeetingID())
+        h.startRecording(MeetingID())
         #expect(h.binder.status == .integrationUnavailable)
     }
 
@@ -288,7 +353,7 @@ private final class Harness {
         var gate = MeetingStopGate()
         let rec = MeetingID()
         _ = h.call(callA, 1, .inCall)
-        h.binder.recordingStarted(rec)
+        h.startRecording(rec)
         // Manual Stop wins the race: it ends the recording scope first.
         do { let owned = gate.begin(rec); #expect(owned) }
         h.binder.recordingEnded()
@@ -304,7 +369,7 @@ private final class Harness {
         var gate = MeetingStopGate()
         let rec = MeetingID()
         _ = h.call(callA, 1, .inCall)
-        h.binder.recordingStarted(rec)
+        h.startRecording(rec)
         let decisions = h.call(callA, 2, .tabClosed)
         #expect(decisions == [.stop(rec, .tabClosed)])
         do { let owned = gate.begin(rec); #expect(owned) }
@@ -316,24 +381,26 @@ private final class Harness {
 
 @Suite struct CallBridgeProtocolTests {
     @Test func rejectsUnknownFieldsUrlsAndBadIdentifiers() {
-        let withURL = #"{"v":1,"type":"call","call":"aaaaaaaaaaaaaaaa","seq":1,"phase":"inCall","url":"https://meet.google.com/abc-defg-hij"}"#
+        let withURL = #"{"v":1,"type":"call","call":"aaaaaaaaaaaaaaaa","seq":1,"phase":"inCall","url":"https://meet.google.com/abc-defg-hij","at":1800000000000}"#
         #expect(throws: CallBridgeMessage.DecodeError.malformed) { try CallBridgeMessage.decode(Data(withURL.utf8)) }
-        let badID = #"{"v":1,"type":"call","call":"abc-defg-hij/../x","seq":1,"phase":"inCall"}"#
+        let badID = #"{"v":1,"type":"call","call":"abc-defg-hij/../x","seq":1,"phase":"inCall","at":1800000000000}"#
         #expect(throws: CallBridgeMessage.DecodeError.invalidIdentifier) { try CallBridgeMessage.decode(Data(badID.utf8)) }
-        let badPhase = #"{"v":1,"type":"call","call":"aaaaaaaaaaaaaaaa","seq":1,"phase":"muted"}"#
+        let badPhase = #"{"v":1,"type":"call","call":"aaaaaaaaaaaaaaaa","seq":1,"phase":"muted","at":1800000000000}"#
         #expect(throws: CallBridgeMessage.DecodeError.malformed) { try CallBridgeMessage.decode(Data(badPhase.utf8)) }
-        let v2 = #"{"v":2,"type":"call","call":"aaaaaaaaaaaaaaaa","seq":1,"phase":"inCall"}"#
+        let v2 = #"{"v":2,"type":"call","call":"aaaaaaaaaaaaaaaa","seq":1,"phase":"inCall","at":1800000000000}"#
         #expect(throws: CallBridgeMessage.DecodeError.unsupportedVersion) { try CallBridgeMessage.decode(Data(v2.utf8)) }
-        let extraSnapshotKey = #"{"v":1,"type":"heartbeat","ext":"eeeeeeeeeeeeeeee","calls":[{"call":"aaaaaaaaaaaaaaaa","seq":1,"phase":"inCall","title":"x"}]}"#
+        let extraSnapshotKey = #"{"v":1,"type":"heartbeat","ext":"eeeeeeeeeeeeeeee","calls":[{"call":"aaaaaaaaaaaaaaaa","seq":1,"phase":"inCall","title":"x"}],"at":1800000000000}"#
         #expect(throws: CallBridgeMessage.DecodeError.malformed) { try CallBridgeMessage.decode(Data(extraSnapshotKey.utf8)) }
     }
 
     @Test func acceptsTheExtensionsMessages() throws {
         // Exactly what Support/ChromeExtension/meet-call-bridge/meet-state.js emits.
-        let call = #"{"v":1,"type":"call","call":"0123456789abcdef0123456789abcdef","seq":2,"phase":"left","provider":"googleMeet"}"#
-        #expect(try CallBridgeMessage.decode(Data(call.utf8)) == .call(id: "0123456789abcdef0123456789abcdef", seq: 2, phase: .left, provider: .googleMeet))
-        let hb = #"{"v":1,"type":"heartbeat","ext":"eeeeeeeeeeeeeeee","calls":[{"call":"aaaaaaaaaaaaaaaa","seq":1,"phase":"inCall"}]}"#
-        #expect(try CallBridgeMessage.decode(Data(hb.utf8)) == .heartbeat(extensionInstance: ext, calls: [.init(id: callA, seq: 1, phase: .inCall)]))
+        let call = #"{"v":1,"type":"call","call":"0123456789abcdef0123456789abcdef","seq":2,"phase":"left","provider":"googleMeet","at":1800000000123}"#
+        #expect(try CallBridgeMessage.decode(Data(call.utf8)) == .call(id: "0123456789abcdef0123456789abcdef", seq: 2, phase: .left, provider: .googleMeet, at: 1_800_000_000_123))
+        let hb = #"{"v":1,"type":"heartbeat","ext":"eeeeeeeeeeeeeeee","calls":[{"call":"aaaaaaaaaaaaaaaa","seq":1,"phase":"inCall"}],"at":1800000000123}"#
+        #expect(try CallBridgeMessage.decode(Data(hb.utf8)) == .heartbeat(extensionInstance: ext, calls: [.init(id: callA, seq: 1, phase: .inCall)], at: 1_800_000_000_123))
+        let unstamped = #"{"v":1,"type":"call","call":"aaaaaaaaaaaaaaaa","seq":1,"phase":"left"}"#
+        #expect(throws: CallBridgeMessage.DecodeError.malformed) { try CallBridgeMessage.decode(Data(unstamped.utf8)) }
     }
 
     @Test func framerHandlesSplitAndCoalescedFrames() throws {
@@ -352,7 +419,7 @@ private final class Harness {
 
     @Test func hostDropsInvalidMessagesAndDisconnectsOnce() throws {
         var host = CallBridgeNativeHost(bridge: "bridge0000000001")
-        let good = CallBridgeMessage.call(id: callA, seq: 1, phase: .inCall, provider: .googleMeet)
+        let good = CallBridgeMessage.call(id: callA, seq: 1, phase: .inCall, provider: .googleMeet, at: 1_800_000_000_000)
         let input = NativeMessageFramer.frame(Data("{\"v\":1,\"type\":\"nope\"}".utf8)) + NativeMessageFramer.frame(good.encoded())
         let out = try host.consume(input)
         #expect(out == [CallBridgeEnvelope(bridge: "bridge0000000001", hostSeq: 1, body: .message(good))])
@@ -443,14 +510,21 @@ enum ExtensionID {
         var recordings: [MeetingID] = []
         var stops: [CallExitBinder.Decision] = []
         var statuses: [CallExitBinder.Status] = []
+        var lastObserved = 1.0
         func startRecording() {
             let id = MeetingID()
             recordings.append(id)
-            binder.recordingStarted(id)
+            // The user starts the next recording right after the previous stop.
+            binder.recordingStarted(id, at: lastObserved)
         }
         startRecording()
         for envelope in envelopes.compactMap({ $0 }) {
             now += 1
+            if case .message(let message) = envelope.body {
+                switch message {
+                case .call(_, _, _, _, let at), .heartbeat(_, _, let at): lastObserved = at
+                }
+            }
             let decisions = binder.receive(envelope, at: now)
             statuses.append(binder.status)
             if !decisions.isEmpty {

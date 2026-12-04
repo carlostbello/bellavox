@@ -26,6 +26,19 @@ import Testing
         #expect(try await store.loadDocument(id).transcriptState == .none)
     }
 
+    @Test func stopExpectingAnotherRecordingLeavesTheCurrentOneRunning() async throws {
+        let store = MemoryMeetingStore()
+        let session = MeetingSession(store: store, capture: ScriptedMeetingCapture(events: [chunkEvent(.microphone)]), clock: ManualClock(start: MeetingFixtures.origin))
+        let current = try await session.start(title: "B", sources: [.microphone])
+        await #expect(throws: MeetingSessionError.notRecording) {
+            try await session.stop(expecting: MeetingID()) // a late stop meant for recording A
+        }
+        #expect(await session.currentMeeting == current)
+        #expect(await store.isActiveLockHeld(current))
+        let summary = try await session.stop(expecting: current)
+        #expect(summary.header.id == current)
+    }
+
     @Test func captureStartFailureReleasesLock() async throws {
         let store = MemoryMeetingStore()
         let session = MeetingSession(store: store, capture: ScriptedMeetingCapture(events: [], startError: .microphonePermissionDenied), clock: ManualClock(start: MeetingFixtures.origin))

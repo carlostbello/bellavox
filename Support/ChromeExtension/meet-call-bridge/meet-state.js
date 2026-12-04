@@ -67,6 +67,11 @@
     return false;
   }
 
+  /** True when a menu or dialog is open (Meet's host leave chooser is one). */
+  function isChooserOpen(doc) {
+    return doc.querySelector('[role="menu"], [role="dialog"], [role="alertdialog"]') !== null;
+  }
+
   /**
    * Page phase from periodic observations of "is the Leave control present?".
    *
@@ -76,11 +81,19 @@
    *   was then absent for `goneDebounceMs`. This is the only confirmed exit this page reports.
    * - uiGone: the control disappeared for `goneDebounceMs` without a Leave action (reconnect,
    *   removed, host ended, Meet UI change). Ambiguous: BellaVox only shows a reminder.
+   *
+   * A Leave intent survives only while it can still lead to leaving: Meet's host chooser
+   * ("Leave call / End call for everyone") may be open. Once no menu/dialog is open and the
+   * in-call controls are still present `intentSettleMs` after the click (or after the chooser
+   * closed), the action was cancelled or ignored and the intent is cleared, so a later
+   * reconnect can't be mistaken for leaving.
    */
   class MeetPageTracker {
     constructor(options = {}) {
       this.leaveWindowMs = options.leaveWindowMs ?? 30000;
       this.goneDebounceMs = options.goneDebounceMs ?? 1500;
+      this.intentSettleMs = options.intentSettleMs ?? 3000;
+      this.lastChooserOpenAt = null;
       this.phase = "lobby";
       this.everInCall = false;
       this.leaveIntentAt = null;
@@ -88,20 +101,30 @@
     }
 
     leaveIntent(now) {
-      if (this.phase === "inCall") this.leaveIntentAt = now;
+      if (this.phase === "inCall") {
+        this.leaveIntentAt = now;
+        this.lastChooserOpenAt = null;
+      }
     }
 
     cancelLeaveIntent() {
       this.leaveIntentAt = null;
+      this.lastChooserOpenAt = null;
     }
 
-    /** Returns the new phase when it changed, else null. */
-    observe(controlPresent, now) {
+    /** Returns the new phase when it changed, else null. `chooserOpen`: a menu or dialog is
+     *  open on the page (it may be Meet's leave chooser). */
+    observe(controlPresent, now, chooserOpen = false) {
       if (this.leaveIntentAt !== null && now - this.leaveIntentAt > this.leaveWindowMs) {
         this.leaveIntentAt = null;
       }
+      if (this.leaveIntentAt !== null && chooserOpen) this.lastChooserOpenAt = now;
       if (controlPresent) {
         this.goneSince = null;
+        if (this.leaveIntentAt !== null && !chooserOpen) {
+          const since = Math.max(this.leaveIntentAt, this.lastChooserOpenAt ?? this.leaveIntentAt);
+          if (now - since >= this.intentSettleMs) this.cancelLeaveIntent();
+        }
         if (this.phase === "inCall") return null;
         this.phase = "inCall";
         this.everInCall = true;
@@ -131,22 +154,48 @@
    * meeting code and ends on left / tabClosed / navigatedAway.
    */
   class CallSessions {
-    constructor(state, makeId = randomId) {
+    constructor(state, makeId = randomId, now = () => Date.now()) {
       this.state = state && typeof state === "object" ? state : {};
       if (!this.state.tabs) this.state.tabs = {};
+      if (!this.state.docs) this.state.docs = {};
       if (!this.state.ext) this.state.ext = makeId();
       this.makeId = makeId;
+      this.now = now;
     }
 
     _emit(entry, phase) {
       entry.seq += 1;
       entry.phase = phase;
-      return { v: 1, type: "call", call: entry.call, seq: entry.seq, phase, provider: "googleMeet" };
+      return { v: 1, type: "call", call: entry.call, seq: entry.seq, phase, provider: "googleMeet", at: this.now() };
     }
 
-    /** A content script reported `phase` for `code` (null: a Meet page that is not a call). */
-    pagePhase(tabId, code, phase) {
+    /**
+     * Is a report from document `doc` (random per page load) in tab `tabId` still current?
+     * The tab's newest document wins; once a newer one has reported, older documents' late
+     * messages are ignored. Documents are retired in report order.
+     */
+    _currentDocument(tabId, doc) {
+      if (typeof doc !== "string" || !doc) return true; // older content script: no doc id
+      const key = String(tabId);
+      const docs = this.state.docs[key] || (this.state.docs[key] = { current: null, retired: [] });
+      if (docs.retired.includes(doc)) return false;
+      if (docs.current !== doc) {
+        if (docs.current) docs.retired = docs.retired.concat(docs.current).slice(-16);
+        docs.current = doc;
+      }
+      return true;
+    }
+
+    /**
+     * A content script reported `phase` for `code` (null: a Meet page that is not a call).
+     * `currentCode` is the meeting code of the tab's URL right now, from the tabs API: a report
+     * whose code no longer matches it came from a superseded document and is dropped, so a
+     * late report from meeting A can't end the session of meeting B in the same tab.
+     */
+    pagePhase(tabId, code, phase, currentCode = code, doc = null) {
       const out = [];
+      if (code !== currentCode) return out;
+      if (!this._currentDocument(tabId, doc)) return out;
       const key = String(tabId);
       let entry = this.state.tabs[key];
       if (entry && entry.code !== code) {
@@ -181,6 +230,7 @@
 
     tabRemoved(tabId) {
       const key = String(tabId);
+      delete this.state.docs[key];
       const entry = this.state.tabs[key];
       if (!entry) return [];
       const out = [this._emit(entry, "tabClosed")];
@@ -198,7 +248,7 @@
 
     heartbeat() {
       const calls = Object.values(this.state.tabs).map((entry) => ({ call: entry.call, seq: entry.seq, phase: entry.phase }));
-      return { v: 1, type: "heartbeat", ext: this.state.ext, calls };
+      return { v: 1, type: "heartbeat", ext: this.state.ext, calls, at: this.now() };
     }
 
     get isEmpty() {
@@ -206,7 +256,7 @@
     }
   }
 
-  const api = { meetingCode, isLeaveControl, findLeaveControl, leaveControlFor, isInsideMenuOrDialog, MeetPageTracker, CallSessions, randomId };
+  const api = { meetingCode, isLeaveControl, findLeaveControl, leaveControlFor, isInsideMenuOrDialog, isChooserOpen, MeetPageTracker, CallSessions, randomId };
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   root.BellaVoxMeet = api;
 })(typeof globalThis !== "undefined" ? globalThis : this);

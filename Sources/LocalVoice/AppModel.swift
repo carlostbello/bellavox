@@ -179,6 +179,9 @@ final class AppModel {
     @ObservationIgnored private var callBridgeListener: CallBridgeListener?
     /// One stop (drain + finalize) per recording, whichever path asks first.
     @ObservationIgnored private var stopGate = MeetingStopGate()
+    /// Callers that lost the stop race wait here until the owner's drain has finished, so e.g.
+    /// app termination never proceeds while an automatic stop is still closing the tracks.
+    @ObservationIgnored private var stopWaiters: [CheckedContinuation<Void, Never>] = []
     @ObservationIgnored private var notesTasks: [MeetingID: Task<Void, Never>] = [:]
     /// Bumped on every transcript text edit/delete/restore and every finalize. A notes/chapters
     /// run persists only if the generation it started from is still current, so a run that
@@ -1140,9 +1143,20 @@ final class AppModel {
     func stopMeeting(finalizeAfter: Bool, expecting expected: MeetingID? = nil) async {
         // One stop per recording: a manual Stop, a confirmed call exit and a total source loss
         // can race; the first owns the drain and the single finalize, the rest return here.
-        let target = activeMeetingID ?? expected
-        if let target {
-            guard stopGate.begin(target) else { return }
+        // A stop aimed at a specific recording never falls through to whatever is active now.
+        let target = expected ?? activeMeetingID
+        if let expected, let active = activeMeetingID, active != expected { return }
+        if let target, !stopGate.begin(target) {
+            // Another path owns this stop: wait for its drain (not its finalize) to finish.
+            if stopGate.inFlight == target {
+                await withCheckedContinuation { stopWaiters.append($0) }
+            }
+            return
+        }
+        defer {
+            let waiters = stopWaiters
+            stopWaiters.removeAll()
+            for waiter in waiters { waiter.resume() }
         }
         // From here no call-exit event can stop this recording again.
         callExitBinder.recordingEnded()
@@ -1157,7 +1171,11 @@ final class AppModel {
         await stopRollingTranscription()
         let summary: MeetingRecordingSummary
         do {
-            summary = try await services.meetingSession.stop()
+            if let target {
+                summary = try await services.meetingSession.stop(expecting: target)
+            } else {
+                summary = try await services.meetingSession.stop()
+            }
         } catch MeetingSessionError.notRecording {
             // The session may have stopped itself (every source failed) just before this stop.
             guard let expectedID = expected ?? target, let last = await services.meetingSession.lastStopSummary, last.header.id == expectedID else {
@@ -1188,7 +1206,7 @@ final class AppModel {
         guard let target else { return }
         stopGate.abandon(target)
         if case .recording(let id, _, _) = meetingState, id == target {
-            callExitBinder.recordingStarted(id)
+            callExitBinder.recordingStarted(id, at: (meetingStartedAt ?? Date()).timeIntervalSince1970 * 1000)
             callExitStatusChanged()
         }
     }
@@ -1355,7 +1373,7 @@ final class AppModel {
                 meetingElapsed = 0
             }
             if callExitBinder.recording != id {
-                callExitBinder.recordingStarted(id)
+                callExitBinder.recordingStarted(id, at: (meetingStartedAt ?? Date()).timeIntervalSince1970 * 1000)
                 callExitStatusChanged()
             }
             // A visible calendar reminder is answered by any recording start.

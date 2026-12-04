@@ -43,10 +43,12 @@ public enum CallBridgePhase: String, Sendable, Codable, Equatable, CaseIterable 
 
 /// One message from the extension (validated, size-limited).
 public enum CallBridgeMessage: Sendable, Equatable {
-    /// A phase change for one call session. `seq` increases per call session.
-    case call(id: String, seq: Int, phase: CallBridgePhase, provider: CallBridgeProvider)
-    /// Liveness plus the full list of call sessions the extension is tracking (non-terminal).
-    case heartbeat(extensionInstance: String, calls: [CallSnapshot])
+    /// A phase change for one call session. `seq` increases per call session. `at` is when
+    /// the extension observed it (milliseconds since 1970, this Mac's clock).
+    case call(id: String, seq: Int, phase: CallBridgePhase, provider: CallBridgeProvider, at: Double)
+    /// Liveness plus the full list of call sessions the extension is tracking (non-terminal),
+    /// as of `at`.
+    case heartbeat(extensionInstance: String, calls: [CallSnapshot], at: Double)
 
     public struct CallSnapshot: Sendable, Equatable, Codable {
         public var id: String
@@ -91,9 +93,10 @@ public enum CallBridgeMessage: Sendable, Equatable {
         var provider: CallBridgeProvider?
         var ext: String?
         var calls: [CallSnapshot]?
+        var at: Double?
     }
 
-    private static let allowedKeys: Set<String> = ["v", "type", "call", "seq", "phase", "provider", "ext", "calls"]
+    private static let allowedKeys: Set<String> = ["v", "type", "call", "seq", "phase", "provider", "ext", "calls", "at"]
     private static let allowedSnapshotKeys: Set<String> = ["call", "seq", "phase"]
 
     public static func decode(_ data: Data) throws -> CallBridgeMessage {
@@ -110,6 +113,7 @@ public enum CallBridgeMessage: Sendable, Equatable {
         }
         guard let wire = try? JSONDecoder().decode(Wire.self, from: data) else { throw DecodeError.malformed }
         guard wire.v == version else { throw DecodeError.unsupportedVersion }
+        guard let at = wire.at, at.isFinite, at > 0 else { throw DecodeError.malformed }
         switch wire.type {
         case "call":
             guard let id = wire.call, let seq = wire.seq, let phase = wire.phase, wire.calls == nil, wire.ext == nil else {
@@ -117,7 +121,7 @@ public enum CallBridgeMessage: Sendable, Equatable {
             }
             guard isValidIdentifier(id) else { throw DecodeError.invalidIdentifier }
             guard seq >= 0 else { throw DecodeError.malformed }
-            return .call(id: id, seq: seq, phase: phase, provider: wire.provider ?? .googleMeet)
+            return .call(id: id, seq: seq, phase: phase, provider: wire.provider ?? .googleMeet, at: at)
         case "heartbeat":
             guard let ext = wire.ext, wire.call == nil, wire.phase == nil else { throw DecodeError.malformed }
             guard isValidIdentifier(ext) else { throw DecodeError.invalidIdentifier }
@@ -127,7 +131,7 @@ public enum CallBridgeMessage: Sendable, Equatable {
                 guard isValidIdentifier(call.id) else { throw DecodeError.invalidIdentifier }
                 guard call.seq >= 0 else { throw DecodeError.malformed }
             }
-            return .heartbeat(extensionInstance: ext, calls: calls)
+            return .heartbeat(extensionInstance: ext, calls: calls, at: at)
         default:
             throw DecodeError.malformed
         }
@@ -136,10 +140,10 @@ public enum CallBridgeMessage: Sendable, Equatable {
     public func encoded() -> Data {
         let wire: Wire
         switch self {
-        case .call(let id, let seq, let phase, let provider):
-            wire = Wire(v: Self.version, type: "call", call: id, seq: seq, phase: phase, provider: provider)
-        case .heartbeat(let ext, let calls):
-            wire = Wire(v: Self.version, type: "heartbeat", ext: ext, calls: calls)
+        case .call(let id, let seq, let phase, let provider, let at):
+            wire = Wire(v: Self.version, type: "call", call: id, seq: seq, phase: phase, provider: provider, at: at)
+        case .heartbeat(let ext, let calls, let at):
+            wire = Wire(v: Self.version, type: "heartbeat", ext: ext, calls: calls, at: at)
         }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]

@@ -180,7 +180,7 @@ test("sessions: heartbeat lists only ids, seqs and phases (no codes or URLs)", (
   assert.deepEqual(Object.keys(hb.calls[0]).sort(), ["call", "phase", "seq"]);
   assert.ok(!JSON.stringify(hb).includes("abc-defg-hij"));
   const msg = s.pagePhase(1, "abc-defg-hij", "uiGone")[0];
-  assert.deepEqual(Object.keys(msg).sort(), ["call", "phase", "provider", "seq", "type", "v"]);
+  assert.deepEqual(Object.keys(msg).sort(), ["at", "call", "phase", "provider", "seq", "type", "v"]);
 });
 
 test("sessions: state survives a worker restart via storage", () => {
@@ -198,4 +198,48 @@ test("sessions: tab replacement (prerender) keeps the session", () => {
   s.tabReplaced(6, 5);
   assert.deepEqual(s.tabRemoved(5), []);
   assert.equal(s.tabRemoved(6)[0].call, call);
+});
+
+// Review regressions (simulated).
+
+test("tracker: Leave then Cancel in the chooser, then a reconnect, is not an exit", () => {
+  const t = new meet.MeetPageTracker({ intentSettleMs: 3000, goneDebounceMs: 1500 });
+  t.observe(true, 0);
+  t.leaveIntent(1000); // click Leave: host chooser opens
+  t.observe(true, 1200, true);
+  t.observe(true, 2500, true); // chooser still open: intent kept
+  t.observe(true, 3000, false); // Cancel: chooser closed, controls still there
+  t.observe(true, 6100, false); // settled: intent cleared
+  // Unrelated reconnect within the 30 s leave window.
+  t.observe(false, 9000);
+  assert.equal(t.observe(false, 11000), "uiGone");
+});
+
+test("tracker: host chooses Leave in the chooser -> confirmed left", () => {
+  const t = new meet.MeetPageTracker({ intentSettleMs: 3000, goneDebounceMs: 1500 });
+  t.observe(true, 0);
+  t.leaveIntent(1000);
+  t.observe(true, 1500, true);
+  t.observe(true, 6000, true); // deciding for a while
+  t.observe(false, 6200, false); // picked "Leave call": chooser and controls gone
+  assert.equal(t.observe(false, 7800, false), "left");
+});
+
+test("sessions: a late report from the previous meeting's document can't end the current one", () => {
+  const s = sessions();
+  s.pagePhase(1, "abc-defg-hij", "inCall", "abc-defg-hij", "docA00000001");
+  const out = s.pagePhase(1, "xyz-wxyz-xyz", "inCall", "xyz-wxyz-xyz", "docB00000001");
+  const callB = out[1].call;
+  // Delayed message from document A (tab URL is meeting B now).
+  assert.deepEqual(s.pagePhase(1, "abc-defg-hij", "inCall", "xyz-wxyz-xyz", "docA00000001"), []);
+  // Even if the URL check raced, a retired document is ignored.
+  assert.deepEqual(s.pagePhase(1, "abc-defg-hij", "inCall", "abc-defg-hij", "docA00000001"), []);
+  assert.equal(s.tabRemoved(1)[0].call, callB);
+});
+
+test("sessions: every message carries the observation time", () => {
+  const s = new meet.CallSessions({}, () => "id0000000001", () => 1234567);
+  const msg = s.pagePhase(1, "abc-defg-hij", "inCall")[0];
+  assert.equal(msg.at, 1234567);
+  assert.equal(s.heartbeat().at, 1234567);
 });
