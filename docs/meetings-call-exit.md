@@ -119,8 +119,9 @@ Don't work around these. An administrator would have to allow the extension id a
 - **Verified:**
   - 15 Node tests of the extension's pure logic, using simulated page states:
     `node --test Support/ChromeExtension/tests/*.test.js`.
-  - 29 Swift tests of the binder, protocol, native host and banners, using simulated events sent
+  - 30 Swift tests of the binder, protocol, native host, banners and the captured replay, using simulated events sent
     through the real framing/envelope path.
+  - A real Chrome for Testing run with the real extension and the real bundled `lvtool` host, against a synthetic Meet-like page served locally (no Google contact). It produced `left` (Leave with the tab open), `tabClosed`, `navigatedAway`, and `uiGone` → `inCall` → `lobby` exactly as designed. The capture is replayed by `CapturedChromiumBridgeReplayTests` (Fixtures/callbridge/chromium-synthetic-meet.jsonl).
   - The built `lvtool` binary, driven like Chrome drives it: it forwards valid frames as
     notifications, rejects a URL-carrying frame, posts `disconnected` once, writes nothing to
     stdout, and refuses a different extension origin.

@@ -425,3 +425,48 @@ enum ExtensionID {
         #expect(CallExitBinder.Status.integrationUnavailable.banner?.text.hasPrefix("Manual stop") == true)
     }
 }
+
+/// Replays envelopes CAPTURED from a real Chromium + real extension + real lvtool host run
+/// against a synthetic Meet-like page (Support/ChromeExtension/tests/chromium-synthetic-meet.e2e.js).
+/// Scenarios in order: (1) Leave with the tab still open, (2) tab closed, (3) navigated to
+/// another site, (4) controls vanished without Leave, returned, page reloaded, then tab closed.
+@Suite struct CapturedChromiumBridgeReplayTests {
+    @Test func capturedChromiumSequenceStopsOnlyOnConfirmedExits() throws {
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let text = try String(contentsOf: root.appendingPathComponent("Fixtures/callbridge/chromium-synthetic-meet.jsonl"), encoding: .utf8)
+        let envelopes = text.split(separator: "\n").map { CallBridgeEnvelope.decode(String($0)) }
+        #expect(envelopes.allSatisfy { $0 != nil }, "every captured envelope decodes")
+
+        var binder = CallExitBinder()
+        binder.setEnabled(true)
+        var now = 0.0
+        var recordings: [MeetingID] = []
+        var stops: [CallExitBinder.Decision] = []
+        var statuses: [CallExitBinder.Status] = []
+        func startRecording() {
+            let id = MeetingID()
+            recordings.append(id)
+            binder.recordingStarted(id)
+        }
+        startRecording()
+        for envelope in envelopes.compactMap({ $0 }) {
+            now += 1
+            let decisions = binder.receive(envelope, at: now)
+            statuses.append(binder.status)
+            if !decisions.isEmpty {
+                stops += decisions
+                binder.recordingEnded() // AppModel's stop path
+                startRecording() // the user starts the next scenario's recording
+            }
+        }
+        #expect(stops == [
+            .stop(recordings[0], .leftCall),
+            .stop(recordings[1], .tabClosed),
+            .stop(recordings[2], .navigatedAway),
+            .stop(recordings[3], .tabClosed),
+        ])
+        // Scenario 4's non-exits were visible as unconfirmed reminders, never stops.
+        #expect(statuses.contains(.ambiguous(.callUIGone)))
+        #expect(statuses.contains(.ambiguous(.backInLobby)))
+    }
+}
