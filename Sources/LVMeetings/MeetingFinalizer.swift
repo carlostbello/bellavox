@@ -22,6 +22,33 @@ public struct FinalizeProgress: Sendable, Equatable {
 public enum MeetingFinalizeError: Error, Sendable, Equatable {
     /// The meeting has no recorded source tracks.
     case noTracks
+    case stageFailed(Stage, reason: String)
+
+    public enum Stage: Sendable, Equatable {
+        case loadMeeting
+        case readAudio(CaptureSourceID)
+        case diarize(CaptureSourceID)
+        case transcribe(CaptureSourceID, startSeconds: Int)
+        case saveTranscript
+
+        public var description: String {
+            switch self {
+            case .loadMeeting: return "loading the meeting"
+            case .readAudio(let source): return "reading \(Self.trackName(source)) audio"
+            case .diarize(let source): return "identifying speakers on the \(Self.trackName(source)) track"
+            case .transcribe(let source, let start):
+                return "transcribing the \(Self.trackName(source)) track (chunk starting at \(start / 60)m \(start % 60)s)"
+            case .saveTranscript: return "saving the final transcript"
+            }
+        }
+
+        private static func trackName(_ source: CaptureSourceID) -> String {
+            switch source {
+            case .microphone: return "microphone"
+            case .systemAudio: return "system"
+            }
+        }
+    }
 }
 
 /// Post-call pipeline: per track, diarize and transcribe the whole track at meeting priority,
@@ -84,7 +111,7 @@ public struct MeetingFinalizer: Sendable {
 
     @discardableResult
     public func finalize(_ id: MeetingID, job: JobID = JobID(), progress: @escaping @Sendable (FinalizeProgress) -> Void = { _ in }) async throws -> DerivedTranscript {
-        let document = try await store.loadDocument(id)
+        let document = try await Self.atStage(.loadMeeting) { try await store.loadDocument(id) }
         let header = document.header
         let sources = header.sources
         guard !sources.isEmpty else { throw MeetingFinalizeError.noTracks }
@@ -123,9 +150,13 @@ public struct MeetingFinalizer: Sendable {
             for (unitIndex, unit) in units.enumerated() {
                 try Task.checkCancellation()
                 let offset = Double(unit.lowerBound) / CanonicalAudio.sampleRate
-                let unitSamples = try await store.readTrack(id, source: source, frames: unit)
+                let unitSamples = try await Self.atStage(.readAudio(source)) {
+                    try await store.readTrack(id, source: source, frames: unit)
+                }
                 let unitSpan = AudioSpan(samples: unitSamples, start: header.origin.adding(seconds: offset))
-                let asr = try await scheduler.transcribe(unitSpan, job: job, priority: .meeting, options: ASROptions(allowLongForm: true))
+                let asr = try await Self.atStage(.transcribe(source, startSeconds: Int(offset))) {
+                    try await scheduler.transcribe(unitSpan, job: job, priority: .meeting, options: ASROptions(allowLongForm: true))
+                }
                 words += asr.words.map {
                     TimedWord(text: $0.text, start: $0.start + offset, end: $0.end + offset, confidence: $0.confidence)
                 }
@@ -167,7 +198,7 @@ public struct MeetingFinalizer: Sendable {
             saturatedSources: saturated
         )
         progress(FinalizeProgress(stage: .publishing, source: nil, fraction: 0.98))
-        try await store.publishDerived(transcript, for: id)
+        try await Self.atStage(.saveTranscript) { try await store.publishDerived(transcript, for: id) }
         progress(FinalizeProgress(stage: .done, source: nil, fraction: 1))
         LVLog.meetings.info("finalize done job=\(job.description, privacy: .public) segments=\(transcript.segments.count, privacy: .public)")
         return transcript
@@ -195,7 +226,9 @@ public struct MeetingFinalizer: Sendable {
         echoParameters: EchoBleedClassifier.Parameters?,
         progress: @escaping @Sendable (Double) -> Void
     ) async throws -> PreparedTrack? {
-        let samples = try await store.readTrack(id, source: source)
+        let samples = try await Self.atStage(.readAudio(source)) {
+            try await store.readTrack(id, source: source)
+        }
         if samples.isEmpty { return nil }
         let energies = echoParameters.map {
             EchoFrameEnergies.compute(samples: samples, sampleRate: CanonicalAudio.sampleRate, parameters: $0)
@@ -207,9 +240,11 @@ public struct MeetingFinalizer: Sendable {
             try Task.checkCancellation()
             progress(0)
             do {
-                diarization = try await scheduler.diarize(AudioSpan(samples: samples, start: origin, gaps: gaps), job: job, options: DiarizationOptions(), progress: { p in
-                    progress(min(max(p, 0), 1))
-                })
+                diarization = try await Self.atStage(.diarize(source)) {
+                    try await scheduler.diarize(AudioSpan(samples: samples, start: origin, gaps: gaps), job: job, options: DiarizationOptions(), progress: { p in
+                        progress(min(max(p, 0), 1))
+                    })
+                }
             } catch let error as ModelError {
                 // Any model problem (absent, corrupt / hash mismatch, unexpected files, load
                 // failure, ...) degrades to an unattributed transcript instead of losing ASR.
@@ -218,6 +253,40 @@ public struct MeetingFinalizer: Sendable {
             }
         }
         return PreparedTrack(diarization: diarization, diarizerMissing: missing, units: ASRUnitPlanner.units(samples: samples), energies: energies)
+    }
+
+    private static func atStage<T>(_ stage: MeetingFinalizeError.Stage, operation: () async throws -> T) async throws -> T {
+        do {
+            return try await operation()
+        } catch let error as CancellationError {
+            throw error
+        } catch let error as ModelError {
+            // The app and diarizer fallback already handle typed model load/validation errors.
+            throw error
+        } catch let error as InferenceError {
+            let reason: String
+            switch error {
+            case .cancelled: throw error
+            case .decodeLimitExceeded: reason = "speech decoder reached its safety limit"
+            case .invalidModelOutput: reason = "the model could not produce a valid result"
+            case .audioTooShort: reason = "the audio chunk was too short"
+            case .schedulerShutDown: reason = "the inference engine stopped"
+            case .queueFull: reason = "the inference queue was full"
+            }
+            throw MeetingFinalizeError.stageFailed(stage, reason: reason)
+        } catch let error as StorageError {
+            let reason: String
+            switch error {
+            case .unsupportedSchema: reason = "unsupported data format"
+            case .notFound: reason = "required data was missing"
+            case .corrupt: reason = "data could not be decoded"
+            case .ioFailure: reason = "a file operation failed"
+            }
+            throw MeetingFinalizeError.stageFailed(stage, reason: reason)
+        } catch {
+            // Don't surface paths, localized exception messages or meeting content in diagnostics.
+            throw MeetingFinalizeError.stageFailed(stage, reason: "unexpected error")
+        }
     }
 
     /// Short, path-free description of a diarizer model failure for the log.

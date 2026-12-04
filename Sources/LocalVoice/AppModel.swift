@@ -2061,7 +2061,13 @@ final class AppModel {
         if let inference = error as? InferenceError, inference == .cancelled {
             return "Cancelled. The recording and any previous transcript are unchanged."
         }
-        if error is MeetingFinalizeError { return "This meeting has no recorded tracks." }
+        if let error = error as? MeetingFinalizeError {
+            switch error {
+            case .noTracks: return "This meeting has no recorded tracks."
+            case .stageFailed(let stage, let reason):
+                return "Finalize failed while \(stage.description): \(reason). The recording and previous transcript are unchanged."
+            }
+        }
         return "Finalize failed. The recording and any previous transcript are unchanged."
     }
 

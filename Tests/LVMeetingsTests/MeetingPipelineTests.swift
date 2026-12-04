@@ -146,6 +146,24 @@ import Testing
         #expect(await scheduler.transcribeCalls == 0) // fails fast, before any ASR
     }
 
+    @Test func transcriptionFailureIdentifiesTheStageWithoutPublishingOrExposingDetails() async throws {
+        let store = MemoryMeetingStore()
+        let header = MeetingFixtures.header(sources: [.microphone])
+        let samples = Signals.sine(frequency: 220, seconds: 2)
+        await store.seed(header: header, tracks: [.microphone: samples])
+        let scheduler = FakeScheduler()
+        await scheduler.setFailure(InferenceError.invalidModelOutput("private diagnostic"))
+        let finalizer = MeetingFinalizer(scheduler: scheduler, store: store)
+
+        await #expect(throws: MeetingFinalizeError.stageFailed(
+            .transcribe(.microphone, startSeconds: 0), reason: "the model could not produce a valid result"
+        )) {
+            try await finalizer.finalize(header.id)
+        }
+        #expect(await store.publishCount == 0)
+        #expect(await store.tracks[header.id]?[.microphone]?.count == samples.count)
+    }
+
     @Test func asrReadsBoundedWindowsInsteadOfHoldingTheTrack() async throws {
         let store = MemoryMeetingStore()
         let header = MeetingFixtures.header(sources: [.microphone])
