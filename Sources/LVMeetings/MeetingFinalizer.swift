@@ -70,6 +70,14 @@ public enum MeetingFinalizeError: Error, Sendable, Equatable {
 ///   units (≤ 30 s, cut at the quietest point near the end, see `ASRUnitPlanner`), so a dictation
 ///   job waits at most one unit. Diarization is one call per track, but the scheduler runs queued
 ///   dictation ASR between Sortformer chunks (`InferenceScheduler.diarize`).
+/// - Decoder budget: the TDT decoder throws `InferenceError.decodeLimitExceeded` on a runaway
+///   zero-duration symbol loop (more than `maxSymbolsPerFrame` symbols on one encoder frame).
+///   The real Parakeet export does this on roughly one 30 s unit per half hour of synthetic
+///   speech-like audio, and the loop depends on where the unit was cut. A failing unit is split
+///   at its quietest point near the middle and each piece retried, recursively; a piece of
+///   `minimumRetrySamples` or less that still fails is skipped (no words, treated as a gap, logged
+///   without content). If more than a quarter of a track would be skipped, the stage fails as
+///   before (`stageFailed(.transcribe…, "speech decoder reached its safety limit")`).
 ///
 /// Cross-track echo: when the microphone picks up the speakers, the far end would otherwise be
 /// transcribed twice. With `echoSuppression` enabled (the default) and both tracks present, each
@@ -85,6 +93,9 @@ public struct MeetingFinalizer: Sendable {
     private let attribute: WordAttributor
     private let segmentation: SegmentBuilder.Options
     private let echoSuppression: EchoSuppression
+
+    /// Audio this short (4 s) that still hits the decoder budget is skipped instead of split again.
+    public static let minimumRetrySamples = Int(4 * CanonicalAudio.sampleRate)
 
     public init(
         scheduler: any InferenceScheduling,
@@ -146,22 +157,25 @@ public struct MeetingFinalizer: Sendable {
             try Task.checkCancellation()
             progress(FinalizeProgress(stage: .transcribing, source: source, fraction: base + share * 0.4))
             var words: [TimedWord] = []
+            var skipped: [Range<Int>] = []
             let units = prepared.units
             for (unitIndex, unit) in units.enumerated() {
-                try Task.checkCancellation()
-                let offset = Double(unit.lowerBound) / CanonicalAudio.sampleRate
-                let unitSamples = try await Self.atStage(.readAudio(source)) {
-                    try await store.readTrack(id, source: source, frames: unit)
-                }
-                let unitSpan = AudioSpan(samples: unitSamples, start: header.origin.adding(seconds: offset))
-                let asr = try await Self.atStage(.transcribe(source, startSeconds: Int(offset))) {
-                    try await scheduler.transcribe(unitSpan, job: job, priority: .meeting, options: ASROptions(allowLongForm: true))
-                }
-                words += asr.words.map {
-                    TimedWord(text: $0.text, start: $0.start + offset, end: $0.end + offset, confidence: $0.confidence)
-                }
+                words += try await transcribeUnit(id, source: source, frames: unit, origin: header.origin, job: job, skipped: &skipped)
                 let done = Double(unitIndex + 1) / Double(units.count)
                 progress(FinalizeProgress(stage: .transcribing, source: source, fraction: base + share * (0.4 + 0.5 * done)))
+            }
+            if let first = skipped.first {
+                let skippedSamples = skipped.reduce(0) { $0 + $1.count }
+                let trackSamples = units.last?.upperBound ?? 0
+                // A decoder that loops nearly everywhere is broken, not unlucky: fail as before
+                // rather than replace the previous transcript with an almost empty one.
+                if skippedSamples * 4 > trackSamples {
+                    throw MeetingFinalizeError.stageFailed(
+                        .transcribe(source, startSeconds: first.lowerBound / CanonicalAudio.sampleRateInt),
+                        reason: Self.decodeLimitReason
+                    )
+                }
+                LVLog.meetings.warning("finalize: skipped audio the speech decoder could not transcribe source=\(source.rawValue, privacy: .public) pieces=\(skipped.count, privacy: .public) seconds=\(Double(skippedSamples) / CanonicalAudio.sampleRate, privacy: .public)")
             }
 
             try Task.checkCancellation()
@@ -173,8 +187,11 @@ public struct MeetingFinalizer: Sendable {
             } else {
                 attributions = words.map { _ in .unknown(source) }
             }
+            // Skipped audio counts as a gap, so no segment reads across the missing words.
             let gapRanges = gaps.map {
                 TimeRange(start: $0.start.seconds(since: header.origin), end: $0.end.seconds(since: header.origin))
+            } + skipped.map {
+                TimeRange(start: Double($0.lowerBound) / CanonicalAudio.sampleRate, end: Double($0.upperBound) / CanonicalAudio.sampleRate)
             }
             segments += SegmentBuilder.build(words: words, attributions: attributions, source: source, gaps: gapRanges, options: segmentation)
         }
@@ -255,6 +272,56 @@ public struct MeetingFinalizer: Sendable {
         return PreparedTrack(diarization: diarization, diarizerMissing: missing, units: ASRUnitPlanner.units(samples: samples), energies: energies)
     }
 
+    /// Transcribes `frames` of one track and returns its words in meeting seconds.
+    ///
+    /// The TDT decoder treats a runaway symbol loop as a typed error
+    /// (`InferenceError.decodeLimitExceeded`). The real export can hit it on one encoder frame of
+    /// an otherwise ordinary unit, and the loop depends on exactly where the audio was cut, so a
+    /// failing unit is split at its quietest point near the middle and each piece retried.
+    /// Pieces of `minimumRetrySamples` or less that still fail are appended to `skipped` (no
+    /// words) instead of failing the whole meeting.
+    private func transcribeUnit(
+        _ id: MeetingID,
+        source: CaptureSourceID,
+        frames: Range<Int>,
+        origin: HostTime,
+        job: JobID,
+        skipped: inout [Range<Int>]
+    ) async throws -> [TimedWord] {
+        try Task.checkCancellation()
+        let offset = Double(frames.lowerBound) / CanonicalAudio.sampleRate
+        let samples = try await Self.atStage(.readAudio(source)) {
+            try await store.readTrack(id, source: source, frames: frames)
+        }
+        let span = AudioSpan(samples: samples, start: origin.adding(seconds: offset))
+        let result: ASRResult? = try await Self.atStage(.transcribe(source, startSeconds: Int(offset))) {
+            do {
+                return try await scheduler.transcribe(span, job: job, priority: .meeting, options: ASROptions(allowLongForm: true))
+            } catch InferenceError.decodeLimitExceeded {
+                return nil
+            }
+        }
+        if let result {
+            return result.words.map {
+                TimedWord(text: $0.text, start: $0.start + offset, end: $0.end + offset, confidence: $0.confidence)
+            }
+        }
+        let pieces = samples.count > Self.minimumRetrySamples ? ASRUnitPlanner.split(samples: samples) : []
+        guard !pieces.isEmpty else {
+            skipped.append(frames.lowerBound..<(frames.lowerBound + samples.count))
+            return []
+        }
+        LVLog.meetings.info("finalize: decoder limit; retrying in pieces source=\(source.rawValue, privacy: .public) start=\(Int(offset), privacy: .public)s")
+        var words: [TimedWord] = []
+        for piece in pieces {
+            let range = (frames.lowerBound + piece.lowerBound)..<(frames.lowerBound + piece.upperBound)
+            words += try await transcribeUnit(id, source: source, frames: range, origin: origin, job: job, skipped: &skipped)
+        }
+        return words
+    }
+
+    static let decodeLimitReason = "speech decoder reached its safety limit"
+
     private static func atStage<T>(_ stage: MeetingFinalizeError.Stage, operation: () async throws -> T) async throws -> T {
         do {
             return try await operation()
@@ -267,7 +334,7 @@ public struct MeetingFinalizer: Sendable {
             let reason: String
             switch error {
             case .cancelled: throw error
-            case .decodeLimitExceeded: reason = "speech decoder reached its safety limit"
+            case .decodeLimitExceeded: reason = decodeLimitReason
             case .invalidModelOutput: reason = "the model could not produce a valid result"
             case .audioTooShort: reason = "the audio chunk was too short"
             case .schedulerShutDown: reason = "the inference engine stopped"

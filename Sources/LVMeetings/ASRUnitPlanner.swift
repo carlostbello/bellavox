@@ -28,6 +28,18 @@ public enum ASRUnitPlanner {
         return result
     }
 
+    /// Splits one unit in two at the quietest 100 ms frame whose centre lies in its middle half,
+    /// for a retry with differently cut audio. The two ranges are contiguous and cover every
+    /// sample. Returns `[]` when the input is too short to split (under four frames).
+    public static func split(samples: [Float], sampleRate: Double = CanonicalAudio.sampleRate) -> [Range<Int>] {
+        let count = samples.count
+        let frame = max(1, Int(0.1 * sampleRate))
+        guard count >= 4 * frame else { return [] }
+        let cut = quietestFrameStart(samples, from: count / 4 - frame / 2, to: count * 3 / 4 + frame / 2, frame: frame)
+        guard cut > 0, cut < count else { return [] }
+        return [0..<cut, cut..<count]
+    }
+
     /// Start index of the lowest-energy `frame`-long window whose start lies in `[from, to - frame]`.
     static func quietestFrameStart(_ samples: [Float], from: Int, to: Int, frame: Int) -> Int {
         let lo = max(0, from)
