@@ -1161,13 +1161,13 @@ final class AppModel {
         } catch MeetingSessionError.notRecording {
             // The session may have stopped itself (every source failed) just before this stop.
             guard let expectedID = expected ?? target, let last = await services.meetingSession.lastStopSummary, last.header.id == expectedID else {
-                if let target { stopGate.abandon(target) }
+                abandonStop(target)
                 lastMeetingMessage = "The meeting could not be stopped cleanly."
                 return
             }
             summary = last
         } catch {
-            if let target { stopGate.abandon(target) }
+            abandonStop(target)
             lastMeetingMessage = "The meeting could not be stopped cleanly."
             return
         }
@@ -1181,6 +1181,17 @@ final class AppModel {
     }
 
     // MARK: - Call-exit auto-stop
+
+    /// A stop that failed before taking effect: allow another attempt, and if the recording is
+    /// still running let a confirmed call exit stop it again (rebinding from scratch).
+    private func abandonStop(_ target: MeetingID?) {
+        guard let target else { return }
+        stopGate.abandon(target)
+        if case .recording(let id, _, _) = meetingState, id == target {
+            callExitBinder.recordingStarted(id)
+            callExitStatusChanged()
+        }
+    }
 
     /// Starts or stops listening to the optional Chrome bridge. Nothing is received unless the
     /// user opted in; turning it off mid-recording leaves that recording manual-only.
