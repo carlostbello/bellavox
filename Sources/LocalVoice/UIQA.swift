@@ -120,6 +120,12 @@ enum UIQA {
             model.windows.close(id: AppModel.onboardingWindowID)
             await pump()
 
+            if ProcessInfo.processInfo.environment["LV_UI_QA_ONLY"] == "capsule" {
+                await checkCapsuleStability()
+                let data = try? JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys])
+                try? data?.write(to: out.appendingPathComponent("report.json"))
+                return
+            }
             await checkNoAccessibilityMode()
 
             await checkWindow("meetings", open: { self.model.openMeetings() })
@@ -129,6 +135,7 @@ enum UIQA {
             for id in ["meetings", "history", "settings", AppModel.onboardingWindowID] { model.windows.close(id: id) }
             await pump()
             await checkOverlays()
+            await checkCapsuleStability()
 
             let data = try? JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys])
             try? data?.write(to: out.appendingPathComponent("report.json"))
@@ -344,6 +351,292 @@ enum UIQA {
             model.hud?.update(.idle)
         }
 
+        /// Capsule stability under code-driven input (synthesized NSEvents through the real
+        /// window and drag view; NOT physical pointer input). Measures the capsule's top-centre
+        /// drift across hover-style expand/collapse cycles, how far the grab point slips from
+        /// under the cursor while the capsule resizes mid-drag (hover toggles, timer width
+        /// change), and whether a drop outside every screen stays reachable.
+        func checkCapsuleStability() async {
+            guard let capsule = model.capsule else { return }
+            capsule.showRecording()
+            capsule.state.expanded = false
+            model.meetingElapsed = 3_590
+            await pump()
+            guard let window = capsule.panelForQA else { return }
+            var entry: [String: Any] = ["overlay": "capsule-stability"]
+            // The header's position: the top-leading corner of the panel.
+            func topCentre() -> NSPoint { NSPoint(x: window.frame.minX, y: window.frame.maxY) }
+            func drift(_ from: NSPoint) -> Double { Double(hypot(window.frame.minX - from.x, window.frame.maxY - from.y)) }
+
+            entry["contentMinSize"] = sizeDict(window.contentMinSize)
+            entry["contentMaxSize"] = sizeDict(window.contentMaxSize)
+            // Samples the frame every ~4 ms for `seconds`; returns the largest top-centre
+            // deviation from `reference` seen at any instant (catches transient jumps) and the
+            // number of distinct frames observed.
+            func sample(_ seconds: Double, from reference: NSPoint) async -> (Double, Int) {
+                var worst = 0.0
+                var frames = Set<String>()
+                let end = ProcessInfo.processInfo.systemUptime + seconds
+                while ProcessInfo.processInfo.systemUptime < end {
+                    worst = max(worst, drift(reference))
+                    frames.insert(NSStringFromRect(window.frame))
+                    try? await Task.sleep(for: .milliseconds(4))
+                }
+                return (worst, frames.count)
+            }
+
+            // 0. Where does the content sit while the window resizes? Snapshots mid-animation.
+            for (label, expand) in [("expand", true), ("collapse", false)] {
+                withAnimation(.snappy) { capsule.state.expanded = expand }
+                for ms in [0, 40, 100, 200, 400] {
+                    if ms > 0 { try? await Task.sleep(for: .milliseconds(ms == 40 ? 40 : ms - [0, 40, 100, 200, 400][[0, 40, 100, 200, 400].firstIndex(of: ms)! - 1])) }
+                    snapshot(window, "capsule-anim-\(label)-\(ms)ms")
+                }
+            }
+            await pump(0.4)
+            if ProcessInfo.processInfo.environment["LV_UI_QA_ANIM_ONLY"] == "1" {
+                report.append(entry)
+                capsule.hide()
+                return
+            }
+
+            // 1. Expand/collapse cycles in place.
+            let start = topCentre()
+            var cycleDrift: [Double] = []
+            var transient = 0.0
+            var distinctFrames = 0
+            for _ in 0..<12 {
+                capsule.state.expanded = true
+                let (a, fa) = await sample(0.35, from: start)
+                capsule.state.expanded = false
+                let (b, fb) = await sample(0.35, from: start)
+                transient = max(transient, a, b)
+                distinctFrames = max(distinctFrames, fa, fb)
+                cycleDrift.append(drift(start))
+            }
+            entry["cycleDriftMax"] = cycleDrift.max() ?? 0
+            entry["cycleDriftLast"] = cycleDrift.last ?? 0
+            entry["cycleTransientMax"] = transient
+            entry["cycleDistinctFramesPerHalfCycleMax"] = distinctFrames
+
+            // 2. Drag with resizes mid-drag: grab point must stay under the cursor.
+            guard let region = dragViews(in: window.contentView).first else {
+                entry["error"] = "no drag region"
+                report.append(entry)
+                return
+            }
+            var cursor = window.convertPoint(toScreen: region.convert(NSPoint(x: 12, y: region.bounds.midY), to: nil))
+            // Slip of the grab point relative to the header (top-leading corner).
+            let grab = NSPoint(x: cursor.x - window.frame.minX, y: cursor.y - window.frame.maxY)
+            send(.leftMouseDown, cursor, window)
+            var slip: [Double] = []
+            for step in 0..<24 {
+                cursor.x -= 9
+                cursor.y -= 6
+                send(.leftMouseDragged, cursor, window)
+                if step == 4 || step == 14 { capsule.state.expanded.toggle() }
+                if step == 9 { model.meetingElapsed = 3_600 } // MM:SS -> H:MM:SS widens the pill
+                if step % 3 == 0 {
+                    // Let animations and layout run mid-drag, sampling the grab-point slip.
+                    let end = ProcessInfo.processInfo.systemUptime + 0.12
+                    while ProcessInfo.processInfo.systemUptime < end {
+                        slip.append(Double(hypot(cursor.x - window.frame.minX - grab.x, cursor.y - window.frame.maxY - grab.y)))
+                        try? await Task.sleep(for: .milliseconds(4))
+                    }
+                }
+                slip.append(Double(hypot(cursor.x - window.frame.minX - grab.x, cursor.y - window.frame.maxY - grab.y)))
+            }
+            send(.leftMouseUp, cursor, window)
+            await pump(0.5)
+            entry["dragSlipMax"] = slip.max() ?? 0
+            entry["dragSlipFinal"] = slip.last ?? 0
+            let dropped = topCentre()
+
+            // 3. After the drop: timer ticks and expand/collapse must not move it.
+            var afterDrop: [Double] = []
+            for i in 0..<8 {
+                model.meetingElapsed = 3_601 + Double(i)
+                capsule.state.expanded.toggle()
+                await pump(0.35)
+                afterDrop.append(drift(dropped))
+            }
+            capsule.state.expanded = false
+            await pump(0.4)
+            afterDrop.append(drift(dropped))
+            entry["afterDropDriftMax"] = afterDrop.max() ?? 0
+
+            // 4. Drop far outside every screen: the capsule must end up on a visible screen.
+            let union = NSScreen.screens.reduce(NSRect.null) { $0.union($1.frame) }
+            cursor = window.convertPoint(toScreen: region.convert(NSPoint(x: 12, y: region.bounds.midY), to: nil))
+            send(.leftMouseDown, cursor, window)
+            for _ in 0..<6 {
+                cursor.x += union.width / 4
+                cursor.y += union.height / 4
+                send(.leftMouseDragged, cursor, window)
+            }
+            send(.leftMouseUp, cursor, window)
+            await pump(0.5)
+            capsule.state.expanded = true
+            await pump(0.4)
+            let onScreen = NSScreen.screens.contains { $0.visibleFrame.insetBy(dx: -1, dy: -1).contains(window.frame) }
+            entry["offscreenDropVisible"] = onScreen
+            entry["finalFrame"] = rectDict(window.frame)
+            entry["screens"] = NSScreen.screens.map { rectDict($0.visibleFrame) }
+            capsule.state.expanded = false
+            await pump(0.4)
+            // 5. Hover through the controller with a QA pointer (the real cursor can't be moved
+            //    here): spurious exits while inside, entry from every edge, drag during the
+            //    hover animation, release inside vs outside.
+            var pointer = NSPoint.zero
+            var buttons = 0
+            capsule.pointerLocationForQA = { pointer }
+            capsule.mouseButtonsForQA = { buttons }
+            defer {
+                capsule.pointerLocationForQA = nil
+                capsule.mouseButtonsForQA = nil
+            }
+            // Drags the capsule's header to put its top-leading corner at `target`.
+            func dragHeader(to target: NSPoint) async {
+                guard let r = dragViews(in: window.contentView).first else { return }
+                var c = window.convertPoint(toScreen: r.convert(NSPoint(x: 12, y: r.bounds.midY), to: nil))
+                let offset = NSPoint(x: c.x - window.frame.minX, y: c.y - window.frame.maxY)
+                let goal = NSPoint(x: target.x + offset.x, y: target.y + offset.y)
+                send(.leftMouseDown, c, window)
+                for i in 1...10 {
+                    let t = CGFloat(i) / 10
+                    send(.leftMouseDragged, NSPoint(x: c.x + (goal.x - c.x) * t, y: c.y + (goal.y - c.y) * t), window)
+                }
+                c = goal
+                send(.leftMouseUp, c, window)
+                await pump(0.6)
+            }
+            capsule.state.expanded = false
+            await pump(0.6)
+            let mainVisible = (NSScreen.main ?? NSScreen.screens[0]).visibleFrame
+            await dragHeader(to: NSPoint(x: mainVisible.midX - 60, y: mainVisible.midY + 100))
+            entry["hoverTestsStartFrame"] = rectDict(window.frame)
+            var flips = 0
+            var last = capsule.state.expanded
+            func watch(_ seconds: Double) async {
+                let end = ProcessInfo.processInfo.systemUptime + seconds
+                while ProcessInfo.processInfo.systemUptime < end {
+                    if capsule.state.expanded != last { flips += 1; last = capsule.state.expanded }
+                    try? await Task.sleep(for: .milliseconds(5))
+                }
+            }
+            var edgeResults: [String: Any] = [:]
+            for (edge, inset) in [("left", NSPoint(x: 1, y: -16)), ("right", NSPoint(x: -1, y: -16)), ("top", NSPoint(x: 40, y: -1)), ("bottom", NSPoint(x: 40, y: -31))] {
+                capsule.state.expanded = false
+                await pump(0.6)
+                let small = window.frame
+                pointer = NSPoint(x: (inset.x > 0 || edge == "top" || edge == "bottom" ? small.minX : small.maxX) + inset.x, y: small.maxY + inset.y)
+                flips = 0; last = capsule.state.expanded
+                capsule.hoverChanged(true)
+                await watch(0.05)
+                // Spurious exit/enter churn while the panel resizes under a still pointer.
+                for _ in 0..<5 { capsule.hoverChanged(false); await watch(0.03); capsule.hoverChanged(true); await watch(0.03) }
+                capsule.hoverChanged(false)
+                await watch(1.0)
+                let big = window.frame
+                edgeResults[edge] = [
+                    "flipsWhileInside": flips,
+                    "expandedAfter": capsule.state.expanded,
+                    "pointerInsideExpanded": big.contains(pointer),
+                    "headerMoved": Double(hypot(big.minX - small.minX, big.maxY - small.maxY)),
+                ]
+                // Leave for real: exactly one collapse.
+                pointer = NSPoint(x: big.maxX + 40, y: big.minY - 40)
+                flips = 0
+                capsule.hoverChanged(false)
+                await watch(1.0)
+                (edgeResults[edge] as? [String: Any]).map { var e = $0; e["flipsAfterLeaving"] = flips; e["collapsedAfterLeaving"] = !capsule.state.expanded; edgeResults[edge] = e }
+            }
+            entry["hoverEdges"] = edgeResults
+
+            // Drag starting while the hover expand animates; hover events during the drag
+            // are ignored; release outside -> collapses only after the grace period.
+            capsule.state.expanded = false
+            await pump(0.6)
+            let region2 = dragViews(in: window.contentView).first
+            if let region2 {
+                var c = window.convertPoint(toScreen: region2.convert(NSPoint(x: 12, y: region2.bounds.midY), to: nil))
+                pointer = c
+                capsule.hoverChanged(true)
+                buttons = 1
+                send(.leftMouseDown, c, window)
+                let grab2 = NSPoint(x: c.x - window.frame.minX, y: c.y - window.frame.maxY)
+                var slip2 = 0.0
+                flips = 0; last = capsule.state.expanded
+                for step in 0..<20 {
+                    c.x += 7; c.y -= 5
+                    pointer = c
+                    send(.leftMouseDragged, c, window)
+                    if step % 4 == 0 { capsule.hoverChanged(false) } // ignored while dragging
+                    if step == 10 { model.meetingElapsed += 1 }
+                    await watch(0.03)
+                    slip2 = max(slip2, Double(hypot(c.x - window.frame.minX - grab2.x, c.y - window.frame.maxY - grab2.y)))
+                }
+                buttons = 0
+                send(.leftMouseUp, c, window)
+                entry["dragDuringHoverSlipMax"] = slip2
+                entry["dragDuringHoverFlips"] = flips
+                // Release inside: stays expanded.
+                await watch(1.0)
+                entry["releaseInsideStaysExpanded"] = capsule.state.expanded
+                // Pointer leaves: collapses once.
+                flips = 0
+                pointer = NSPoint(x: window.frame.maxX + 50, y: window.frame.minY - 50)
+                capsule.hoverChanged(false)
+                await watch(1.0)
+                entry["leaveAfterDragCollapsed"] = !capsule.state.expanded
+                entry["leaveAfterDragFlips"] = flips
+
+                // Release with the pointer outside the panel (fast flick): stays expanded during
+                // the post-drop grace, then collapses once.
+                capsule.hoverChanged(true)
+                await pump(0.5)
+                var c2 = window.convertPoint(toScreen: region2.convert(NSPoint(x: 12, y: region2.bounds.midY), to: nil))
+                pointer = c2
+                buttons = 1
+                send(.leftMouseDown, c2, window)
+                for _ in 0..<5 { c2.x -= 10; send(.leftMouseDragged, c2, window) }
+                pointer = NSPoint(x: window.frame.maxX + 80, y: window.frame.minY - 80)
+                buttons = 0
+                send(.leftMouseUp, c2, window)
+                flips = 0; last = capsule.state.expanded
+                await watch(0.2)
+                entry["releaseOutsideExpandedDuringGrace"] = capsule.state.expanded
+                await watch(1.2)
+                entry["releaseOutsideCollapsed"] = !capsule.state.expanded
+                entry["releaseOutsideFlips"] = flips
+            }
+
+            // Controls are outside the drag region: hit-test the lower rows of the expanded capsule.
+            capsule.state.expanded = true
+            await pump(0.6)
+            if let content = window.contentView {
+                var controlHits: [String] = []
+                for fy in [0.45, 0.65, 0.85] {
+                    for fx in [0.15, 0.5, 0.85] {
+                        let p = NSPoint(x: content.bounds.width * fx, y: content.bounds.height * (1 - fy))
+                        let hit = content.hitTest(p)
+                        controlHits.append(hit is PanelDragRegion.DragView ? "drag" : "other")
+                    }
+                }
+                entry["lowerRowsHitDragRegion"] = controlHits.filter { $0 == "drag" }.count
+                let headerHit = content.hitTest(NSPoint(x: 20, y: content.bounds.height - 14))
+                entry["headerIsDragRegion"] = headerHit is PanelDragRegion.DragView
+                snapshot(window, "capsule-expanded-final")
+            }
+            capsule.state.expanded = false
+            await pump(0.6)
+            entry["isKeyAfter"] = window.isKeyWindow
+            entry["appActive"] = NSApp.isActive
+            entry["visibleAfter"] = window.isVisible
+            report.append(entry)
+            capsule.hide()
+        }
+
         func overlay(_ name: String, window: NSWindow?, dragClick: Bool) async {
             guard let window else {
                 report.append(["overlay": name, "error": "not shown"])
@@ -371,14 +664,14 @@ enum UIQA {
                 }
                 send(.leftMouseUp, screen, window)
                 await pump()
-                entry["dragDelta"] = ["dx": window.frame.midX - before.midX, "dy": window.frame.maxY - before.maxY]
+                entry["dragDelta"] = ["dx": window.frame.minX - before.minX, "dy": window.frame.maxY - before.maxY]
                 if name.hasPrefix("capsule-recording") {
                     // The dropped position must survive a hover expand/collapse.
                     model.capsule?.state.expanded.toggle()
                     await pump()
                     model.capsule?.state.expanded.toggle()
                     await pump()
-                    entry["afterResizeDelta"] = ["dx": window.frame.midX - before.midX, "dy": window.frame.maxY - before.maxY]
+                    entry["afterResizeDelta"] = ["dx": window.frame.minX - before.minX, "dy": window.frame.maxY - before.maxY]
                 }
                 snapshot(window, "overlay-\(name)-dragged")
             }

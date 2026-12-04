@@ -1,6 +1,7 @@
 import AppKit
 import LVCore
 import LVMeetings
+import LVOverlay
 import Observation
 import SwiftUI
 
@@ -39,8 +40,19 @@ final class MeetingCapsuleController {
     let state = MeetingCapsuleState()
     private let model: AppModel
     private var panel: OverlayPanel?
-    private var anchor: NSPoint?
+    /// Sole owner of the panel frame (the hosting view doesn't size the window).
+    private var placement = CapsulePlacement()
     private var dismissTask: Task<Void, Never>?
+    /// Latest content size reported by SwiftUI.
+    private var contentSize: CGSize = .zero
+    private var pendingShrink: Task<Void, Never>?
+    private var hoverCollapse: Task<Void, Never>?
+    private var dragEndedAt: Double?
+    #if DEBUG
+    /// QA hook: the harness can't move the real cursor (no event-posting permission).
+    var pointerLocationForQA: (() -> NSPoint)?
+    var mouseButtonsForQA: (() -> Int)?
+    #endif
 
     init(model: AppModel) {
         self.model = model
@@ -52,6 +64,9 @@ final class MeetingCapsuleController {
 
     func showRecording() {
         dismissTask?.cancel()
+        // Called on every recording-state update (levels, issues): only the first call changes
+        // anything, so an active capsule is never collapsed, reordered or moved by it.
+        guard state.mode != .recording || panel?.isVisible != true else { return }
         if state.mode != .recording { state.expanded = false }
         state.mode = .recording
         present()
@@ -89,6 +104,8 @@ final class MeetingCapsuleController {
 
     func hide() {
         dismissTask?.cancel()
+        hoverCollapse?.cancel()
+        pendingShrink?.cancel()
         state.mode = .hidden
         state.expanded = false
         state.flash = nil
@@ -122,18 +139,85 @@ final class MeetingCapsuleController {
         let panel = self.panel ?? makePanel()
         self.panel = panel
         panel.hiddenFromCapture = model.settings.hideOverlaysFromScreenSharing
-        if anchor == nil {
+        if placement.anchor == nil {
             // First show: top centre of the active screen, before SwiftUI reports its size.
-            resize(to: panel.frame.size)
+            apply(size: contentSize.width > 0 ? contentSize : panel.frame.size, immediately: true)
         }
-        panel.orderFrontRegardless()
+        if !panel.isVisible { panel.orderFrontRegardless() }
     }
 
-    /// Records where the user dropped the capsule so later hover resizes and timer/level
-    /// updates grow it from there instead of snapping it back.
+    // MARK: Drag
+
+    fileprivate func capsuleDragBegan() {
+        placement.beginDrag()
+        hoverCollapse?.cancel()
+        pendingShrink?.cancel()
+    }
+
+    /// Commits where the user dropped the capsule (clamped onto a visible screen), so later
+    /// hover resizes and timer/level updates grow it from there instead of snapping it back.
     fileprivate func capsuleDragEnded() {
         guard let panel else { return }
-        anchor = NSPoint(x: panel.frame.midX, y: panel.frame.maxY)
+        let frame = placement.endDrag(frame: panel.frame, screens: Self.visibleScreens())
+        if frame != panel.frame { panel.setFrame(frame, display: true) }
+        dragEndedAt = ProcessInfo.processInfo.systemUptime
+        // The latest content size may have been deferred or changed during the drag.
+        apply(size: contentSize, immediately: false)
+        // Re-evaluate hover once the pointer has settled.
+        if state.mode == .recording, state.expanded { scheduleHoverCollapse() }
+    }
+
+    // MARK: Hover
+
+    /// SwiftUI hover events are triggers only. Expanding is immediate; collapsing waits and then
+    /// checks the pointer against the panel's real frame, so a resize that moves the hover
+    /// target under a stationary pointer (or a spurious exit) can't make it oscillate.
+    func hoverChanged(_ hovering: Bool) {
+        guard state.mode == .recording, !placement.dragging else { return }
+        if hovering {
+            hoverCollapse?.cancel()
+            hoverCollapse = nil
+            if !state.expanded { withAnimation(.snappy) { state.expanded = true } }
+        } else if state.expanded {
+            scheduleHoverCollapse()
+        }
+    }
+
+    private func scheduleHoverCollapse() {
+        hoverCollapse?.cancel()
+        hoverCollapse = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(CapsuleHoverPolicy.collapseDelay))
+                guard !Task.isCancelled, let self else { return }
+                guard self.state.mode == .recording, self.state.expanded, let panel = self.panel else { return }
+                let since = self.dragEndedAt.map { ProcessInfo.processInfo.systemUptime - $0 }
+                if CapsuleHoverPolicy.shouldCollapse(
+                    pointerInPanel: panel.frame.contains(self.pointerLocation()),
+                    dragging: self.placement.dragging,
+                    mouseButtonsDown: self.mouseButtons() != 0,
+                    secondsSinceDragEnded: since
+                ) {
+                    withAnimation(.snappy) { self.state.expanded = false }
+                    self.hoverCollapse = nil
+                    return
+                }
+                // Still inside (or busy): keep watching until the pointer really leaves.
+            }
+        }
+    }
+
+    private func pointerLocation() -> NSPoint {
+        #if DEBUG
+        if let qa = pointerLocationForQA { return qa() }
+        #endif
+        return NSEvent.mouseLocation
+    }
+
+    private func mouseButtons() -> Int {
+        #if DEBUG
+        if let qa = mouseButtonsForQA { return qa() }
+        #endif
+        return NSEvent.pressedMouseButtons
     }
 
     private func makePanel() -> OverlayPanel {
@@ -142,27 +226,74 @@ final class MeetingCapsuleController {
         // dragging never fires; the recording header has its own native drag region instead.
         panel.isMovableByWindowBackground = false
         let view = MeetingCapsuleView(model: model, state: state, controller: self) { [weak self] size in
-            self?.resize(to: size)
+            self?.contentSizeChanged(size)
         }
-        panel.contentView = NSHostingView(rootView: view)
+        let hosting = NSHostingView(rootView: view)
+        // The controller is the only writer of the panel frame. As the window's content view,
+        // NSHostingView is a second writer: it pins the content min/max size to its intrinsic
+        // size and animates the window size itself on layout (`updateAnimatedWindowSize`),
+        // growing from the bottom-left origin while the controller places the frame from the
+        // anchor — the source of the jumping. Hosted inside a plain container it only fills
+        // the bounds it is given.
+        //
+        // The hosting view also never changes size: if its bounds grow while the expand
+        // animation runs, it animates its root from the centre of the new bounds (the header
+        // visibly slid down and sideways on every hover). It sits at a fixed size pinned to the
+        // container's top-leading corner, and the panel — the clip — grows and shrinks around it.
+        hosting.sizingOptions = []
+        let container = NSView(frame: NSRect(origin: .zero, size: panel.frame.size))
+        container.wantsLayer = true
+        container.layer?.masksToBounds = true
+        let canvas = Self.hostingCanvas
+        hosting.frame = NSRect(x: 0, y: container.bounds.height - canvas.height, width: canvas.width, height: canvas.height)
+        hosting.autoresizingMask = [.minYMargin, .maxXMargin] // keep the top-leading corner pinned
+        container.addSubview(hosting)
+        panel.contentView = container
         return panel
     }
 
-    /// Keeps the capsule's top edge and horizontal centre fixed while it grows or shrinks.
-    private func resize(to size: CGSize) {
+    /// Fixed SwiftUI canvas, larger than any capsule mode (cards are at most ~360 pt wide).
+    private static let hostingCanvas = CGSize(width: 1200, height: 900)
+
+    private func contentSizeChanged(_ size: CGSize) {
+        guard size.width > 0, size.height > 0 else { return }
+        contentSize = size
+        // Next main-queue turn: never resize the window from inside SwiftUI's update pass.
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.contentSize == size else { return }
+            self.apply(size: size, immediately: false)
+        }
+    }
+
+    /// Places the panel for `size` at the committed top-leading anchor. Grows apply at once
+    /// (content is pinned top-leading, so nothing moves); shrinks wait for the collapse
+    /// animation so the content isn't clipped. Unchanged frames are not re-applied, so timer
+    /// and meter updates never touch the window.
+    private func apply(size: CGSize, immediately: Bool) {
         guard let panel, size.width > 0, size.height > 0 else { return }
-        if let anchor {
-            // Follow the user if they dragged the capsule.
-            let current = NSPoint(x: panel.frame.midX, y: panel.frame.maxY)
-            if abs(current.x - anchor.x) > 1 || abs(current.y - anchor.y) > 1 { self.anchor = current }
+        let plan = immediately ? (now: size, later: nil) : CapsuleHoverPolicy.resizePlan(current: panel.frame.size, target: size, dragging: placement.dragging)
+        pendingShrink?.cancel()
+        pendingShrink = nil
+        setFrame(for: plan.now)
+        if let later = plan.later {
+            pendingShrink = Task { [weak self] in
+                try? await Task.sleep(for: .seconds(CapsuleHoverPolicy.shrinkDelay))
+                guard !Task.isCancelled, let self else { return }
+                self.pendingShrink = nil
+                self.setFrame(for: later)
+            }
         }
-        if anchor == nil, let screen = NSScreen.main ?? NSScreen.screens.first {
-            anchor = NSPoint(x: screen.visibleFrame.midX, y: screen.visibleFrame.maxY - 10)
-        }
-        guard let anchor else { return }
-        let frame = NSRect(x: anchor.x - size.width / 2, y: anchor.y - size.height, width: size.width, height: size.height)
-        panel.setFrame(frame, display: true)
-        self.anchor = NSPoint(x: frame.midX, y: frame.maxY)
+    }
+
+    private func setFrame(for size: CGSize) {
+        guard let panel else { return }
+        let preferred = (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame
+        guard let frame = placement.frame(for: size, current: panel.frame, screens: Self.visibleScreens(), preferred: preferred) else { return }
+        if frame != panel.frame { panel.setFrame(frame, display: true) }
+    }
+
+    private static func visibleScreens() -> [CGRect] {
+        NSScreen.screens.map(\.visibleFrame)
     }
 }
 
@@ -180,11 +311,13 @@ struct MeetingCapsuleView: View {
             .overlay(RoundedRectangle(cornerRadius: state.expanded ? 14 : 20).strokeBorder(Color.primary.opacity(0.08)))
             .fixedSize()
             .onGeometryChange(for: CGSize.self) { $0.size } action: { sizeChanged($0) }
-            .onHover { hovering in
-                if state.mode == .recording { withAnimation(.snappy) { state.expanded = hovering } }
-            }
+            .onHover { controller.hoverChanged($0) }
             .animation(.snappy, value: state.expanded)
             .controlSize(.small)
+            // Pinned to the panel's top-leading corner (the anchor): while the panel grows
+            // ahead of the expand animation, or stays large until a collapse finishes, the
+            // header stays exactly where it was instead of being centred in the window.
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
 
     @ViewBuilder private var content: some View {
@@ -237,6 +370,7 @@ struct MeetingCapsuleView: View {
             .overlay {
                 PanelDragRegion(
                     onClick: { withAnimation(.snappy) { state.expanded.toggle() } },
+                    onDragBegan: { controller.capsuleDragBegan() },
                     onDragEnded: { controller.capsuleDragEnded() }
                 )
             }
@@ -361,7 +495,7 @@ struct MeetingCapsuleView: View {
                     }
                 }
                 .contentShape(Rectangle())
-                .overlay { PanelDragRegion(onDragEnded: { controller.capsuleDragEnded() }) }
+                .overlay { PanelDragRegion(onDragBegan: { controller.capsuleDragBegan() }, onDragEnded: { controller.capsuleDragEnded() }) }
                 Spacer(minLength: 8)
                 Button { model.dismissCalendarReminder() } label: { Image(systemName: "xmark") }
                     .buttonStyle(.borderless)
@@ -418,7 +552,7 @@ struct MeetingCapsuleView: View {
                 }
             }
             .contentShape(Rectangle())
-            .overlay { PanelDragRegion(onDragEnded: { controller.capsuleDragEnded() }) }
+            .overlay { PanelDragRegion(onDragBegan: { controller.capsuleDragBegan() }, onDragEnded: { controller.capsuleDragEnded() }) }
             HStack(spacing: 6) {
                 Button {
                     Task { await model.startMeetingFromOffer() }
@@ -450,7 +584,7 @@ struct MeetingCapsuleView: View {
                         .frame(maxWidth: 320, alignment: .leading)
                 }
                 .contentShape(Rectangle())
-                .overlay { PanelDragRegion(onDragEnded: { controller.capsuleDragEnded() }) }
+                .overlay { PanelDragRegion(onDragBegan: { controller.capsuleDragBegan() }, onDragEnded: { controller.capsuleDragEnded() }) }
                 Spacer(minLength: 8)
                 Button { controller.hide() } label: { Image(systemName: "xmark") }
                     .buttonStyle(.borderless)

@@ -42,12 +42,14 @@ let package = Package(
         .target(name: "LVDictation", dependencies: ["LVCore", "LVText"], swiftSettings: strict),
         .target(name: "LVMeetings", dependencies: ["LVCore", "LVText", "LVDSP", "LVDiarization"], swiftSettings: strict),
         .target(name: "LVBrandAssets", resources: [.copy("Artwork")], swiftSettings: strict),
+        // Pure overlay geometry/hover policy (meeting capsule), testable without AppKit.
+        .target(name: "LVOverlay", swiftSettings: strict),
         .executableTarget(
             name: "LocalVoice",
             dependencies: [
                 "LVCore", "LVModelAssets", "LVStorage", "LVDSP", "LVInference", "LVParakeet",
                 "LVDiarization", "LVCapture", "LVInput", "LVDelivery", "LVText", "LVCleanup",
-                "LVDictation", "LVMeetings", "LVBrandAssets",
+                "LVDictation", "LVMeetings", "LVBrandAssets", "LVOverlay",
             ],
             swiftSettings: strict
         ),
@@ -76,6 +78,7 @@ let package = Package(
         .testTarget(name: "LVTextTests", dependencies: ["LVText", "LVCore"]),
         .testTarget(name: "LVCleanupTests", dependencies: ["LVCleanup", "LVTestSupport", "LVCore"]),
         .testTarget(name: "LVDictationTests", dependencies: ["LVDictation", "LVTestSupport", "LVCore"]),
+        .testTarget(name: "LVOverlayTests", dependencies: ["LVOverlay"]),
         .testTarget(name: "LVMeetingsTests", dependencies: ["LVMeetings", "LVDSP", "LVTestSupport", "LVCore"]),
     ]
 )

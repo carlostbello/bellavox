@@ -102,22 +102,28 @@ struct AppBadge: View {
 /// key or activates the app.
 struct PanelDragRegion: NSViewRepresentable {
     var onClick: () -> Void = {}
+    var onDragBegan: () -> Void = {}
     var onDragEnded: () -> Void = {}
 
     func makeNSView(context: Context) -> DragView {
         let view = DragView()
         view.onClick = onClick
+        view.onDragBegan = onDragBegan
         view.onDragEnded = onDragEnded
         return view
     }
 
     func updateNSView(_ view: DragView, context: Context) {
         view.onClick = onClick
+        view.onDragBegan = onDragBegan
         view.onDragEnded = onDragEnded
     }
 
     final class DragView: NSView {
         var onClick: () -> Void = {}
+        /// Fires once when a press turns into a drag (past the click slop), before the first
+        /// move, so the owner can stop resizing from its anchor while the user moves the panel.
+        var onDragBegan: () -> Void = {}
         var onDragEnded: () -> Void = {}
         private var lastMouse: NSPoint?
         private var dragged = false
@@ -145,6 +151,7 @@ struct PanelDragRegion: NSViewRepresentable {
         override func mouseDragged(with event: NSEvent) {
             guard let window, let last = lastMouse, let now = screenPoint(event) else { return }
             if !dragged, hypot(now.x - pressOrigin.x, now.y - pressOrigin.y) < Self.clickSlop { return }
+            if !dragged { onDragBegan() }
             dragged = true
             // Incremental deltas keep the grab point under the cursor even if the capsule
             // resizes mid-drag (timer digits, warnings, hover).
