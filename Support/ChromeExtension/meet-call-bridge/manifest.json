@@ -1,0 +1,22 @@
+{
+  "manifest_version": 3,
+  "name": "BellaVox Meet Call Bridge",
+  "version": "1.0.0",
+  "description": "Tells the BellaVox app on this Mac when you leave a Google Meet call, so a recording can stop. Local only: no network, no page content.",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAxf38yb/7cexSbHk+Kux/36xqqL5UJ7llpqJ23f1RvO9IjH+/w70u/3Ej7CFAX4aP4YA6Xq6VqMO2bBQEQdpVniAfDYYLcNCQs89wRhMXQISlUn8OluwY2lvzyHixWzFmk6ozXX/KeOSX/3gTl2c72AjcTMaLKZ+ipv4DQtlloOO7cEwj+jUwVL3o121Pt71w7/Lg/UNAQCX/iES9leoVRgJ3oro/ndPIFgaTc9O1OCozKKcAXkZwtWvGJt3uR3kdWtSjDEZwRiJHmvwQW0SisBnlxmeJMO6nRmYjID3Lw9BHb/M9uoZXe4E3BCeWQCEiCv/ys4bdMPguE/KFyFDZJQIDAQAB",
+  "minimum_chrome_version": "116",
+  "permissions": ["nativeMessaging", "storage"],
+  "host_permissions": ["https://meet.google.com/*"],
+  "background": { "service_worker": "background.js" },
+  "content_scripts": [
+    {
+      "matches": ["https://meet.google.com/*"],
+      "js": ["meet-state.js", "content.js"],
+      "run_at": "document_idle",
+      "all_frames": false
+    }
+  ],
+  "content_security_policy": {
+    "extension_pages": "script-src 'self'; object-src 'none'; connect-src 'none'"
+  }
+}
