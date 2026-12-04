@@ -257,16 +257,16 @@ struct ContractTypeTests {
         #expect(corrupt.showCalendarReminders)
     }
 
-    @Test func stopOnCallExitIsOptInAndNeverInferred() throws {
-        #expect(!AppSettings().stopRecordingOnCallExit)
-        // Older settings files (no key) and corrupt values stay off.
-        let old = try JSONDecoder().decode(AppSettings.self, from: Data(#"{"offerToRecordCalls":true}"#.utf8))
-        #expect(!old.stopRecordingOnCallExit)
-        let corrupt = try JSONDecoder().decode(AppSettings.self, from: Data(#"{"stopRecordingOnCallExit":"yes"}"#.utf8))
-        #expect(!corrupt.stopRecordingOnCallExit)
-        var on = AppSettings()
-        on.stopRecordingOnCallExit = true
-        #expect(try JSONDecoder().decode(AppSettings.self, from: JSONEncoder().encode(on)).stopRecordingOnCallExit)
+    @Test func settingsFromTheRemovedMeetConnectorBuildStillDecode() throws {
+        // A settings file written by the short-lived Meet call-exit build carries
+        // `stopRecordingOnCallExit`. It must decode without resetting anything else.
+        let json = #"{"offerToRecordCalls":false,"liveRollingTranscription":false,"meetingRetentionDays":45,"stopRecordingOnCallExit":true}"#
+        let decoded = try JSONDecoder().decode(AppSettings.self, from: Data(json.utf8))
+        #expect(!decoded.offerToRecordCalls)
+        #expect(!decoded.liveRollingTranscription)
+        #expect(decoded.meetingRetentionDays == 45)
+        let reencoded = try JSONSerialization.jsonObject(with: JSONEncoder().encode(decoded)) as? [String: Any]
+        #expect(reencoded?["stopRecordingOnCallExit"] == nil)
     }
 
     @Test func rollingTranscriptAndDocumentStateRoundTrip() throws {

@@ -23,7 +23,6 @@ commands:
   search        <query> [options]      (see `lvtool search --help`)
   meetings      list|show|chapters|notes|search   read-only meetings CLI (see `lvtool meetings --help`)
   mcp           [--root <dir>]         read-only MCP server on stdin/stdout (see `lvtool mcp --help`)
-  call-bridge   install|uninstall|status   optional Google Meet (Chrome) call-exit bridge host
 
 environment:
   LV_MODELS_DIR  model root searched first (then ~/Library/Application Support/LocalVoice/Models)
@@ -54,11 +53,6 @@ case "meetings":
     exitStatus = await MeetingsCommand.run(subcommandArguments)
 case "mcp":
     exitStatus = await MCPCommand.run(subcommandArguments)
-case "call-bridge":
-    exitStatus = await CallBridgeCommand.run(subcommandArguments)
-case let argument? where argument.hasPrefix("chrome-extension://"):
-    // Chrome native messaging launch: `lvtool chrome-extension://<id>/ [--parent-window=N]`.
-    exitStatus = await CallBridgeCommand.run(commandLineArguments)
 case "help", "-h", "--help":
     print(usageText)
     exitStatus = 0

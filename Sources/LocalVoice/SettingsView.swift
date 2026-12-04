@@ -192,35 +192,6 @@ struct SettingsView: View {
                     .foregroundStyle(.secondary)
             }
 
-            Section("Stop when the call ends") {
-                Toggle(isOn: $model.settings.stopRecordingOnCallExit) {
-                    Text("Stop recording when I leave a Google Meet call (Chrome)")
-                    Text("Needs the optional BellaVox Meet Call Bridge extension in Chrome. Recording stops only on a confirmed exit of the one Meet call it is following: you press Leave (even with the tab still open), close that tab, or the tab leaves the call page. Silence, mute or the microphone going idle never stop a recording.")
-                }
-                LabeledContent("Chrome connector") {
-                    Text(callBridgeHostStatus).foregroundStyle(.secondary)
-                }
-                if model.settings.stopRecordingOnCallExit {
-                    LabeledContent("Extension") {
-                        Text(callBridgeContactStatus).foregroundStyle(.secondary)
-                    }
-                }
-                HStack {
-                    Button(model.callBridgeHostState == .installed ? "Reinstall Chrome Connector\u{2026}" : "Set Up Chrome Connector\u{2026}") {
-                        model.installChromeCallBridge()
-                    }
-                    if model.callBridgeHostState != .notInstalled {
-                        Button("Remove Connector") { model.uninstallChromeCallBridge() }
-                    }
-                }
-                if let message = model.callBridgeMessage {
-                    Text(message).font(.caption).foregroundStyle(.secondary)
-                }
-                Text("Leaving with the tab open counts only when you press Meet's Leave button. If the call controls vanish for another reason (reconnecting, removed, host ended the call), or Chrome quits, BellaVox shows an \u{201C}Unconfirmed\u{201D} Stop reminder and keeps recording. With more than one Meet call open, or without the extension, stopping stays manual. Nothing is uploaded: the extension sends only a random call id and whether you are in the call. Managed Chrome may block unpacked extensions or user-level native messaging; then stopping stays manual.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-
             Section("Pasting") {
                 Toggle("Restore the previous clipboard after pasting", isOn: $model.settings.restoreClipboard)
             }
@@ -396,21 +367,6 @@ struct SettingsView: View {
     /// "Keep meetings: Forever" for 0, otherwise "Keep meetings for 90 days".
     static func retentionLabel(_ prefix: String, days: Int) -> String {
         days <= 0 ? "\(prefix): Forever" : "\(prefix) for \(days) day\(days == 1 ? "" : "s")"
-    }
-
-    private var callBridgeHostStatus: String {
-        switch model.callBridgeHostState {
-        case .installed: return "Installed"
-        case .stale: return "Installed for another copy of BellaVox — set it up again"
-        case .notInstalled: return "Not set up"
-        }
-    }
-
-    private var callBridgeContactStatus: String {
-        guard let contact = model.lastCallBridgeContact else {
-            return "Not heard from yet (it reports while you are in a Meet call)"
-        }
-        return "Last report " + contact.formatted(date: .omitted, time: .standard)
     }
 
     private var calendarStatus: String {

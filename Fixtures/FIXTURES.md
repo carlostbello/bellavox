@@ -87,12 +87,3 @@ converted files to the runner. Nothing here runs in the app or in `swift test`.
 - LibriSpeech ASR corpus, V. Panayotov, G. Chen, D. Povey, S. Khudanpur, 2015. OpenSLR SLR12,
   CC BY 4.0.
 - AMI Meeting Corpus, University of Edinburgh and the AMI Consortium, CC BY 4.0.
-
-## callbridge/chromium-synthetic-meet.jsonl
-
-Envelopes (one JSON object per line, as posted by `lvtool call-bridge`) captured from a real
-Chrome for Testing run with the real Meet Call Bridge extension and the real bundled `lvtool`
-native host, driven against a **synthetic** Meet-like page served locally by Playwright
-(`Support/ChromeExtension/tests/chromium-synthetic-meet.e2e.js`); no Google service was
-contacted. Contains only random ids, sequence numbers and phases. Replayed by
-`CapturedChromiumBridgeReplayTests`.
