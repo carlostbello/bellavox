@@ -3,7 +3,7 @@ import SwiftUI
 
 /// Borderless, non-activating floating panel shared by every overlay (HUD, meeting capsule,
 /// Paste Last picker). It never activates Local Voice, joins all Spaces and full-screen apps,
-/// and is excluded from screen sharing and screenshots while `hiddenFromCapture` is on.
+/// and requests exclusion from capture while `hiddenFromCapture` is on.
 ///
 /// `acceptsKey` is true only for the picker, which needs typing and arrow keys; a non-activating
 /// panel can become key without stealing activation from the app the user is working in, so
@@ -33,12 +33,41 @@ final class OverlayPanel: NSPanel {
     override var canBecomeKey: Bool { acceptsKey }
     override var canBecomeMain: Bool { false }
 
-    /// `NSWindow.sharingType = .none` keeps the overlay out of screen shares, recordings and
-    /// screenshots (Settings › Hide overlays from screen shares, on by default).
+    /// Some capture methods ignore `.none`; this preference is not a privacy guarantee.
     var hiddenFromCapture: Bool {
         get { sharingType == .none }
         set { sharingType = newValue ? .none : .readOnly }
     }
+}
+
+/// On some macOS versions, a realized window can't be made shareable again after `.none`.
+/// If AppKit rejects the change, move the existing view into a fresh panel at the same location.
+@MainActor
+func updateOverlaySharing<Panel: NSPanel>(_ panel: Panel, hidden: Bool, makePanel: () -> Panel) -> Panel {
+    let sharing: NSWindow.SharingType = hidden ? .none : .readOnly
+    guard panel.sharingType != sharing else { return panel }
+    panel.sharingType = sharing
+    guard panel.sharingType != sharing else { return panel }
+
+    let replacement = makePanel()
+    replacement.sharingType = sharing
+    replacement.ignoresMouseEvents = panel.ignoresMouseEvents
+    replacement.setFrame(panel.frame, display: false)
+    let content = panel.contentView
+    let delegate = panel.delegate
+    let visible = panel.isVisible
+    let key = panel.isKeyWindow
+    panel.delegate = nil
+    panel.orderOut(nil)
+    panel.contentView = nil
+    replacement.contentView = content
+    if key {
+        replacement.makeKeyAndOrderFront(nil)
+    } else if visible {
+        replacement.orderFrontRegardless()
+    }
+    replacement.delegate = delegate
+    return replacement
 }
 
 /// Display name and icon for an app bundle identifier, resolved locally through Launch Services

@@ -134,9 +134,16 @@ struct MenuContent: View {
         .disabled(model.startingMeeting || model.isMeetingStopping)
         Button("Meetings…") { model.openMeetings() }
         Divider()
+        Toggle("Demo Mode", isOn: Binding(
+            get: { model.demoMode },
+            set: { model.setDemoMode($0) }
+        ))
         Button("About BellaVox") { Brand.showAbout() }
         Button("Settings…") { model.openSettings() }
-        Button("Run Setup Assistant…") { model.openOnboarding() }
+        Button("Run Setup Assistant…") {
+            // Order the setup window after the status menu finishes handling the click.
+            DispatchQueue.main.async { model.openOnboarding() }
+        }
         Divider()
         Button("Quit BellaVox") { NSApp.terminate(nil) }
             .keyboardShortcut("q")

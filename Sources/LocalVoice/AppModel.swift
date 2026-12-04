@@ -99,6 +99,9 @@ final class AppModel {
     /// On-device model availability independent of the cleanup toggle (shown during setup).
     var appleIntelligenceAvailability: CleanupAvailability = .unavailable(reason: "checking")
     var settings = AppSettings()
+    /// A temporary screen-sharing override. Quitting restores the saved overlay preference.
+    private(set) var demoMode = false
+    var hideOverlaysFromCapture: Bool { settings.hideOverlaysFromScreenSharing && !demoMode }
     var dictionary: [DictionaryEntry] = []
     var history: [DictationEntry] = []
     var finalizeStates: [MeetingID: FinalizeUIState] = [:]
@@ -1001,11 +1004,17 @@ final class AppModel {
         await reloadHistory()
     }
 
-    /// `NSWindow.sharingType = .none` on every overlay while the setting is on.
+    func setDemoMode(_ enabled: Bool) {
+        demoMode = enabled
+        applyOverlayPrivacy()
+    }
+
+    /// Applies the effective sharing preference to existing overlay windows.
     func applyOverlayPrivacy() {
-        let hidden = settings.hideOverlaysFromScreenSharing
+        let hidden = hideOverlaysFromCapture
         hud?.applyPrivacy(hidden)
         capsule?.applyPrivacy(hidden)
+        pasteLastPicker?.applyPrivacy(hidden)
     }
 
     func deleteAllHistory() async {

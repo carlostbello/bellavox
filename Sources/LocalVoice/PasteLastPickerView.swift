@@ -90,7 +90,7 @@ final class PasteLastPickerController: NSObject, NSWindowDelegate {
 
         let panel = self.panel ?? makePanel()
         self.panel = panel
-        panel.hiddenFromCapture = model.settings.hideOverlaysFromScreenSharing
+        panel.hiddenFromCapture = model.hideOverlaysFromCapture
         if let userOrigin, NSScreen.screens.contains(where: { $0.visibleFrame.intersects(NSRect(origin: userOrigin, size: panel.frame.size)) }) {
             // Reopen where the user last dropped it.
             panel.setFrameOrigin(userOrigin)
@@ -106,6 +106,13 @@ final class PasteLastPickerController: NSObject, NSWindowDelegate {
     func close() {
         removeKeyMonitor()
         panel?.orderOut(nil)
+    }
+
+    func applyPrivacy(_ hidden: Bool) {
+        guard let panel else { return }
+        self.panel = updateOverlaySharing(panel, hidden: hidden) {
+            OverlayPanel(size: panel.frame.size, acceptsKey: true)
+        }
     }
 
     private func makePanel() -> OverlayPanel {

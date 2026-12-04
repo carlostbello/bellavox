@@ -19,8 +19,7 @@ final class WindowManager: NSObject, NSWindowDelegate {
     /// shrunk. Every view shown here must scroll or reflow within `minSize`.
     func show<Content: View>(id: String, title: String, size: NSSize, minSize: NSSize, @ViewBuilder content: () -> Content) {
         if let existing = windows[id] {
-            activate()
-            existing.makeKeyAndOrderFront(nil)
+            present(existing)
             return
         }
         let controller = NSHostingController(rootView: content())
@@ -37,8 +36,7 @@ final class WindowManager: NSObject, NSWindowDelegate {
         window.center()
         windows[id] = window
         minimumSizes[ObjectIdentifier(window)] = minSize
-        activate()
-        window.makeKeyAndOrderFront(nil)
+        present(window)
         window.contentMinSize = minSize
     }
 
@@ -86,9 +84,13 @@ final class WindowManager: NSObject, NSWindowDelegate {
         }
     }
 
-    private func activate() {
+    private func present(_ window: NSWindow) {
         NSApp.setActivationPolicy(.regular)
+        if window.isMiniaturized { window.deminiaturize(nil) }
         NSApp.activate()
+        window.makeKeyAndOrderFront(nil)
+        // Activation can lag behind ordering, especially for menu bar extras.
+        if !NSApp.isActive { window.orderFrontRegardless() }
     }
 }
 

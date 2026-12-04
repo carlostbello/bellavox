@@ -92,7 +92,7 @@ private final class HUDMoveRelay {
 
 @MainActor
 final class HUDController {
-    private let panel: HUDPanel
+    private var panel: HUDPanel
     private let hosting: NSHostingView<HUDView>
     private let viewModel: HUDViewModel
     private let level: @Sendable () -> Float
@@ -117,7 +117,17 @@ final class HUDController {
             moved: { [relay] in relay.moved() }
         )
         hosting = NSHostingView(rootView: view)
-        panel = HUDPanel(
+        panel = Self.makePanel()
+        panel.sharingType = model.hideOverlaysFromCapture ? .none : .readOnly
+        panel.contentView = hosting
+        relay.moved = { [weak self] in
+            guard let self else { return }
+            self.userOrigin = self.panel.frame.origin
+        }
+    }
+
+    private static func makePanel() -> HUDPanel {
+        let panel = HUDPanel(
             contentRect: NSRect(x: 0, y: 0, width: 320, height: 48),
             styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
@@ -132,22 +142,15 @@ final class HUDController {
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
         panel.ignoresMouseEvents = true
         panel.isReleasedWhenClosed = false
-        // Excluded from screen sharing until settings say otherwise (default on).
-        panel.sharingType = .none
-        panel.contentView = hosting
-        relay.moved = { [weak self] in
-            guard let self else { return }
-            self.userOrigin = self.panel.frame.origin
-        }
+        return panel
     }
 
     #if DEBUG
     var panelForQA: NSWindow { panel }
     #endif
 
-    /// Settings › Hide overlays from screen shares.
     func applyPrivacy(_ hidden: Bool) {
-        panel.sharingType = hidden ? .none : .readOnly
+        panel = updateOverlaySharing(panel, hidden: hidden, makePanel: Self.makePanel)
     }
 
     /// Shows `text` in place of the title while dictation is recording, for the confirmation

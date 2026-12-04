@@ -33,8 +33,7 @@ final class MeetingCapsuleState {
 /// Floating, non-activating meeting pill (`OverlayPanel`): recording dot, live `MM:SS` and level
 /// bars; hover or click expands it to Mute Mic / Stop / Open in BellaVox plus the live copy
 /// actions. Also hosts the "Call detected" offer, the calendar reminder and the finished card
-/// (Open / Copy Agent Prompt / Copy Transcript). Hidden from screen sharing while the overlay
-/// privacy setting is on.
+/// (Open / Copy Agent Prompt / Copy Transcript). Requests exclusion from capture when enabled.
 @MainActor
 final class MeetingCapsuleController {
     let state = MeetingCapsuleState()
@@ -113,7 +112,10 @@ final class MeetingCapsuleController {
     }
 
     func applyPrivacy(_ hidden: Bool) {
-        panel?.hiddenFromCapture = hidden
+        guard let panel else { return }
+        self.panel = updateOverlaySharing(panel, hidden: hidden) {
+            OverlayPanel(size: panel.frame.size, acceptsKey: false)
+        }
     }
 
     func flash(_ text: String) {
@@ -138,7 +140,7 @@ final class MeetingCapsuleController {
     private func present() {
         let panel = self.panel ?? makePanel()
         self.panel = panel
-        panel.hiddenFromCapture = model.settings.hideOverlaysFromScreenSharing
+        panel.hiddenFromCapture = model.hideOverlaysFromCapture
         if placement.anchor == nil {
             // First show: top centre of the active screen, before SwiftUI reports its size.
             apply(size: contentSize.width > 0 ? contentSize : panel.frame.size, immediately: true)

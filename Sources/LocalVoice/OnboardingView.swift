@@ -504,7 +504,7 @@ private struct DefaultsStep: View {
                 Text("Privacy and meetings").font(.headline)
                 DefaultToggle(
                     title: "Hide floating overlays from screen shares",
-                    detail: "The dictation HUD, meeting capsule and Paste Last picker stay out of screen sharing, recordings and screenshots.",
+                    detail: "Asks macOS to hide floating overlays from screen sharing. Some sharing apps ignore this setting.",
                     isOn: $model.settings.hideOverlaysFromScreenSharing
                 )
                 DefaultToggle(

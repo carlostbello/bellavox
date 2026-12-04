@@ -146,8 +146,16 @@ struct SettingsView: View {
             }
 
             Section("Overlays and meetings") {
-                Toggle("Hide overlays from screen shares", isOn: $model.settings.hideOverlaysFromScreenSharing)
-                Text("The dictation HUD, meeting capsule and Paste Last picker are left out of screen sharing, recordings and screenshots.")
+                Toggle("Demo Mode", isOn: Binding(
+                    get: { model.demoMode },
+                    set: { model.setDemoMode($0) }
+                ))
+                Text("Allows the dictation indicator, meeting capsule, and history picker to appear in screen sharing. Resets when you quit BellaVox.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Toggle("Request to hide overlays from screen shares", isOn: $model.settings.hideOverlaysFromScreenSharing)
+                    .disabled(model.demoMode)
+                Text("Some screen-sharing apps ignore this setting. Meetings and Settings windows are shareable either way.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 Toggle("Offer to record when a call starts", isOn: $model.settings.offerToRecordCalls)

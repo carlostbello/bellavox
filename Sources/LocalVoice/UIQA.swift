@@ -113,6 +113,12 @@ enum UIQA {
         }
 
         func run() async {
+            if ProcessInfo.processInfo.environment["LV_UI_QA_ONLY"] == "window-sharing" {
+                await checkSetupAndDemoMode()
+                let data = try? JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys])
+                try? data?.write(to: out.appendingPathComponent("report.json"))
+                return
+            }
             await UIQA.seed(model)
             await model.reloadHistory()
             await pump(1)
@@ -143,6 +149,54 @@ enum UIQA {
         }
 
         // MARK: Windows
+
+        func checkSetupAndDemoMode() async {
+            await pump()
+            let setupID = AppModel.onboardingWindowID
+            model.windows.close(id: setupID)
+            model.openSettings()
+            model.openOnboarding()
+            await pump()
+            let setup = model.windows.window(id: setupID)
+            let settings = model.windows.window(id: "settings")
+            let openedInFront = NSApp.orderedWindows.first { $0 === setup || $0 === settings } === setup
+            settings?.makeKeyAndOrderFront(nil)
+            model.openOnboarding()
+            await pump()
+            let reopenedInFront = NSApp.orderedWindows.first { $0 === setup || $0 === settings } === setup
+
+            model.capsule?.showRecording()
+            model.hud?.update(.recording(mode: .handsFree, muted: false))
+            model.openPasteLastPicker()
+            await pump()
+            func windows() -> [NSWindow] {
+                [model.capsule?.panelForQA, model.hud?.panelForQA, model.pasteLastPicker?.panelForQA].compactMap { $0 }
+            }
+            let overlays = windows()
+            let hiddenByDefault = overlays.allSatisfy { $0.sharingType == .none }
+            let frames = overlays.map(\.frame)
+            model.setDemoMode(true)
+            await pump(0.1)
+            let shareableDuringDemo = windows().allSatisfy { $0.isVisible && $0.sharingType == .readOnly }
+            let framesUnchanged = windows().map(\.frame) == frames
+            model.setDemoMode(false)
+            report.append([
+                "check": "window-sharing",
+                "setupOpenedInFront": setup != nil && openedInFront,
+                "setupReopenedInFront": setup != nil && reopenedInFront,
+                "overlaysChecked": overlays.count,
+                "hiddenByDefault": hiddenByDefault,
+                "shareableDuringDemo": shareableDuringDemo,
+                "framesUnchanged": framesUnchanged,
+                "hiddenAfterDemo": windows().allSatisfy { $0.isVisible && $0.sharingType == .none },
+                "savedHidePreferenceUnchanged": model.settings.hideOverlaysFromScreenSharing,
+            ])
+            model.pasteLastPicker?.close()
+            model.capsule?.hide()
+            model.hud?.update(.idle)
+            model.windows.close(id: setupID)
+            model.windows.close(id: "settings")
+        }
 
         func checkWindow(_ id: String, open: () -> Void) async {
             open()
