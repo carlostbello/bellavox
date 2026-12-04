@@ -12,7 +12,10 @@
 # Environment: LV_VERSION (default 0.1.0), LV_BUILD (default: git commit count).
 #
 # Output bundle (exactly): Contents/{Info.plist, MacOS/{BellaVox, lvtool},
-#   Resources/{ModelManifest.json, ThirdPartyNotices.md, AppIcon.icns, Artwork/}, _CodeSignature/}.
+#   Resources/{ModelManifest.json, ThirdPartyNotices.md, AppIcon.icns, Artwork/,
+#   ChromeExtension/meet-call-bridge/}, _CodeSignature/}.
+# The optional Meet call-bridge Chrome extension (plain JS/JSON, no code Chrome downloads) is
+# sealed with the app so Settings can reveal it for chrome://extensions → Load unpacked.
 # `lvtool` ships beside the app so users can run
 #   BellaVox.app/Contents/MacOS/lvtool mcp | search ...
 # It is signed (hardened runtime, no entitlements) before the bundle is sealed.
@@ -89,6 +92,8 @@ cp Support/ModelManifest.json "$APP/Contents/Resources/ModelManifest.json"
 cp Support/ThirdPartyNotices.md "$APP/Contents/Resources/ThirdPartyNotices.md"
 cp Support/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
 cp -R Sources/LVBrandAssets/Artwork "$APP/Contents/Resources/Artwork"
+mkdir -p "$APP/Contents/Resources/ChromeExtension"
+cp -R Support/ChromeExtension/meet-call-bridge "$APP/Contents/Resources/ChromeExtension/meet-call-bridge"
 
 sed -e "s|@VERSION@|$VERSION|g" -e "s|@BUILD@|$BUILD|g" -e "s|@GIT_SHA@|$GIT_SHA|g" \
     Support/Info.plist.in > "$APP/Contents/Info.plist"

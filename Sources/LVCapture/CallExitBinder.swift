@@ -323,3 +323,56 @@ public struct MeetingStopGate: Sendable, Equatable {
         if inFlight == id { inFlight = nil }
     }
 }
+
+// MARK: - User-facing text
+
+extension CallExitBinder.ConfirmedExit {
+    /// Shown on the finished card after an automatic stop.
+    public var stopDescription: String {
+        switch self {
+        case .leftCall: return "Stopped automatically: you left the Google Meet call."
+        case .tabClosed: return "Stopped automatically: the Google Meet tab was closed."
+        case .navigatedAway: return "Stopped automatically: the Google Meet tab left the call page."
+        }
+    }
+}
+
+extension CallExitBinder.Status {
+    public struct Banner: Sendable, Equatable {
+        public var text: String
+        /// Needs the user's attention (ambiguous end evidence): keep visible with a Stop button.
+        public var isReminder: Bool
+    }
+
+    /// Capsule line while recording; nil when auto-stop is off or not recording.
+    public var banner: Banner? {
+        switch self {
+        case .disabled, .notRecording:
+            return nil
+        case .integrationUnavailable:
+            return Banner(text: "Manual stop: no Google Meet call reported by the BellaVox Chrome extension.", isReminder: false)
+        case .waitingForCall:
+            return Banner(text: "Auto-stop will follow the Google Meet call you join in Chrome.", isReminder: false)
+        case .bound:
+            return Banner(text: "Auto-stop on: recording stops when you leave this Google Meet call.", isReminder: false)
+        case .conflict:
+            return Banner(text: "Manual stop: more than one Google Meet call is open, so BellaVox can't tell which one this is.", isReminder: false)
+        case .stopping(let exit):
+            switch exit {
+            case .leftCall: return Banner(text: "You left the Google Meet call. Stopping…", isReminder: false)
+            case .tabClosed: return Banner(text: "The Google Meet tab closed. Stopping…", isReminder: false)
+            case .navigatedAway: return Banner(text: "The Google Meet tab left the call. Stopping…", isReminder: false)
+            }
+        case .ambiguous(let reason):
+            let detail: String
+            switch reason {
+            case .callUIGone: detail = "Google Meet's call controls disappeared without Leave"
+            case .backInLobby: detail = "The Google Meet tab is back on the join screen"
+            case .bridgeDisconnected: detail = "Chrome stopped reporting (quit, crashed, or the extension was turned off)"
+            case .bridgeSilent: detail = "Chrome hasn't reported for a while"
+            case .callNoLongerReported: detail = "The extension no longer reports this call"
+            }
+            return Banner(text: "Unconfirmed: the call may have ended. \(detail). Still recording — Stop if the meeting is over.", isReminder: true)
+        }
+    }
+}

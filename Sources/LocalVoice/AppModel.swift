@@ -126,7 +126,17 @@ final class AppModel {
     var meetingElapsed: TimeInterval = 0
     var meetingMicMuted = false
     /// The call app that triggered "Call detected" stopped using the microphone mid-recording.
+    /// Mic activity is NOT a reliable end-of-call signal (mute, silence and device switches look
+    /// the same), so this only shows an "unconfirmed" Stop reminder and never stops anything.
     var callEndedWhileRecording = false
+    /// Opt-in call-exit auto-stop (Google Meet in Chrome via the bridge extension).
+    var callExitStatus: CallExitBinder.Status = .disabled
+    /// Last time the Chrome bridge sent a message (Settings status line). Not persisted.
+    var lastCallBridgeContact: Date?
+    var callBridgeHostState: ChromeNativeHostInstaller.InstallState = .notInstalled
+    var callBridgeMessage: String?
+    /// Meetings stopped automatically by a confirmed call exit, and how.
+    var callExitStops: [MeetingID: CallExitBinder.ConfirmedExit] = [:]
     /// Meetings known to have a finalized transcript (enables the capsule's copy actions).
     var readyTranscripts: Set<MeetingID> = []
     /// A meeting the Meetings window should select when it next appears.
@@ -165,6 +175,10 @@ final class AppModel {
     @ObservationIgnored private var calendarSuppression = CalendarPromptSuppression()
     @ObservationIgnored private var callMonitorRunning = false
     @ObservationIgnored private var callEventsTask: Task<Void, Never>?
+    @ObservationIgnored private var callExitBinder = CallExitBinder()
+    @ObservationIgnored private var callBridgeListener: CallBridgeListener?
+    /// One stop (drain + finalize) per recording, whichever path asks first.
+    @ObservationIgnored private var stopGate = MeetingStopGate()
     @ObservationIgnored private var notesTasks: [MeetingID: Task<Void, Never>] = [:]
     /// Bumped on every transcript text edit/delete/restore and every finalize. A notes/chapters
     /// run persists only if the generation it started from is still current, so a run that
@@ -304,6 +318,8 @@ final class AppModel {
                 try? await Task.sleep(for: .milliseconds(200))
                 guard let self, !Task.isCancelled else { return }
                 if self.meetingState.isRecording {
+                    self.callExitBinder.tick(now: ProcessInfo.processInfo.systemUptime)
+                    self.callExitStatusChanged()
                     let levels = await self.services.meetingSession.sourceLevels()
                     self.meetingLevels = levels
                     if levels.contains(where: { $0.source == .systemAudio && $0.looksDigitallySilent }) {
@@ -842,6 +858,7 @@ final class AppModel {
         settingsLoaded = true
         applyOverlayPrivacy()
         updateCallMonitoring()
+        updateCallBridge()
         updateCalendarReminderMonitoring()
         reconcileInputShortcuts()
         await services.applySettings(settings)
@@ -853,6 +870,7 @@ final class AppModel {
         guard settingsLoaded else { return }
         applyOverlayPrivacy()
         updateCallMonitoring()
+        updateCallBridge()
         updateCalendarReminderMonitoring()
         reconcileInputShortcuts()
         let snapshot = settings
@@ -1120,10 +1138,19 @@ final class AppModel {
     /// session stopping itself (every source failed): if that stop already finished, its summary
     /// is taken from the session instead of reporting a failure.
     func stopMeeting(finalizeAfter: Bool, expecting expected: MeetingID? = nil) async {
+        // One stop per recording: a manual Stop, a confirmed call exit and a total source loss
+        // can race; the first owns the drain and the single finalize, the rest return here.
+        let target = activeMeetingID ?? expected
+        if let target {
+            guard stopGate.begin(target) else { return }
+        }
+        // From here no call-exit event can stop this recording again.
+        callExitBinder.recordingEnded()
+        callExitStatusChanged()
         let duration = meetingElapsed
-        // Only a call that actually ended says "Call ended"; a manual stop says "Meeting saved".
-        // Captured before `stop()`, whose `.idle` state resets the flag.
-        let callEnded = callEndedWhileRecording
+        // Only a confirmed call exit says "Call ended"; any other stop says "Meeting saved"
+        // (mic-activity hints are not evidence that the call ended).
+        let callEnded = target.map { callExitStops[$0] != nil } ?? false
         let silenceSeen = systemAudioSilenceSeen
         // Live transcription first: cancels any in-flight rolling ASR unit, so Stop is never
         // blocked by it (finalize re-transcribes the full tracks anyway).
@@ -1132,21 +1159,122 @@ final class AppModel {
         do {
             summary = try await services.meetingSession.stop()
         } catch MeetingSessionError.notRecording {
-            guard let expected, let last = await services.meetingSession.lastStopSummary, last.header.id == expected else {
+            // The session may have stopped itself (every source failed) just before this stop.
+            guard let expectedID = expected ?? target, let last = await services.meetingSession.lastStopSummary, last.header.id == expectedID else {
+                if let target { stopGate.abandon(target) }
                 lastMeetingMessage = "The meeting could not be stopped cleanly."
                 return
             }
             summary = last
         } catch {
+            if let target { stopGate.abandon(target) }
             lastMeetingMessage = "The meeting could not be stopped cleanly."
             return
         }
+        stopGate.end(summary.header.id)
         let warning = Self.captureWarning(summary, systemAudioSilenceSeen: silenceSeen)
         lastMeetingMessage = warning
         meetingChanged(summary.header.id)
         // A meeting that lost every source before producing audio has nothing to transcribe.
         if finalizeAfter, !summary.header.sources.isEmpty { finalize(summary.header.id) }
         capsule?.showFinished(summary.header.id, title: summary.header.title, duration: duration, callEnded: callEnded, warning: warning)
+    }
+
+    // MARK: - Call-exit auto-stop
+
+    /// Starts or stops listening to the optional Chrome bridge. Nothing is received unless the
+    /// user opted in; turning it off mid-recording leaves that recording manual-only.
+    private func updateCallBridge() {
+        let wanted = settings.stopRecordingOnCallExit
+        callExitBinder.setEnabled(wanted)
+        if wanted, callBridgeListener == nil {
+            let listener = CallBridgeListener { [weak self] envelope in
+                Task { @MainActor in self?.handleCallBridge(envelope) }
+            }
+            listener.start()
+            callBridgeListener = listener
+        } else if !wanted {
+            callBridgeListener?.stop()
+            callBridgeListener = nil
+            lastCallBridgeContact = nil
+        }
+        refreshCallBridgeHostState()
+        callExitStatusChanged()
+    }
+
+    private func handleCallBridge(_ envelope: CallBridgeEnvelope) {
+        guard settings.stopRecordingOnCallExit else { return }
+        if case .message = envelope.body { lastCallBridgeContact = Date() }
+        let decisions = callExitBinder.receive(envelope, at: ProcessInfo.processInfo.systemUptime)
+        callExitStatusChanged()
+        for decision in decisions {
+            if case .stop(let id, let exit) = decision { stopForConfirmedCallExit(id, exit) }
+        }
+    }
+
+    private func callExitStatusChanged() {
+        let status = callExitBinder.status
+        guard status != callExitStatus else { return }
+        callExitStatus = status
+        // Ambiguous evidence: make the labelled Stop reminder visible, never stop.
+        if status.banner?.isReminder == true { capsule?.state.expanded = true }
+    }
+
+    /// A positive exit of the call bound to exactly this recording.
+    private func stopForConfirmedCallExit(_ id: MeetingID, _ exit: CallExitBinder.ConfirmedExit) {
+        guard activeMeetingID == id, meetingState.isRecording else { return }
+        callExitStops[id] = exit
+        LVLog.meetings.info("call exit confirmed: stopping recording reason=\(exit.rawValue, privacy: .public)")
+        Task { await self.stopMeeting(finalizeAfter: true, expecting: id) }
+    }
+
+    var callBridgeExecutable: URL {
+        Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/lvtool")
+    }
+
+    /// Bundled extension (Resources/ChromeExtension/meet-call-bridge), when present.
+    var bundledCallBridgeExtension: URL? {
+        guard let url = Bundle.main.resourceURL?.appendingPathComponent("ChromeExtension/meet-call-bridge", isDirectory: true),
+              FileManager.default.fileExists(atPath: url.appendingPathComponent("manifest.json").path) else { return nil }
+        return url
+    }
+
+    func refreshCallBridgeHostState() {
+        callBridgeHostState = ChromeNativeHostInstaller.state(executable: callBridgeExecutable, directory: ChromeNativeHostInstaller.defaultDirectory())
+    }
+
+    /// Registers the per-user Chrome native messaging host (one JSON file in the user's Chrome
+    /// profile folder; no admin rights or TCC permission) and reveals the extension folder for
+    /// chrome://extensions → Load unpacked. Only on an explicit click.
+    func installChromeCallBridge() {
+        guard FileManager.default.isExecutableFile(atPath: callBridgeExecutable.path) else {
+            callBridgeMessage = "This build has no bundled lvtool, so the Chrome connector can't be set up."
+            return
+        }
+        do {
+            try ChromeNativeHostInstaller.install(executable: callBridgeExecutable, directory: ChromeNativeHostInstaller.defaultDirectory())
+            callBridgeMessage = "Chrome connector installed. In Chrome, open chrome://extensions, turn on Developer mode, click Load unpacked and choose the folder shown in Finder."
+        } catch {
+            callBridgeMessage = "Couldn't write the Chrome connector file (\(String(describing: type(of: error))))."
+        }
+        refreshCallBridgeHostState()
+        if let folder = bundledCallBridgeExtension {
+            NSWorkspace.shared.activateFileViewerSelecting([folder])
+        }
+    }
+
+    func uninstallChromeCallBridge() {
+        do {
+            try ChromeNativeHostInstaller.uninstall(directory: ChromeNativeHostInstaller.defaultDirectory())
+            callBridgeMessage = "Chrome connector removed. You can also remove the extension in chrome://extensions."
+        } catch {
+            callBridgeMessage = "Couldn't remove the Chrome connector file (\(String(describing: type(of: error))))."
+        }
+        refreshCallBridgeHostState()
+    }
+
+    func callExitStopDescription(_ id: MeetingID) -> String? {
+        callExitStops[id]?.stopDescription
     }
 
     /// Shown when every audio source failed and the session stopped itself.
@@ -1215,6 +1343,10 @@ final class AppModel {
                 meetingStartedAt = Date()
                 meetingElapsed = 0
             }
+            if callExitBinder.recording != id {
+                callExitBinder.recordingStarted(id)
+                callExitStatusChanged()
+            }
             // A visible calendar reminder is answered by any recording start.
             activeReminder = nil
             capsule?.showRecording()
@@ -1227,8 +1359,11 @@ final class AppModel {
                 Task { await self.stopMeeting(finalizeAfter: true, expecting: id) }
             }
         case .stopping:
-            break
+            callExitBinder.recordingEnded()
+            callExitStatusChanged()
         case .idle:
+            callExitBinder.recordingEnded()
+            callExitStatusChanged()
             stopMeetingPoll()
             meetingLevels = []
             meetingStartedAt = nil

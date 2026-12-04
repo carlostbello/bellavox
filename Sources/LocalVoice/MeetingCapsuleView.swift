@@ -19,7 +19,7 @@ final class MeetingCapsuleState {
         /// A meeting is recording (or stopping).
         case recording
         /// The meeting just ended; quick open/copy actions until dismissed. `callEnded` is true
-        /// only when the detected call ended while recording; `warning` reports source loss.
+        /// only when a confirmed call exit (Meet bridge) stopped it; `warning` reports source loss.
         case finished(MeetingID, title: String, duration: TimeInterval, callEnded: Bool, warning: String?)
     }
 
@@ -253,9 +253,26 @@ struct MeetingCapsuleView: View {
                     .padding(.vertical, 2)
                     .background(Capsule().fill(Color.orange.opacity(0.15)))
             }
+            if let banner = model.callExitStatus.banner, banner.isReminder {
+                // Ambiguous end-of-call evidence: always visible and labelled as unconfirmed.
+                // Recording continues until the user stops it.
+                Label(banner.text, systemImage: "questionmark.circle.fill")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                    .frame(width: 320, alignment: .leading)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             if state.expanded {
+                if let banner = model.callExitStatus.banner, !banner.isReminder {
+                    Text(banner.text).font(.caption).foregroundStyle(.secondary)
+                        .frame(width: 320, alignment: .leading)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
                 if model.callEndedWhileRecording {
-                    Text("The call seems to have ended.").font(.caption).foregroundStyle(.secondary)
+                    Text("Unconfirmed: the call app stopped using the microphone. That also happens on mute or device changes, so BellaVox keeps recording. Stop if the meeting is over.")
+                        .font(.caption).foregroundStyle(.secondary)
+                        .frame(width: 320, alignment: .leading)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
                 if model.settings.liveRollingTranscription {
                     liveTranscriptStatus
@@ -438,6 +455,11 @@ struct MeetingCapsuleView: View {
                 Button { controller.hide() } label: { Image(systemName: "xmark") }
                     .buttonStyle(.borderless)
                     .accessibilityLabel("Dismiss")
+            }
+            if let stopNote = model.callExitStopDescription(id) {
+                Text(stopNote).font(.caption).foregroundStyle(.secondary)
+                    .frame(width: 320, alignment: .leading)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             if let warning {
                 Label(warning, systemImage: "exclamationmark.triangle.fill")

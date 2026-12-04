@@ -44,6 +44,11 @@ public struct AppSettings: Sendable, Codable, Equatable {
     /// Show a reminder capsule shortly before an upcoming calendar meeting with a recognized call
     /// link, only when Calendar access is already granted (never prompts or auto-records).
     public var showCalendarReminders: Bool
+    /// Opt-in: stop a recording when the bound Google Meet call in Chrome positively ends (Leave
+    /// pressed, its tab closed, or the tab navigated away), as reported by the optional BellaVox
+    /// Meet Call Bridge extension. Never inferred from silence or microphone activity. Absent in
+    /// older files and never turned on implicitly: false.
+    public var stopRecordingOnCallExit: Bool
 
     public var dictationStyle: DictationStyle {
         get { output.defaultStyle }
@@ -79,7 +84,8 @@ public struct AppSettings: Sendable, Codable, Equatable {
         autoExportMarkdown: Bool = false,
         autoExportFolderPath: String? = nil,
         meetingAudioRetentionDays: Int = 0,
-        showCalendarReminders: Bool = true
+        showCalendarReminders: Bool = true,
+        stopRecordingOnCallExit: Bool = false
     ) {
         self.hotkey = hotkey
         self.appleIntelligenceCleanup = appleIntelligenceCleanup
@@ -103,6 +109,7 @@ public struct AppSettings: Sendable, Codable, Equatable {
         self.autoExportFolderPath = autoExportFolderPath
         self.meetingAudioRetentionDays = max(0, meetingAudioRetentionDays)
         self.showCalendarReminders = showCalendarReminders
+        self.stopRecordingOnCallExit = stopRecordingOnCallExit
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -112,7 +119,7 @@ public struct AppSettings: Sendable, Codable, Equatable {
         case hideOverlaysFromScreenSharing, offerToRecordCalls, onboardingCompleted
         case accessibilityEnhancedMode, copyShortcut
         case liveRollingTranscription, autoExportMarkdown, autoExportFolderPath
-        case meetingAudioRetentionDays, showCalendarReminders
+        case meetingAudioRetentionDays, showCalendarReminders, stopRecordingOnCallExit
     }
 
     public func encode(to encoder: any Encoder) throws {
@@ -135,6 +142,7 @@ public struct AppSettings: Sendable, Codable, Equatable {
         try c.encodeIfPresent(autoExportFolderPath, forKey: .autoExportFolderPath)
         try c.encode(meetingAudioRetentionDays, forKey: .meetingAudioRetentionDays)
         try c.encode(showCalendarReminders, forKey: .showCalendarReminders)
+        try c.encode(stopRecordingOnCallExit, forKey: .stopRecordingOnCallExit)
     }
 
     /// Tolerant decoding: a key missing from an older settings file takes its default, so adding
@@ -173,6 +181,7 @@ public struct AppSettings: Sendable, Codable, Equatable {
         autoExportFolderPath = (try? c.decodeIfPresent(String.self, forKey: .autoExportFolderPath)) ?? nil
         meetingAudioRetentionDays = max(0, (try? c.decodeIfPresent(Int.self, forKey: .meetingAudioRetentionDays)) ?? 0)
         showCalendarReminders = (try? c.decodeIfPresent(Bool.self, forKey: .showCalendarReminders)) ?? d.showCalendarReminders
+        stopRecordingOnCallExit = (try? c.decodeIfPresent(Bool.self, forKey: .stopRecordingOnCallExit)) ?? false
     }
 }
 

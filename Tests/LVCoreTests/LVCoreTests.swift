@@ -257,6 +257,18 @@ struct ContractTypeTests {
         #expect(corrupt.showCalendarReminders)
     }
 
+    @Test func stopOnCallExitIsOptInAndNeverInferred() throws {
+        #expect(!AppSettings().stopRecordingOnCallExit)
+        // Older settings files (no key) and corrupt values stay off.
+        let old = try JSONDecoder().decode(AppSettings.self, from: Data(#"{"offerToRecordCalls":true}"#.utf8))
+        #expect(!old.stopRecordingOnCallExit)
+        let corrupt = try JSONDecoder().decode(AppSettings.self, from: Data(#"{"stopRecordingOnCallExit":"yes"}"#.utf8))
+        #expect(!corrupt.stopRecordingOnCallExit)
+        var on = AppSettings()
+        on.stopRecordingOnCallExit = true
+        #expect(try JSONDecoder().decode(AppSettings.self, from: JSONEncoder().encode(on)).stopRecordingOnCallExit)
+    }
+
     @Test func rollingTranscriptAndDocumentStateRoundTrip() throws {
         let segment = TranscriptSegment(
             id: "microphone-1000",

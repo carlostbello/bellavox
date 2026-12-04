@@ -408,3 +408,20 @@ enum ExtensionID {
         return String(hex.map { letters[Int(String($0), radix: 16)!] })
     }
 }
+
+@Suite struct CallExitBannerTests {
+    @Test func onlyAmbiguousEvidenceIsAReminderAndItSaysUnconfirmed() {
+        let reasons: [CallExitBinder.AmbiguousReason] = [.callUIGone, .backInLobby, .bridgeDisconnected, .bridgeSilent, .callNoLongerReported]
+        for reason in reasons {
+            let banner = CallExitBinder.Status.ambiguous(reason).banner
+            #expect(banner?.isReminder == true)
+            #expect(banner?.text.hasPrefix("Unconfirmed") == true)
+            #expect(banner?.text.contains("Still recording") == true)
+        }
+        #expect(CallExitBinder.Status.disabled.banner == nil)
+        #expect(CallExitBinder.Status.notRecording.banner == nil)
+        #expect(CallExitBinder.Status.bound.banner?.isReminder == false)
+        #expect(CallExitBinder.Status.conflict.banner?.text.hasPrefix("Manual stop") == true)
+        #expect(CallExitBinder.Status.integrationUnavailable.banner?.text.hasPrefix("Manual stop") == true)
+    }
+}
