@@ -79,6 +79,11 @@ let package = Package(
         .testTarget(name: "LVCleanupTests", dependencies: ["LVCleanup", "LVTestSupport", "LVCore"]),
         .testTarget(name: "LVDictationTests", dependencies: ["LVDictation", "LVTestSupport", "LVCore"]),
         .testTarget(name: "LVOverlayTests", dependencies: ["LVOverlay"]),
+        // Opt-in end-to-end reproduction harness (LV_REPRO=1 + LV_MODELS_DIR); skips otherwise.
+        .testTarget(
+            name: "LVPipelineReproTests",
+            dependencies: ["LVMeetings", "LVStorage", "LVInference", "LVParakeet", "LVDiarization", "LVModelAssets", "LVTestSupport", "LVCore"]
+        ),
         .testTarget(name: "LVMeetingsTests", dependencies: ["LVMeetings", "LVDSP", "LVTestSupport", "LVCore"]),
     ]
 )
