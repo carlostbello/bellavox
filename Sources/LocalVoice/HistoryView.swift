@@ -8,8 +8,6 @@ struct HistoryView: View {
     @ViewState private var query = ""
     @ViewState private var selection: Set<UUID> = []
     @ViewState private var pendingDelete: Set<UUID>?
-    @ViewState private var pendingRetention: Int?
-    @ViewState private var deleteAll = false
 
     private var filtered: [DictationEntry] { model.searchHistory(query) }
     private var selectedEntries: [DictationEntry] { model.history.filter { selection.contains($0.id) } }
@@ -18,12 +16,9 @@ struct HistoryView: View {
         let entries = filtered
         VStack(spacing: 0) {
             PaneHeader("History") {
-                RetentionMenu(days: model.settings.historyRetentionDays, choose: chooseRetention)
-                    .accessibilityLabel("Dictation history retention")
                 Menu {
                     Button("Select All") { selection = Set(entries.map(\.id)) }.disabled(entries.isEmpty)
                     Button("Delete Selected…", role: .destructive) { pendingDelete = selection }.disabled(selection.isEmpty)
-                    Button("Delete All History…", role: .destructive) { deleteAll = true }.disabled(model.history.isEmpty)
                 } label: {
                     Image(systemName: "ellipsis.circle")
                 }
@@ -46,21 +41,6 @@ struct HistoryView: View {
                     selection.subtract(pendingDelete)
                     Task { await model.deleteHistoryEntries(pendingDelete) }
                 }
-            } else if deleteAll {
-                InlineDeletePrompt(title: "Delete all dictation history?", confirmTitle: "Delete All") {
-                    deleteAll = false
-                } confirm: {
-                    deleteAll = false
-                    selection = []
-                    Task { await model.deleteAllHistory() }
-                }
-            } else if let pendingRetention {
-                InlineDeletePrompt(title: "Delete dictations older than \(pendingRetention) days?", confirmTitle: "Apply Retention") {
-                    self.pendingRetention = nil
-                } confirm: {
-                    self.pendingRetention = nil
-                    applyRetention(pendingRetention)
-                }
             }
             if model.history.isEmpty {
                 ContentUnavailableView("No dictations yet", systemImage: "waveform", description: Text("Dictate something and it will appear here."))
@@ -81,26 +61,6 @@ struct HistoryView: View {
         .onChange(of: model.history, initial: true) { _, history in
             selection.formIntersection(history.map(\.id))
             if selection.isEmpty, let latest = history.first { selection = [latest.id] }
-        }
-    }
-
-    private func chooseRetention(_ days: Int) {
-        let old = model.settings.historyRetentionDays
-        if days > 0, old == 0 || days < old, !model.history.isEmpty {
-            pendingRetention = days
-        } else {
-            pendingRetention = nil
-            applyRetention(days)
-        }
-    }
-
-    private func applyRetention(_ days: Int) {
-        model.settings.historyRetentionDays = days
-        model.persistSettings()
-        Task {
-            await model.flushSettingsWrites()
-            await model.runRetention()
-            await model.reloadHistory()
         }
     }
 
@@ -132,7 +92,7 @@ struct HistoryView: View {
     @ViewBuilder private var inspector: some View {
         let selected = selectedEntries
         if selected.count == 1, let entry = selected.first {
-            DictationDetailView(entry: entry) {
+            DictationDetailView(entry: entry, model: model) {
                 Task { await model.copy(text: entry.finalText) }
             } delete: {
                 pendingDelete = [entry.id]

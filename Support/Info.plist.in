@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <!-- Template stamped by Scripts/make-app.sh: @VERSION@, @BUILD@, @GIT_SHA@.
-     Deliberately absent: NSSpeechRecognitionUsageDescription, NSAppleEventsUsageDescription,
+     Deliberately absent: NSSpeechRecognitionUsageDescription,
      NSScreenCaptureUsageDescription, ATS exceptions, URL schemes, login items.
      Accessibility has no usage string; onboarding explains it. -->
 <plist version="1.0">
@@ -44,6 +44,8 @@
 	<false/>
 	<key>NSSupportsAutomaticTermination</key>
 	<false/>
+	<key>NSAppleEventsUsageDescription</key>
+	<string>BellaVox pauses a supported media player while you dictate when you choose Pause media.</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>BellaVox records your microphone to transcribe dictation and meetings on this Mac. Audio is not sent anywhere.</string>
 	<key>NSCalendarsFullAccessUsageDescription</key>

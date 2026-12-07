@@ -88,6 +88,7 @@ final class HUDController {
     private var rehome = HUDRehome()
     private var hintTask: Task<Void, Never>?
     private var terminalTask: Task<Void, Never>?
+    private var placement = DictationHUDPosition.top
     private var userOrigin: NSPoint?
     private var hitSize: CGSize = .zero
     private var lastScreenOrigin: CGPoint?
@@ -143,7 +144,20 @@ final class HUDController {
     func setEnhanced(_ enhanced: Bool) { viewModel.enhanced = enhanced }
     func setCopyShortcut(_ shortcut: String?) { viewModel.copyShortcut = shortcut }
 
+    func setPlacement(_ placement: DictationHUDPosition, state: DictationState) {
+        guard self.placement != placement else { return }
+        self.placement = placement
+        userOrigin = nil
+        update(state)
+    }
+
     func update(_ state: DictationState) {
+        if placement == .off {
+            terminalTask?.cancel()
+            terminalTask = nil
+            hide()
+            return
+        }
         // Keep the outgoing contents while fading, including a terminal beat already in flight.
         if state == .idle {
             if terminalTask == nil { hide() }
@@ -207,7 +221,11 @@ final class HUDController {
                 if panel.frame.origin != userOrigin { panel.setFrameOrigin(userOrigin) }
             } else {
                 userOrigin = nil
-                let origin = HUDPlacement.origin(screen: screen.frame, visible: screen.visibleFrame, safeTop: screen.safeAreaInsets.top)
+                let top = HUDPlacement.origin(screen: screen.frame, visible: screen.visibleFrame, safeTop: screen.safeAreaInsets.top)
+                let origin = placement == .top ? top : CGPoint(
+                    x: top.x,
+                    y: screen.visibleFrame.minY + HUDPlacement.menuBarGap - (HUDPlacement.canvas.height - HUDPlacement.plateHeight) / 2
+                )
                 if lastScreenOrigin != origin || !panel.isVisible {
                     panel.setFrameOrigin(origin)
                     lastScreenOrigin = origin

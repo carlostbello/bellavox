@@ -234,9 +234,14 @@ public actor DictationCoordinator {
         return copied
     }
 
+    public func clearHistory() async throws {
+        let sequence = lastResultSequence
+        try await history.deleteAll()
+        if lastResultSequence == sequence { lastResult = nil }
+    }
+
     public func hasRecoverableResult() async -> Bool {
-        if lastResult != nil { return true }
-        return (try? await history.last()) != nil
+        await recoverableText() != nil
     }
 
     /// Dismisses a transient/held state.
@@ -534,9 +539,8 @@ public actor DictationCoordinator {
             return
         }
 
-        let duration = span.duration
         guard isCurrent(job) else {
-            await record(job: job, sequence: sequence, raw: result.text, finalText: rules.finalize(deterministic, context: ruleContext), cleanupApplied: false, outcome: DictationOutcomeCode.superseded, duration: duration, targetBundleID: target?.bundleID)
+            await record(job: job, sequence: sequence, raw: result.text, finalText: rules.finalize(deterministic, context: ruleContext), cleanupApplied: false, outcome: DictationOutcomeCode.superseded, audio: span, targetBundleID: target?.bundleID)
             return
         }
 
@@ -558,7 +562,7 @@ public actor DictationCoordinator {
         finalText = rules.finalize(finalText, context: ruleContext)
         guard !tombstones.contains(job) else { return }
         guard isCurrent(job) else {
-            await record(job: job, sequence: sequence, raw: result.text, finalText: finalText, cleanupApplied: cleanupApplied, outcome: DictationOutcomeCode.superseded, duration: duration, targetBundleID: target?.bundleID)
+            await record(job: job, sequence: sequence, raw: result.text, finalText: finalText, cleanupApplied: cleanupApplied, outcome: DictationOutcomeCode.superseded, audio: span, targetBundleID: target?.bundleID)
             return
         }
 
@@ -569,7 +573,7 @@ public actor DictationCoordinator {
             setState(.delivering)
             let copied = await delivery.copyForRecovery(finalText)
             let code = copied ? DictationOutcomeCode.copied : DictationOutcomeCode.held(.copyFailed)
-            await record(job: job, sequence: sequence, raw: result.text, finalText: finalText, cleanupApplied: cleanupApplied, outcome: code, duration: duration, targetBundleID: target?.bundleID)
+            await record(job: job, sequence: sequence, raw: result.text, finalText: finalText, cleanupApplied: cleanupApplied, outcome: code, audio: span, targetBundleID: target?.bundleID)
             if isCurrent(job) {
                 feedback?.play(copied ? .done : .error, job: job)
                 setState(copied ? .copied : .held(.copyFailed), transient: configuration.heldStateDuration)
@@ -580,7 +584,7 @@ public actor DictationCoordinator {
 
         // 5b. Guarded delivery (enhanced mode).
         guard let target else {
-            await record(job: job, sequence: sequence, raw: result.text, finalText: finalText, cleanupApplied: cleanupApplied, outcome: DictationOutcomeCode.held(.targetGone), duration: duration, targetBundleID: target?.bundleID)
+            await record(job: job, sequence: sequence, raw: result.text, finalText: finalText, cleanupApplied: cleanupApplied, outcome: DictationOutcomeCode.held(.targetGone), audio: span, targetBundleID: target?.bundleID)
             if isCurrent(job) {
                 feedback?.play(.error, job: job)
                 setState(.held(.targetGone), transient: configuration.heldStateDuration)
@@ -598,10 +602,10 @@ public actor DictationCoordinator {
         switch outcome {
         case .pasted:
             if isCurrent(job) { feedback?.play(.done, job: job) }
-            await record(job: job, sequence: sequence, raw: result.text, finalText: finalText, cleanupApplied: cleanupApplied, outcome: DictationOutcomeCode.pasted, duration: duration, targetBundleID: target.bundleID)
+            await record(job: job, sequence: sequence, raw: result.text, finalText: finalText, cleanupApplied: cleanupApplied, outcome: DictationOutcomeCode.pasted, audio: span, targetBundleID: target.bundleID)
             if isCurrent(job) { setState(.idle) }
         case .held(let reason):
-            await record(job: job, sequence: sequence, raw: result.text, finalText: finalText, cleanupApplied: cleanupApplied, outcome: DictationOutcomeCode.held(reason), duration: duration, targetBundleID: target.bundleID)
+            await record(job: job, sequence: sequence, raw: result.text, finalText: finalText, cleanupApplied: cleanupApplied, outcome: DictationOutcomeCode.held(reason), audio: span, targetBundleID: target.bundleID)
             if isCurrent(job) {
                 feedback?.play(.error, job: job)
                 setState(.held(reason), transient: configuration.heldStateDuration)
@@ -609,20 +613,26 @@ public actor DictationCoordinator {
         case .cancelled:
             if tombstones.contains(job) { return }
             // Superseded between the fence checks: keep for Paste Last, never paste.
-            await record(job: job, sequence: sequence, raw: result.text, finalText: finalText, cleanupApplied: cleanupApplied, outcome: DictationOutcomeCode.superseded, duration: duration, targetBundleID: target.bundleID)
+            await record(job: job, sequence: sequence, raw: result.text, finalText: finalText, cleanupApplied: cleanupApplied, outcome: DictationOutcomeCode.superseded, audio: span, targetBundleID: target.bundleID)
         }
         LVLog.app.info("dictation done job=\(job.description, privacy: .public)")
     }
 
-    private func record(job: JobID, sequence: Int, raw: String, finalText: String, cleanupApplied: Bool, outcome: String, duration: Double, targetBundleID: String?) async {
+    private func record(job: JobID, sequence: Int, raw: String, finalText: String, cleanupApplied: Bool, outcome: String, audio: AudioSpan, targetBundleID: String?) async {
         // Only the newest job's result is offered by Paste Last.
         if sequence > lastResultSequence {
             lastResultSequence = sequence
             lastResult = DictationResultRecord(job: job, rawText: raw, finalText: finalText, cleanupApplied: cleanupApplied, outcome: outcome)
         }
-        let entry = DictationEntry(rawText: raw, finalText: finalText, cleanupApplied: cleanupApplied, outcome: outcome, durationSeconds: duration, targetBundleID: targetBundleID)
+        let current = await settings()
+        guard current.historyRetentionDays != DictationRetention.off else { return }
+        let entry = DictationEntry(rawText: raw, finalText: finalText, cleanupApplied: cleanupApplied, outcome: outcome, durationSeconds: audio.duration, targetBundleID: targetBundleID)
         do {
-            try await history.append(entry)
+            if current.retainDictationAudio {
+                try await history.append(entry, audio: audio)
+            } else {
+                try await history.append(entry)
+            }
         } catch {
             LVLog.storage.error("history append failed code=\(Self.code(for: error), privacy: .public)")
         }
@@ -647,6 +657,7 @@ public actor DictationCoordinator {
 
     private func recoverableText() async -> String? {
         if let lastResult { return lastResult.finalText }
+        guard await settings().historyRetentionDays != DictationRetention.off else { return nil }
         if let entry = try? await history.last() { return entry.finalText }
         return nil
     }

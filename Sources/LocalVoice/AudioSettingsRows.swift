@@ -28,7 +28,7 @@ struct MicrophoneSettingsRows: View {
     }
 
     var body: some View {
-        SettingsRow("Microphone", detail: note) {
+        SettingsRow("Microphone", detail: note, icon: "mic") {
             HStack(spacing: 5) {
                 MicrophoneLevelBars(recorder: model.services.recorder)
                     .accessibilityHidden(true)
@@ -54,7 +54,7 @@ struct MicrophoneSettingsRows: View {
         }
         .id("Microphone input")
 
-        SettingsRow("Turn off the mic when not dictating", detail: releaseDescription) {
+        SettingsRow("Turn off the mic when not dictating", detail: releaseDescription, icon: "mic.slash") {
             Toggle("Turn off the mic when not dictating", isOn: $model.settings.releaseMicrophoneWhileIdle)
                 .labelsHidden()
                 .toggleStyle(.switch)
@@ -106,7 +106,7 @@ struct BluetoothMicrophoneSettingsRow: View {
 
     var body: some View {
         SettingsRow("Use the Mac's microphone instead of Bluetooth",
-                    detail: "Keeps AirPods and other headsets out of call-quality audio") {
+                    detail: "Keeps AirPods and other headsets out of call-quality audio", icon: "headphones") {
             Toggle("Use the Mac's microphone instead of Bluetooth", isOn: $model.settings.avoidBluetoothMicrophone)
                 .labelsHidden()
                 .toggleStyle(.switch)
@@ -118,14 +118,14 @@ struct SoundSettingsRows: View {
     @Bindable var model: AppModel
 
     var body: some View {
-        SettingsRow("Sound effects") {
+        SettingsRow("Sound effects", icon: "speaker.wave.2") {
             Toggle("Sound effects", isOn: $model.settings.soundEffects)
                 .labelsHidden()
                 .toggleStyle(.switch)
         }
         .id("Sound effects")
 
-        SettingsRow("Sounds") {
+        SettingsRow("Sounds", icon: "music.note") {
             Menu {
                 ForEach(DictationSoundSet.available, id: \.self) { set in
                     Button {

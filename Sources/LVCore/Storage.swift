@@ -5,10 +5,15 @@ import Foundation
 public struct AppSettings: Sendable, Codable, Equatable {
     public static let schemaVersion = 1
     public var hotkey: HotkeyConfiguration
+    public var desktopLabs = DesktopLabs()
+    public var dictationHUDPosition = DictationHUDPosition.top
+    public var recordingAudioBehavior = RecordingAudioBehavior.doNothing
+    public var recordingDuckVolume = 0.2
     public var appleIntelligenceCleanup: Bool
     public var screenVocabulary: Bool
     public var learnFromCorrections: Bool
     public var retainDictationAudio: Bool
+    // -1 stops retaining new dictations, 0 keeps them indefinitely. Positive values are days.
     public var historyRetentionDays: Int
     public var meetingRetentionDays: Int
     public var pasteSettleMilliseconds: Int
@@ -70,7 +75,7 @@ public struct AppSettings: Sendable, Codable, Equatable {
         hotkey: HotkeyConfiguration = HotkeyConfiguration(),
         appleIntelligenceCleanup: Bool = false,
         retainDictationAudio: Bool = false,
-        historyRetentionDays: Int = 30,
+        historyRetentionDays: Int = 7,
         meetingRetentionDays: Int = 90,
         pasteSettleMilliseconds: Int = 500,
         restoreClipboard: Bool = true,
@@ -130,6 +135,7 @@ public struct AppSettings: Sendable, Codable, Equatable {
     }
 
     private enum CodingKeys: String, CodingKey {
+        case desktopLabs, dictationHUDPosition, recordingAudioBehavior, recordingDuckVolume
         case hotkey, appleIntelligenceCleanup, retainDictationAudio, historyRetentionDays, meetingRetentionDays
         case pasteSettleMilliseconds, restoreClipboard, output
         case screenVocabulary, learnFromCorrections
@@ -145,6 +151,10 @@ public struct AppSettings: Sendable, Codable, Equatable {
     public func encode(to encoder: any Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
         try c.encode(hotkey, forKey: .hotkey)
+        try c.encode(desktopLabs, forKey: .desktopLabs)
+        try c.encode(dictationHUDPosition, forKey: .dictationHUDPosition)
+        try c.encode(recordingAudioBehavior, forKey: .recordingAudioBehavior)
+        try c.encode(recordingDuckVolume, forKey: .recordingDuckVolume)
         try c.encode(appleIntelligenceCleanup, forKey: .appleIntelligenceCleanup)
         try c.encode(screenVocabulary, forKey: .screenVocabulary)
         try c.encode(learnFromCorrections, forKey: .learnFromCorrections)
@@ -177,6 +187,10 @@ public struct AppSettings: Sendable, Codable, Equatable {
     public init(from decoder: any Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         let d = AppSettings()
+        desktopLabs = (try? c.decodeIfPresent(DesktopLabs.self, forKey: .desktopLabs)) ?? d.desktopLabs
+        dictationHUDPosition = (try? c.decodeIfPresent(DictationHUDPosition.self, forKey: .dictationHUDPosition)) ?? d.dictationHUDPosition
+        recordingAudioBehavior = (try? c.decodeIfPresent(RecordingAudioBehavior.self, forKey: .recordingAudioBehavior)) ?? d.recordingAudioBehavior
+        recordingDuckVolume = min(1, max(0, (try? c.decodeIfPresent(Double.self, forKey: .recordingDuckVolume)) ?? d.recordingDuckVolume))
         hotkey = try c.decodeIfPresent(HotkeyConfiguration.self, forKey: .hotkey) ?? d.hotkey
         appleIntelligenceCleanup = try c.decodeIfPresent(Bool.self, forKey: .appleIntelligenceCleanup) ?? d.appleIntelligenceCleanup
         screenVocabulary = try c.decodeIfPresent(Bool.self, forKey: .screenVocabulary) ?? d.screenVocabulary
@@ -222,6 +236,20 @@ public struct AppSettings: Sendable, Codable, Equatable {
     }
 }
 
+public enum DictationRetention {
+    public static let off = -1
+    public static let choices = [off, 1, 7, 30, 0]
+
+    public static func label(_ days: Int) -> String {
+        switch days {
+        case off: "Off"
+        case 0: "Forever"
+        case 1: "24 hours"
+        default: "\(days) days"
+        }
+    }
+}
+
 public struct DictationEntry: Sendable, Codable, Equatable, Identifiable {
     public let id: UUID
     public let createdAt: Date
@@ -254,6 +282,8 @@ public protocol SettingsStoring: Sendable {
 
 public protocol HistoryStoring: Sendable {
     func append(_ entry: DictationEntry) async throws
+    func append(_ entry: DictationEntry, audio: AudioSpan) async throws
+    func recordingURL(for id: UUID) async -> URL?
     func last() async throws -> DictationEntry?
     func recent(limit: Int) async throws -> [DictationEntry]
     func delete(_ id: UUID) async throws
@@ -264,6 +294,12 @@ public protocol HistoryStoring: Sendable {
 }
 
 extension HistoryStoring {
+    public func append(_ entry: DictationEntry, audio: AudioSpan) async throws {
+        try await append(entry)
+    }
+
+    public func recordingURL(for id: UUID) async -> URL? { nil }
+
     /// Default: one `delete(_:)` per id. Stores should override with a single write.
     public func delete(ids: Set<UUID>) async throws {
         for id in ids { try await delete(id) }

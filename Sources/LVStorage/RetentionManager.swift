@@ -35,10 +35,14 @@ public struct RetentionManager: Sendable {
         return now.addingTimeInterval(-Double(days) * 86_400)
     }
 
-    public func apply(_ settings: AppSettings, now: Date = Date()) async throws {
-        if let cutoff = Self.cutoff(days: settings.historyRetentionDays, now: now) {
+    public func applyDictationRetention(days: Int, now: Date = Date()) async throws {
+        if let cutoff = Self.cutoff(days: days, now: now) {
             try await history.purge(olderThan: cutoff)
         }
+    }
+
+    public func apply(_ settings: AppSettings, now: Date = Date()) async throws {
+        try await applyDictationRetention(days: settings.historyRetentionDays, now: now)
         if let cutoff = Self.cutoff(days: settings.meetingRetentionDays, now: now) {
             try await meetings.purge(olderThan: cutoff)
         }

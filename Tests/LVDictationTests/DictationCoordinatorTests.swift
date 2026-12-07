@@ -61,6 +61,7 @@ struct Harness {
         delayMilliseconds: UInt64 = 0,
         deliveryOutcome: DeliveryOutcome = .pasted,
         cleanupEnabled: Bool = false,
+        historyRetentionDays: Int = AppSettings().historyRetentionDays,
         cleanupOutcome: CleanupOutcome = .unchanged(.disabled),
         target: DeliveryTarget? = Harness.target,
         modelAvailable: Bool = true,
@@ -89,7 +90,9 @@ struct Harness {
             delivery: delivery,
             history: history,
             targetProbe: { probeTarget },
-            settings: { AppSettings(appleIntelligenceCleanup: cleanupEnabled, output: finalOutput) },
+            settings: {
+                AppSettings(appleIntelligenceCleanup: cleanupEnabled, historyRetentionDays: historyRetentionDays, output: finalOutput)
+            },
             dictionary: { [] },
             clock: clock,
             modelAvailable: { modelAvailable },
@@ -416,6 +419,20 @@ struct Harness {
         await h.dictate()
         await h.coordinator.awaitPendingWork()
         #expect(await h.history.entries.first?.targetBundleID == "com.example.notes")
+    }
+
+    @Test func historyOffKeepsTheArchiveAndSkipsNewDictations() async throws {
+        let h = Harness(historyRetentionDays: DictationRetention.off)
+        let entry = DictationEntry(rawText: "old", finalText: "old", cleanupApplied: false, outcome: "pasted", durationSeconds: 1)
+        try await h.history.append(entry)
+        #expect(!(await h.coordinator.hasRecoverableResult()))
+        await h.dictate()
+        await h.coordinator.awaitPendingWork()
+        #expect(await h.history.entries == [entry])
+        #expect(await h.coordinator.hasRecoverableResult())
+        try await h.coordinator.clearHistory()
+        #expect(await h.history.entries.isEmpty)
+        #expect(!(await h.coordinator.hasRecoverableResult()))
     }
 
     @Test func cleanupRunsOnlyForPolishedStyle() async {

@@ -114,6 +114,7 @@ final class WindowManager: NSObject, NSWindowDelegate {
     func windowWillClose(_ notification: Notification) {
         guard let window = notification.object as? NSWindow else { return }
         if window === windows[Self.mainID] {
+            navigation.searchOpen = false
             navigation.sheetAfterDismissal = nil
             navigation.sheet = nil
         }
@@ -157,9 +158,12 @@ final class ManagedWindow: NSWindow {
 enum DesktopPane: String, CaseIterable, Identifiable {
     case general = "General"
     case output = "Output"
-    case meetings = "Meetings"
     case history = "History"
-    case models = "Speech Models"
+    case meetings = "Meetings"
+    case labs = "Labs"
+
+    static let sidebar: [Self] = [.general, .output, .history, .meetings, .labs]
+    static let keyboardOrder: [Self] = sidebar
 
     var id: Self { self }
 
@@ -169,26 +173,28 @@ enum DesktopPane: String, CaseIterable, Identifiable {
         case .output: "text.alignleft"
         case .meetings: "person.2"
         case .history: "clock"
-        case .models: "waveform"
+        case .labs: "flask"
         }
     }
 }
 
 enum DesktopSheet: String, Identifiable {
-    case search, vocabulary, addTerm, appRules, meetingSettings
+    case vocabulary, addTerm, appRules, meetingSettings, shortcutMode, models
     var id: Self { self }
 }
 
 @MainActor
 @Observable
 final class DesktopNavigation {
-    var pane = DesktopPane.history
+    var pane = DesktopPane.general
+    var searchOpen = false
     var sheet: DesktopSheet?
     var settingsAnchor: String?
     var sheetAfterDismissal: DesktopSheet?
 
     func select(_ pane: DesktopPane, anchor: String? = nil) {
         self.pane = pane
+        searchOpen = false
         settingsAnchor = anchor
     }
 }
@@ -202,17 +208,36 @@ struct DesktopView: View {
         HStack(spacing: 0) {
             sidebar
                 .frame(width: 220)
-            Divider()
             VStack(spacing: 0) {
                 switch navigation.pane {
                 case .history: HistoryView(model: model)
                 case .meetings: MeetingsView(model: model)
+                case .labs: DesktopLabsView(model: model)
                 default:
                     SettingsView(model: model, pane: navigation.pane)
                         .id(navigation.pane)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(.background)
+            .clipShape(RoundedRectangle(cornerRadius: 10))
+            .overlay {
+                RoundedRectangle(cornerRadius: 10).strokeBorder(.primary.opacity(0.12))
+                    .allowsHitTesting(false)
+            }
+            .padding([.top, .bottom, .trailing], 8)
+        }
+        .background(.regularMaterial)
+        .overlay {
+            if navigation.searchOpen {
+                Color.clear.contentShape(Rectangle())
+                    .onTapGesture { navigation.searchOpen = false }
+                    .overlay(alignment: .top) {
+                        SettingsSearchView(navigation: navigation)
+                            .padding(.top, 62)
+                            .padding(.leading, 220)
+                    }
+            }
         }
         .sheet(item: $navigation.sheet, onDismiss: {
             if let next = navigation.sheetAfterDismissal {
@@ -221,10 +246,11 @@ struct DesktopView: View {
             }
         }) { sheet in
             switch sheet {
-            case .search: SettingsSearchView(navigation: navigation)
             case .vocabulary, .addTerm: VocabularySheet(model: model, addTerm: sheet == .addTerm)
             case .appRules: AppRulesSheet(model: model)
             case .meetingSettings: MeetingSettingsSheet(model: model)
+            case .shortcutMode: ShortcutModeSheet(model: model)
+            case .models: SpeechModelsSheet(model: model)
             }
         }
         .onChange(of: model.settings) { _, _ in model.persistSettings() }
@@ -233,29 +259,8 @@ struct DesktopView: View {
 
     private var sidebar: some View {
         VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 8) {
-                Image(nsImage: Brand.mark)
-                Text(Brand.name).font(.headline)
-                Spacer()
-                Button {
-                    navigation.sheet = .search
-                } label: {
-                    Image(systemName: "magnifyingglass")
-                        .frame(width: 24, height: 24)
-                }
-                .buttonStyle(.borderless)
-                .help("Find a setting (⌘K)")
-                .accessibilityLabel("Find a setting")
-            }
-            .padding(.horizontal, 8)
-            .padding(.bottom, 8)
-            ForEach(DesktopPane.allCases) { pane in
-                SidebarButton(pane: pane, selected: navigation.pane == pane) {
-                    navigation.select(pane)
-                }
-                .frame(height: 29)
-                .background(navigation.pane == pane ? Color.primary.opacity(0.075) : .clear,
-                            in: RoundedRectangle(cornerRadius: 6))
+            ForEach(DesktopPane.sidebar) { pane in
+                sidebarRow(pane)
             }
             Spacer()
             Text(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? Brand.name)
@@ -263,11 +268,19 @@ struct DesktopView: View {
                 .foregroundStyle(.secondary)
                 .padding(8)
         }
-        .padding(.top, 16)
-        .padding(.horizontal, 10)
-        .padding(.bottom, 8)
+        .padding(.top, 40)
+        .padding(.horizontal, 8)
+        .padding(.bottom, 12)
         .frame(maxHeight: .infinity)
-        .background(.regularMaterial)
+    }
+
+    private func sidebarRow(_ pane: DesktopPane) -> some View {
+        SidebarButton(pane: pane, selected: navigation.pane == pane) {
+            navigation.select(pane)
+        }
+        .frame(height: 28)
+        .background(navigation.pane == pane ? Color.primary.opacity(0.075) : .clear,
+                    in: RoundedRectangle(cornerRadius: 6))
     }
 }
 

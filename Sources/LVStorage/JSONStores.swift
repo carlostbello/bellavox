@@ -68,12 +68,46 @@ public actor JSONHistoryStore: HistoryStoring {
     func storeItems(_ items: [DictationEntry]) throws {
         let bounded = items.count > maxEntries ? Array(items.suffix(maxEntries)) : items
         try AtomicFile.writeJSON(Envelope(schemaVersion: Self.schemaVersion, items: bounded), to: paths.historyFile)
+        removeRecordings(except: Set(bounded.map(\.id)))
+    }
+
+    private func removeRecordings(except kept: Set<UUID>) {
+        let files = (try? FileManager.default.contentsOfDirectory(at: paths.dictationRecordingsDirectory,
+                                                                   includingPropertiesForKeys: nil)) ?? []
+        for file in files where file.pathExtension == "caf" {
+            guard let id = UUID(uuidString: file.deletingPathExtension().lastPathComponent),
+                  !kept.contains(id) else { continue }
+            do { try FileManager.default.removeItem(at: file) }
+            catch { LVLog.storage.error("dictation recording deletion failed") }
+        }
     }
 
     public func append(_ entry: DictationEntry) async throws {
         var items = try loadItems()
         items.append(entry)
         try storeItems(items)
+    }
+
+    public func append(_ entry: DictationEntry, audio: AudioSpan) async throws {
+        var items = try loadItems()
+        items.append(entry)
+        let url = paths.dictationRecordingFile(entry.id)
+        var data = CAFFormat.header()
+        data.append(CAFFormat.encode(audio.samples))
+        do { try AtomicFile.write(data, to: url) }
+        catch { LVLog.storage.error("dictation recording write failed") }
+        do { try storeItems(items) }
+        catch {
+            try? FileManager.default.removeItem(at: url)
+            throw error
+        }
+    }
+
+    public func recordingURL(for id: UUID) async -> URL? {
+        let url = paths.dictationRecordingFile(id)
+        guard FileManager.default.fileExists(atPath: url.path),
+              (try? loadItems().contains { $0.id == id }) == true else { return nil }
+        return url
     }
 
     public func last() async throws -> DictationEntry? {
@@ -104,9 +138,12 @@ public actor JSONHistoryStore: HistoryStoring {
 
     public func deleteAll() async throws {
         let url = paths.historyFile
-        guard FileManager.default.fileExists(atPath: url.path) else { return }
         do {
-            try FileManager.default.removeItem(at: url)
+            let files = FileManager.default
+            if files.fileExists(atPath: paths.dictationRecordingsDirectory.path) {
+                try files.removeItem(at: paths.dictationRecordingsDirectory)
+            }
+            if files.fileExists(atPath: url.path) { try files.removeItem(at: url) }
         } catch {
             throw StorageError.ioFailure("delete history failed")
         }
