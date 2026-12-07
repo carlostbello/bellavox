@@ -50,7 +50,9 @@ public struct GuardedPaster: Sendable {
     }
 
     @MainActor
-    public func deliver(_ text: String, to target: DeliveryTarget, isCurrent: @escaping @Sendable () async -> Bool) async -> DeliveryOutcome {
+    public func deliver(_ text: String, to target: DeliveryTarget,
+                        isCurrent: @escaping @Sendable () async -> Bool,
+                        onPastePosted: @escaping @Sendable () async -> Void = {}) async -> DeliveryOutcome {
         // 1. Job fence.
         guard await isCurrent() else { return .cancelled }
         // 2. Nothing to paste.
@@ -77,6 +79,7 @@ public struct GuardedPaster: Sendable {
             restoreIfOwned(snapshot, ours: ours)
             return .held(.noAccessibility)
         }
+        await onPastePosted()
         await self.sleep(.milliseconds(max(0, settings.pasteSettleMilliseconds)))
         if settings.restoreClipboard {
             restoreIfOwned(snapshot, ours: ours)

@@ -510,6 +510,8 @@ public actor DictationCoordinator {
         let outcome = await delivery.deliver(finalText, job: job, to: target, isCurrent: { [weak self] in
             guard let self else { return false }
             return await self.isCurrent(job)
+        }, onPastePosted: { [weak self] in
+            await self?.didPostPaste(for: job)
         })
 
         switch outcome {
@@ -562,6 +564,10 @@ public actor DictationCoordinator {
         if let lastResult { return lastResult.finalText }
         if let entry = try? await history.last() { return entry.finalText }
         return nil
+    }
+
+    private func didPostPaste(for job: JobID) {
+        if isCurrent(job) { setState(.delivered) }
     }
 
     private func setState(_ newState: DictationState, transient: Duration? = nil) {

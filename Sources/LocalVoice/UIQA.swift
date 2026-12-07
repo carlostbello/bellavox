@@ -2,6 +2,7 @@
 import AppKit
 import LVCore
 import LVDictation
+import LVOverlay
 import SwiftUI
 
 /// Debug-only visual QA driver (compiled out of release builds).
@@ -127,6 +128,7 @@ enum UIQA {
             await pump()
 
             if ProcessInfo.processInfo.environment["LV_UI_QA_ONLY"] == "capsule" {
+                await checkHUDMotion()
                 await checkCapsuleStability()
                 let data = try? JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys])
                 try? data?.write(to: out.appendingPathComponent("report.json"))
@@ -141,6 +143,7 @@ enum UIQA {
             for id in ["meetings", "history", "settings", AppModel.onboardingWindowID] { model.windows.close(id: id) }
             await pump()
             await checkOverlays()
+            await checkHUDMotion()
             await checkCapsuleStability()
 
             let data = try? JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys])
@@ -403,6 +406,67 @@ enum UIQA {
             if let panel = model.hud?.panelForQA { snapshot(panel, "overlay-hud-recording") }
             report.append(hudEntry)
             model.hud?.update(.idle)
+        }
+
+        func checkHUDMotion() async {
+            guard let hud = model.hud else { return }
+            let window = hud.panelForQA
+            defer {
+                hud.levelForQA = nil
+                hud.update(.idle)
+            }
+            hud.setEnhanced(true)
+            defer { hud.setEnhanced(model.enhancedModeActive) }
+            hud.levelForQA = 0
+            hud.update(.recording(mode: .pushToTalk, muted: false))
+            await pump(0.04)
+            snapshot(window, "hud-enter-40ms")
+            await pump(0.06)
+            snapshot(window, "hud-enter-100ms")
+            await pump()
+            let initialFrame = window.frame
+            for (label, level): (String, Float) in [("quiet", 0), ("soft", 0.015), ("loud", 0.1)] {
+                hud.levelForQA = level
+                await pump(0.2)
+                snapshot(window, "hud-recording-\(label)")
+            }
+            hud.update(.transcribing)
+            await pump(0.35)
+            snapshot(window, "hud-processing")
+            hud.update(.delivered)
+            await pump(0.035)
+            snapshot(window, "hud-done")
+            await pump(OverlayMotion.doneHold)
+            let orderedDuringExit = window.isVisible
+            snapshot(window, "hud-done-wipe")
+            await pump()
+            let orderedAfterDone = window.isVisible
+
+            hud.update(.failed("capture.microphonePermissionDenied"))
+            await pump(0.35)
+            snapshot(window, "hud-failed")
+            let stayedForFailure = window.isVisible
+            await pump()
+            let orderedAfterFailure = window.isVisible
+
+            hud.update(.recording(mode: .pushToTalk, muted: false))
+            await pump(0.35)
+            hud.update(.idle)
+            await pump(0.055)
+            hud.update(.transcribing)
+            await pump()
+            report.append([
+                "overlay": "hud-motion",
+                "frame": rectDict(window.frame),
+                "fixedSize": window.frame.size == HUDPlacement.canvas && window.frame.size == initialFrame.size,
+                "orderedDuringExit": orderedDuringExit,
+                "orderedAfterDone": orderedAfterDone,
+                "stayedForFailure": stayedForFailure,
+                "orderedAfterFailure": orderedAfterFailure,
+                "reentryVisible": window.isVisible,
+                "ignoresMouseEvents": window.ignoresMouseEvents,
+                "canBecomeKey": window.canBecomeKey,
+            ])
         }
 
         /// Capsule stability under code-driven input (synthesized NSEvents through the real

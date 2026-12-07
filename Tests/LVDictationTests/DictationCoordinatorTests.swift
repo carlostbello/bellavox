@@ -98,8 +98,13 @@ struct Harness {
 @Suite struct DictationCoordinatorTests {
     @Test func happyPathPastesRulesOutputAndRecordsHistory() async throws {
         let h = Harness()
+        var updates = await h.coordinator.stateUpdates().makeAsyncIterator()
+        #expect(await updates.next() == .idle)
         await h.dictate()
         await h.coordinator.awaitPendingWork()
+        var completedStates: [DictationState] = []
+        while let next = await updates.next(), next != .idle { completedStates.append(next) }
+        #expect(completedStates.suffix(2) == [.delivering, .delivered])
 
         let delivered = await h.delivery.delivered
         #expect(delivered.map { $0.1 } == ["HELLO WORLD"])

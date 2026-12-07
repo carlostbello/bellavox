@@ -36,10 +36,16 @@ public actor PasteboardDelivery: TextDelivering {
     }
 
     public func deliver(_ text: String, job: JobID, to target: DeliveryTarget, isCurrent: @escaping @Sendable () async -> Bool) async -> DeliveryOutcome {
+        await deliver(text, job: job, to: target, isCurrent: isCurrent, onPastePosted: {})
+    }
+
+    public func deliver(_ text: String, job: JobID, to target: DeliveryTarget,
+                        isCurrent: @escaping @Sendable () async -> Bool,
+                        onPastePosted: @escaping @Sendable () async -> Void) async -> DeliveryOutcome {
         await acquire()
         defer { release() }
         let paster = self.paster
-        let outcome = await paster.deliver(text, to: target, isCurrent: isCurrent)
+        let outcome = await paster.deliver(text, to: target, isCurrent: isCurrent, onPastePosted: onPastePosted)
         LVLog.delivery.info("delivery job=\(job.description, privacy: .public) outcome=\(Self.describe(outcome), privacy: .public)")
         return outcome
     }

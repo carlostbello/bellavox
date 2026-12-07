@@ -233,6 +233,7 @@ final class AppModel {
                 let previous = self.dictationState
                 self.dictationState = state
                 self.hud?.update(state)
+                guard !state.isBusy else { continue }
                 self.hasLastResult = await self.services.coordinator.hasRecoverableResult()
                 if Self.shouldReloadHistory(after: previous, now: state) { await self.reloadHistory() }
             }
@@ -347,7 +348,7 @@ final class AppModel {
         case .recording(_, let muted): return muted ? .muted : .recording
         case .transcribing, .cleaning, .delivering: return .processing
         case .held, .modelMissing, .failed: return .attention
-        case .copied: return .ready
+        case .copied, .delivered: return .ready
         case .idle, .noSpeech: return asrStatus == .ready ? .ready : .attention
         }
     }
@@ -371,6 +372,7 @@ final class AppModel {
         case .transcribing: return "Transcribing…"
         case .cleaning: return "Cleaning up…"
         case .delivering: return enhancedModeActive ? "Pasting…" : "Copying…"
+        case .delivered: return "Pasted"
         case .copied: return "Copied — press ⌘V to paste"
         case .held(.copyFailed): return "Couldn't copy: use Copy Last"
         case .held: return enhancedModeActive ? "Held: Paste Last available" : "Held: use Copy Last"

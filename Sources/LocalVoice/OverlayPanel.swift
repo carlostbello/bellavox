@@ -1,4 +1,7 @@
 import AppKit
+import LVOverlay
+import Observation
+import QuartzCore
 import SwiftUI
 
 /// Borderless, non-activating floating panel shared by every overlay (HUD, meeting capsule,
@@ -11,7 +14,7 @@ import SwiftUI
 final class OverlayPanel: NSPanel {
     private let acceptsKey: Bool
 
-    init(size: NSSize, acceptsKey: Bool) {
+    init(size: NSSize, acceptsKey: Bool, drawsPlate: Bool = false) {
         self.acceptsKey = acceptsKey
         super.init(
             contentRect: NSRect(origin: .zero, size: size),
@@ -24,10 +27,47 @@ final class OverlayPanel: NSPanel {
         hidesOnDeactivate = false
         isOpaque = false
         backgroundColor = .clear
-        hasShadow = true
-        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+        hasShadow = !drawsPlate
+        collectionBehavior = drawsPlate
+            ? Self.passiveSpaceBehavior
+            : [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
         isReleasedWhenClosed = false
         becomesKeyOnlyIfNeeded = !acceptsKey
+    }
+
+    // Hex rune_hud/macos.rs: passive overlays also join another app's fullscreen Space.
+    static let passiveSpaceBehavior: NSWindow.CollectionBehavior = [
+        .canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle, .canJoinAllApplications,
+    ]
+
+    nonisolated static let forceReducedMotion: Bool = {
+        #if DEBUG
+        ProcessInfo.processInfo.environment["LV_UI_QA_REDUCE_MOTION"] == "1"
+        #else
+        false
+        #endif
+    }()
+
+    static var reduceMotion: Bool {
+        forceReducedMotion || NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+    }
+
+    func repairActiveSpace() {
+        orderOut(nil)
+        collectionBehavior = Self.passiveSpaceBehavior.subtracting(.canJoinAllSpaces).union(.moveToActiveSpace)
+        orderFrontRegardless()
+        collectionBehavior = Self.passiveSpaceBehavior
+    }
+
+    func installCanvas<Content: View>(_ content: Content) {
+        let container = NSView(frame: NSRect(origin: .zero, size: frame.size))
+        container.wantsLayer = true
+        container.layer?.masksToBounds = true
+        let hosting = NSHostingView(rootView: content)
+        hosting.sizingOptions = []
+        hosting.frame = container.bounds
+        container.addSubview(hosting)
+        contentView = container
     }
 
     override var canBecomeKey: Bool { acceptsKey }
@@ -133,12 +173,18 @@ struct PanelDragRegion: NSViewRepresentable {
     var onClick: () -> Void = {}
     var onDragBegan: () -> Void = {}
     var onDragEnded: () -> Void = {}
+    var onPress: (TimeInterval) -> Void = { _ in }
+    var onDragSample: (NSPoint, TimeInterval) -> Void = { _, _ in }
+    var onRelease: (NSPoint, TimeInterval) -> Void = { _, _ in }
 
     func makeNSView(context: Context) -> DragView {
         let view = DragView()
         view.onClick = onClick
         view.onDragBegan = onDragBegan
         view.onDragEnded = onDragEnded
+        view.onPress = onPress
+        view.onDragSample = onDragSample
+        view.onRelease = onRelease
         return view
     }
 
@@ -146,6 +192,9 @@ struct PanelDragRegion: NSViewRepresentable {
         view.onClick = onClick
         view.onDragBegan = onDragBegan
         view.onDragEnded = onDragEnded
+        view.onPress = onPress
+        view.onDragSample = onDragSample
+        view.onRelease = onRelease
     }
 
     final class DragView: NSView {
@@ -154,6 +203,9 @@ struct PanelDragRegion: NSViewRepresentable {
         /// move, so the owner can stop resizing from its anchor while the user moves the panel.
         var onDragBegan: () -> Void = {}
         var onDragEnded: () -> Void = {}
+        var onPress: (TimeInterval) -> Void = { _ in }
+        var onDragSample: (NSPoint, TimeInterval) -> Void = { _, _ in }
+        var onRelease: (NSPoint, TimeInterval) -> Void = { _, _ in }
         private var lastMouse: NSPoint?
         private var dragged = false
         /// Movement (in points) below which a press counts as a click.
@@ -173,6 +225,7 @@ struct PanelDragRegion: NSViewRepresentable {
 
         override func mouseDown(with event: NSEvent) {
             lastMouse = screenPoint(event)
+            onPress(event.timestamp)
             pressOrigin = lastMouse ?? .zero
             dragged = false
         }
@@ -189,12 +242,118 @@ struct PanelDragRegion: NSViewRepresentable {
             origin.y += now.y - last.y
             window.setFrameOrigin(origin)
             lastMouse = now
+            onDragSample(origin, event.timestamp)
         }
 
         override func mouseUp(with event: NSEvent) {
             defer { lastMouse = nil; dragged = false }
             guard lastMouse != nil else { return }
-            if dragged { onDragEnded() } else { onClick() }
+            if dragged {
+                if let point = screenPoint(event) { onRelease(point, event.timestamp) }
+                onDragEnded()
+            } else {
+                onClick()
+            }
         }
+    }
+}
+
+/// One native display link for window geometry and pointer queries. It does not mutate view state
+/// unless a placement or motion value actually changes.
+@MainActor
+final class OverlayDisplayLink: NSObject {
+    private var link: CADisplayLink?
+    var onFrame: (Double) -> Void = { _ in }
+
+    func start(on screen: NSScreen?) {
+        guard link == nil, let screen else { return }
+        let link = screen.displayLink(target: self, selector: #selector(frame(_:)))
+        link.add(to: .main, forMode: .common)
+        self.link = link
+    }
+
+    func stop() {
+        link?.invalidate()
+        link = nil
+    }
+
+    @objc private func frame(_ link: CADisplayLink) { onFrame(link.timestamp) }
+}
+
+extension EnvironmentValues {
+    var overlayReduceMotion: Bool { accessibilityReduceMotion || OverlayPanel.forceReducedMotion }
+}
+
+extension OverlaySpring {
+    var animation: Animation { .spring(duration: duration, bounce: bounce) }
+}
+
+@MainActor
+@Observable
+final class OverlayPresence {
+    private(set) var shown = false
+    private(set) var opacity = 0.0
+    private(set) var softness = 1.0
+    private(set) var scaleProgress = 0.0
+    @ObservationIgnored private var generation = 0
+
+    func update(_ visible: Bool, motion: OverlaySpring, reduced: Bool, completion: @escaping () -> Void = {}) {
+        guard shown != visible else { return }
+        shown = visible
+        generation += 1
+        let transition = generation
+        if reduced { scaleProgress = 1 }
+        else { withAnimation(motion.animation) { scaleProgress = visible ? 1 : 0 } }
+        let fade = reduced ? Animation.easeInOut(duration: motion.duration) : motion.withoutBounce.animation
+        withAnimation(fade, completionCriteria: .logicallyComplete) {
+            opacity = visible ? 1 : 0
+            softness = reduced || visible ? 0 : 1
+        } completion: { [weak self] in
+            guard self?.generation == transition else { return }
+            completion()
+        }
+    }
+
+    func reset() {
+        opacity = 0
+        softness = 1
+        scaleProgress = 0
+    }
+}
+
+struct OverlayPlate<Outline: InsettableShape>: View {
+    let shape: Outline
+    // Hex dot_scope/scope.rs and docs/design-system.md.
+    private let tint = Color(red: 17.0 / 255, green: 17.0 / 255, blue: 20.0 / 255)
+
+    var body: some View {
+        shape.fill(tint.opacity(0.94))
+            .shadow(color: .black.opacity(0.46), radius: 9, y: 3)
+            .overlay { shape.strokeBorder(.white.opacity(0.11), lineWidth: 1) }
+            .allowsHitTesting(false)
+    }
+}
+
+struct OverlayRecordingDot: View {
+    let active: Bool
+    @Environment(\.overlayReduceMotion) private var reduced
+    @ViewState private var start = Date.now
+
+    var body: some View {
+        TimelineView(.animation(paused: !active || reduced)) { tick in
+            let dot = OverlayMotion.recordingDot(at: tick.date.timeIntervalSince(start), reduced: reduced)
+            ZStack {
+                if active && !reduced {
+                    Circle().strokeBorder(Color.red.opacity(dot.ringOpacity), lineWidth: 1)
+                        .frame(width: 20, height: 20)
+                        .scaleEffect(dot.ringScale)
+                }
+                Circle().fill(active ? Color.red : Color.secondary)
+                    .frame(width: 8, height: 8)
+                    .scaleEffect(active ? dot.scale : 1)
+            }
+            .frame(width: 16, height: 18)
+        }
+        .accessibilityHidden(true)
     }
 }
