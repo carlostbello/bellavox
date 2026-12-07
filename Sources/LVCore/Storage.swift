@@ -256,6 +256,8 @@ public struct MeetingHeader: Sendable, Codable, Equatable {
     /// Number of automatic launch recovery attempts made for an interrupted recording (max 2).
     /// Optional so headers written before recovery existed decode with `nil`.
     public var recoveryAttempts: Int?
+    /// Confirmed remote speaker transitions, as canonical system-track sample offsets.
+    public var systemFloorHandoffs: [Int]?
     public init(id: MeetingID = MeetingID(), title: String, createdAt: Date = Date(), origin: HostTime, sources: [CaptureSourceID], gaps: [CaptureSourceID: [TimelineGap]] = [:], endedAt: Date? = nil, calendar: MeetingCalendarContext? = nil, notes: MeetingNotes? = nil, chapters: [MeetingChapter]? = nil, recoveryAttempts: Int? = nil) {
         self.id = id
         self.title = title
@@ -317,7 +319,10 @@ public struct RollingTranscript: Sendable, Codable, Equatable {
     public var rewriteHistory: [RollingRewrite]?
     /// Rewrites at or before this revision may have been pruned from `rewriteHistory`.
     public var rewriteHistoryBaseRevision: Int?
-    /// True when backlog shedding or transient ASR errors skipped any live audio window.
+    /// True per source only after Stop drained its audio, ASR and pending sentences.
+    /// Absent in older drafts, which require offline transcription.
+    public var completeBySource: [CaptureSourceID: Bool]?
+    /// True when backlog shedding or ASR errors skipped any live audio.
     public var isIncomplete: Bool
     /// Non-fatal rolling status or error message (content-free, safe for UI/MCP).
     public var errorMessage: String?
@@ -335,6 +340,7 @@ public struct RollingTranscript: Sendable, Codable, Equatable {
         rewriteHistory: [RollingRewrite]? = nil,
         rewriteHistoryBaseRevision: Int? = nil,
         isIncomplete: Bool = false,
+        completeBySource: [CaptureSourceID: Bool]? = nil,
         errorMessage: String? = nil
     ) {
         self.sessionID = sessionID
@@ -349,6 +355,7 @@ public struct RollingTranscript: Sendable, Codable, Equatable {
         self.rewriteHistory = rewriteHistory
         self.rewriteHistoryBaseRevision = rewriteHistoryBaseRevision
         self.isIncomplete = isIncomplete
+        self.completeBySource = completeBySource
         self.errorMessage = errorMessage
     }
 }
@@ -524,6 +531,7 @@ public protocol MeetingStoring: Sendable {
     /// Writes derived output to a new run directory then atomically switches `current`.
     func publishDerived(_ transcript: DerivedTranscript, for id: MeetingID) async throws
     func loadDocument(_ id: MeetingID) async throws -> MeetingDocument
+    func meetingHeader(_ id: MeetingID) async throws -> MeetingHeader
     func saveEdits(_ edits: MeetingEdits, for id: MeetingID) async throws
     func list() async throws -> [MeetingHeader]
     func delete(_ id: MeetingID) async throws
@@ -534,6 +542,8 @@ public protocol MeetingStoring: Sendable {
 }
 
 extension MeetingStoring {
+    public func meetingHeader(_ id: MeetingID) async throws -> MeetingHeader { try await loadDocument(id).header }
+
     /// Default: decode the whole track and slice. Stores backed by files override this with a
     /// windowed read.
     public func readTrack(_ id: MeetingID, source: CaptureSourceID, frames: Range<Int>) async throws -> [Float] {

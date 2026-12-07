@@ -72,6 +72,8 @@ public actor FileMeetingStore: MeetingStoring {
     /// The stored header, with legacy sidecars (`notes.md`, `chapters.json`, written before notes
     /// and chapters moved onto the header) filling `notes` / `chapters` only when the header's own
     /// field is nil. Populated header fields always win; an unreadable sidecar is ignored.
+    public func meetingHeader(_ id: MeetingID) async throws -> MeetingHeader { try loadHeader(id) }
+
     func loadHeader(_ id: MeetingID) throws -> MeetingHeader {
         var header = try AtomicFile.readVersioned(MeetingHeader.self, schemaVersion: MeetingHeader.schemaVersion, from: paths.meetingHeaderFile(id))
         if header.notes == nil { header.notes = legacyNotes(id, header: header) }

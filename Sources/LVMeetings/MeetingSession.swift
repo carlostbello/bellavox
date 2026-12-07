@@ -474,6 +474,15 @@ public actor MeetingSession {
                 guard epoch == recordingEpoch else { return }
                 fail(source, issue: .writeFailed(source))
             }
+        case .remoteFloorHandoff(let time):
+            guard source == .systemAudio, var current = header, time >= current.origin else { return }
+            let sample = Int((time.seconds(since: current.origin) * CanonicalAudio.sampleRate).rounded())
+            var handoffs = current.systemFloorHandoffs ?? []
+            guard handoffs.last.map({ sample > $0 }) ?? true else { return }
+            handoffs.append(sample)
+            current.systemFloorHandoffs = handoffs
+            header = current
+            try? await store.updateHeader(current)
         case .deviceChanged:
             LVLog.meetings.info("meeting device changed source=\(source.rawValue, privacy: .public)")
         case .failed(let error):

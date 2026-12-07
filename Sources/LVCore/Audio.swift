@@ -77,6 +77,8 @@ public enum CaptureEvent: Sendable {
     case audio(PCMChunk)
     case gap(TimelineGap)
     case deviceChanged
+    /// A confirmed switch between two remote speakers on the system track.
+    case remoteFloorHandoff(HostTime)
     case failed(CaptureError)
 }
 

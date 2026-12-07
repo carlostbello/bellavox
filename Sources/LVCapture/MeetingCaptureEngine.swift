@@ -47,6 +47,7 @@ public actor MeetingCaptureEngine: MeetingCapturing, MeetingMicrophoneMuting {
     private var micPipeline: MeetingSourcePipeline?
     private var micObserver: (any NSObjectProtocol)?
     private var systemTap: SystemAudioTap?
+    private var remoteFloorMonitor: Task<Void, Never>?
     private var systemPipeline: MeetingSourcePipeline?
     private var outputListener: DefaultOutputListenerToken?
     /// Incremented by start() and stop(); a device-change restart that resumes after a newer
@@ -105,6 +106,9 @@ public actor MeetingCaptureEngine: MeetingCapturing, MeetingMicrophoneMuting {
         }
         if sources.contains(.systemAudio), gen == generation {
             await startSystemAudio(sink, generation: gen)
+            if gen == generation, systemTap != nil {
+                remoteFloorMonitor = SlackHuddleFloor.monitor(scope: systemAudioScope, clock: clock, sink: sink)
+            }
         }
         if gen != generation { sink.finish() }
         return stream
@@ -154,7 +158,14 @@ public actor MeetingCaptureEngine: MeetingCapturing, MeetingMicrophoneMuting {
         guard scope != systemAudioScope else { return }
         systemAudioScope = scope
         guard systemTap != nil else { return }
+        remoteFloorMonitor?.cancel()
+        remoteFloorMonitor = nil
+        let gen = generation
         await requestSystemRefresh(.inPlace)
+        if gen == generation, systemAudioScope == scope, systemTap != nil, let sink {
+            remoteFloorMonitor?.cancel()
+            remoteFloorMonitor = SlackHuddleFloor.monitor(scope: scope, clock: clock, sink: sink)
+        }
     }
 
     /// Rebuilds the system tap in place (make-before-break) without dropping audio.
@@ -174,6 +185,8 @@ public actor MeetingCaptureEngine: MeetingCapturing, MeetingMicrophoneMuting {
         pendingSystemRefresh = nil
         if let outputListener { SystemAudioTap.removeDefaultOutputListener(outputListener) }
         outputListener = nil
+        remoteFloorMonitor?.cancel()
+        remoteFloorMonitor = nil
         systemTap?.stop()
         systemTap = nil
         let oldMic = micPipeline
