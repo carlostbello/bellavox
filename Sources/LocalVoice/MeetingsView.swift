@@ -642,7 +642,8 @@ struct MeetingEditorView: View {
                 if inlineEditor {
                     rowControls(first, document: document, showTime: false)
                 } else {
-                    if live, !isCurrentlyRecording, sentences.count == 1 { playButton(first, document: document) }
+                    // The header plays the whole turn, so playback never needs the sentences expanded.
+                    if !isCurrentlyRecording { turnPlayButton(turn, first: first, document: document) }
                     Spacer()
                 }
             }
@@ -686,6 +687,21 @@ struct MeetingEditorView: View {
             .padding(.horizontal, 6)
             .padding(.vertical, 2)
             .background(Capsule().fill(row.source == .microphone ? Color.blue.opacity(0.15) : Color.purple.opacity(0.15)))
+    }
+
+    /// Plays a turn end to end from its source track (every sentence in it, gaps included).
+    private func turnPlayButton(_ turn: TranscriptTurn, first: MeetingRow, document: MeetingDocumentModel) -> some View {
+        let id = "turn:\(turn.id)"
+        let playing = player.playingSegmentID == id
+        return Button {
+            player.toggle(segmentID: id, url: document.trackURLs[first.source], start: turn.start, end: turn.end)
+        } label: {
+            Image(systemName: playing ? "stop.fill" : "play.fill")
+        }
+        .buttonStyle(.borderless)
+        .disabled(document.trackURLs[first.source] == nil)
+        .help(playing ? "Stop" : "Play this turn")
+        .accessibilityLabel(playing ? "Stop" : "Play turn")
     }
 
     private func playButton(_ row: MeetingRow, document: MeetingDocumentModel) -> some View {

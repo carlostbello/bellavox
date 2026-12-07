@@ -135,6 +135,8 @@ enum UIQA {
             if ProcessInfo.processInfo.environment["LV_UI_QA_ONLY"] == "capsule" {
                 await checkHUDMotion()
                 await checkCapsuleStability()
+            await checkCapsuleRightCorner()
+                await checkCapsuleRightCorner()
                 let data = try? JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys])
                 try? data?.write(to: out.appendingPathComponent("report.json"))
                 return
@@ -571,6 +573,45 @@ enum UIQA {
 
         /// Runs hover with a synthetic pointer and drags through the real window and native
         /// region. The transparent canvas is fixed, so hit tests use the visible plate bounds.
+        /// Right corners mirror the column (Hex panel.rs `items_end`): the compact header must
+        /// sit inside the plate, and expanding must keep it at the same right edge.
+        func checkCapsuleRightCorner() async {
+            guard let capsule = model.capsule else { return }
+            let previousMeeting = model.meetingState
+            defer {
+                capsule.pointerLocationForQA = nil
+                capsule.levelsForQA = [:]
+                capsule.hide()
+                model.meetingState = previousMeeting
+            }
+            var pointer = NSPoint(x: -20_000, y: -20_000)
+            capsule.pointerLocationForQA = { pointer }
+            capsule.levelsForQA = [.microphone: 0.3, .systemAudio: 0.12]
+            model.meetingState = .recording(MeetingID(), activeSources: [.microphone, .systemAudio], issues: [])
+            model.meetingElapsed = 754
+            capsule.showRecording()
+            await pump()
+            guard let window = capsule.panelForQA, let screen = window.screen ?? NSScreen.main else { return }
+            capsule.state.anchor = .topTrailing
+            window.setFrameOrigin(CapsulePlacement.Anchor.topTrailing.restingCanvas(in: screen.visibleFrame))
+            await pump()
+            guard let compact = capsule.plateForQA else { return }
+            snapshot(window, "capsule-right-collapsed")
+            pointer = CGPoint(x: compact.midX, y: compact.midY)
+            for ms in [40, 100, 200] {
+                await pump(ms == 40 ? 0.04 : 0.06)
+                snapshot(window, "capsule-right-expand-\(ms)ms")
+            }
+            await pump(0.4)
+            snapshot(window, "capsule-right-expanded")
+            let expanded = capsule.plateForQA
+            report.append([
+                "overlay": "capsule-right-corner",
+                "rightEdgeStayedPut": expanded?.maxX == compact.maxX,
+                "expanded": capsule.state.expanded,
+            ])
+        }
+
         func checkCapsuleStability() async {
             guard let capsule = model.capsule else { return }
             let previousMeeting = model.meetingState

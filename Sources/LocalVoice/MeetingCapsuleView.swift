@@ -359,8 +359,12 @@ struct MeetingCapsuleView: View {
         }
     }
 
+    /// Hex panel.rs: in a right corner the column hugs the right edge (`items_end`), so the
+    /// compact header stays inside the plate and details open away from the screen edge.
+    private var column: HorizontalAlignment { state.anchor.right ? .trailing : .leading }
+
     private var recording: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: column, spacing: 8) {
             recordingSummary
                 .onGeometryChange(for: CGSize.self) { proxy in
                     CGSize(width: proxy.size.width + 2 * horizontalInset, height: proxy.size.height + 2 * verticalInset)
@@ -380,7 +384,7 @@ struct MeetingCapsuleView: View {
     }
 
     private var recordingSummary: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: column, spacing: 8) {
             HStack(spacing: 8) {
                 OverlayRecordingDot(active: !model.isMeetingStopping && !model.meetingMicMuted && presence.shown)
                 Text(model.isMeetingStopping ? "Stopping…" : ElapsedFormat.string(model.meetingElapsed))
@@ -412,7 +416,7 @@ struct MeetingCapsuleView: View {
     }
 
     private var recordingDetails: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: column, spacing: 8) {
             Group {
                 if model.callEndedWhileRecording {
                     Text("Unconfirmed: the call app stopped using the microphone. That also happens on mute or device changes, so BellaVox keeps recording. Stop if the meeting is over.")
