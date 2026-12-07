@@ -20,7 +20,7 @@ public enum SpokenFormatting {
     enum Output: Equatable {
         /// Pieces to emit. `endsSentence` capitalizes the next word.
         case pieces([Piece], endsSentence: Bool)
-        case lineBreaks(Int, preservesCase: Bool = false)
+        case lineBreaks(Int)
         case bullet
     }
 
@@ -31,24 +31,16 @@ public enum SpokenFormatting {
         let blockedAfter: Set<String>
         /// Next words that make this a plain word rather than a command.
         let blockedBefore: Set<String>
-        let spanish: Bool
 
-        init(_ phrase: String, _ output: Output, blockedAfter: Set<String> = [], blockedBefore: Set<String> = [], spanish: Bool = false) {
+        init(_ phrase: String, _ output: Output, blockedAfter: Set<String> = [], blockedBefore: Set<String> = []) {
             self.words = phrase.split(separator: " ").map(String.init)
             self.output = output
             self.blockedAfter = blockedAfter
             self.blockedBefore = blockedBefore
-            self.spanish = spanish
         }
 
         func end(in input: [Piece], at start: Int) -> Int? {
-            guard spanish else { return TextPieces.matchWords(input, at: start, keys: words) }
-            let end = start + words.count
-            guard end <= input.count,
-                  zip(input[start..<end], words).allSatisfy({ piece, word in
-                      piece.isWord && piece.key.folding(options: .diacriticInsensitive, locale: nil) == word
-                  }) else { return nil }
-            return end
+            TextPieces.matchWords(input, at: start, keys: words)
         }
 
         /// Whether this command is itself a sentence mark that replaces recognizer punctuation on
@@ -141,19 +133,6 @@ public enum SpokenFormatting {
             Command("asterisk", .pieces([.spaced("*")], endsSentence: false)),
             Command("plus sign", .pieces([.spaced("+")], endsSentence: false)),
             Command("equals sign", .pieces([.spaced("=")], endsSentence: false)),
-            Command("nuevo parrafo", .lineBreaks(2, preservesCase: true), spanish: true),
-            Command("nueva linea", .lineBreaks(1, preservesCase: true), spanish: true),
-            Command("salto de linea", .lineBreaks(1, preservesCase: true), spanish: true),
-            Command("abrir comillas", .pieces([.opening("\"")], endsSentence: false), spanish: true),
-            Command("abre comillas", .pieces([.opening("\"")], endsSentence: false), spanish: true),
-            Command("cerrar comillas", closing("\""), spanish: true),
-            Command("cierra comillas", closing("\""), spanish: true),
-            Command("arroba", .pieces([.opening("@")], endsSentence: false), spanish: true),
-            Command("guion bajo", .pieces([.joining("_")], endsSentence: false), spanish: true),
-            Command("guion", .pieces([.joining("-")], endsSentence: false), spanish: true),
-            Command("punto y coma", closing(";"), spanish: true),
-            Command("coma", closing(","), spanish: true),
-            Command("dos puntos", closing(":"), spanish: true),
             Command("dot com", closing(".com")),
             Command("dot org", closing(".org")),
             Command("dot net", closing(".net")),
@@ -243,12 +222,12 @@ public enum SpokenFormatting {
                     // The recognizer may have capitalized a word after a mark it guessed.
                     decapitalizeNext = !capitalizeNext
                 }
-            case .lineBreaks(let count, let preservesCase):
+            case .lineBreaks(let count):
                 let followsBreak = out.last?.isNewline == true
                 let followsClause = out.last.map { [",", ";"].contains($0.text) } == true
                 while let last = out.last, [",", ";"].contains(last.text) { out.removeLast() }
                 for _ in 0..<count { out.append(.newline) }
-                capitalizeNext = !preservesCase && !followsBreak && !followsClause
+                capitalizeNext = !followsBreak && !followsClause
                 decapitalizeNext = false
             case .bullet:
                 // A bullet inside a sentence ends the line; the previous item keeps its text.
@@ -269,7 +248,7 @@ public enum SpokenFormatting {
         for command in commands {
             guard let end = command.end(in: input, at: index) else { continue }
             if let prev = previousWord, command.blockedAfter.contains(prev) { continue }
-            if let prev = previousWord, determiners.contains(prev), !command.spanish {
+            if let prev = previousWord, determiners.contains(prev) {
                 switch command.output {
                 case .lineBreaks where command.words.count > 1:
                     break

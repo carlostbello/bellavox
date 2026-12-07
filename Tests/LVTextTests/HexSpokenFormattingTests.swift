@@ -65,24 +65,6 @@ import Testing
     }
 
     @Test(arguments: [
-        ("Hola. Nuevo párrafo. Adiós.", "Hola.\n\nAdiós."),
-        ("Hola. nuevo parrafo. Adiós.", "Hola.\n\nAdiós."),
-        ("uno, nueva línea, dos", "uno\ndos"),
-        ("uno NUEVA LINEA dos", "uno\ndos"),
-        ("uno salto de línea dos", "uno\ndos"),
-        ("dijo abre comillas hola cierra comillas", "dijo \"hola\""),
-        ("Dijo Abrir Comillas sí Cerrar Comillas y se fue", "Dijo \"sí\" y se fue"),
-        ("Hola. New paragraph. Adiós.", "Hola.\n\nAdiós."),
-    ])
-    func spanishPhrasesWorkWithOrWithoutAccentsAndInAnyCase(example: (heard: String, expected: String)) {
-        #expect(SpokenFormatting.apply(example.heard) == example.expected)
-    }
-
-    @Test(arguments: [
-        ("comillas", "comillas"),
-        ("una línea lineal", "una línea lineal"),
-        ("dos parrafos nuevos", "dos parrafos nuevos"),
-        ("nuevo parrafos", "nuevo parrafos"),
         ("The newline character", "The newline character"),
         ("a new liner", "a new liner"),
         ("renew line items", "renew line items"),
@@ -114,28 +96,12 @@ import Testing
     }
 
     @Test(arguments: [
-        ("escríbeme a arroba casa", "escríbeme a @casa"),
-        ("mi guion bajo variable", "mi_variable"),
-        ("mi Guión Bajo variable", "mi_variable"),
-        ("bien guión conocido", "bien-conocido"),
-        ("uno punto y coma dos", "uno; dos"),
-        ("hola coma gracias", "hola, gracias"),
-        ("la lista dos puntos manzanas", "la lista: manzanas"),
-        ("hola comma gracias", "hola, gracias"),
-    ])
-    func spanishWordsBecomeSymbolsWithOrWithoutAccents(example: (heard: String, expected: String)) {
-        #expect(SpokenFormatting.apply(example.heard) == example.expected)
-    }
-
-    @Test(arguments: [
-        ("comas", "comas"),
-        ("guiones largos", "guiones largos"),
-        ("un punto y aparte", "un punto y aparte"),
         ("commas", "commas"),
         ("slashed prices", "slashed prices"),
         ("hashtags everywhere", "hashtags everywhere"),
         ("a hash browns sign", "a hash browns sign"),
         ("the colonel", "the colonel"),
+        ("he fell into a coma", "he fell into a coma"),
         ("Plain text, nothing to do.", "Plain text, nothing to do."),
         ("", ""),
     ])
