@@ -9,7 +9,7 @@ import SwiftUI
 @MainActor
 @Observable
 final class MeetingCapsuleState {
-    enum Mode: Equatable {
+    enum Mode: Equatable, Sendable {
         case hidden
         /// A call app started using the microphone: offer to record it. `event` describes the
         /// matched calendar event, when there is one.
@@ -310,8 +310,9 @@ struct MeetingCapsuleView: View {
     private let verticalInset: CGFloat = 8
 
     var body: some View {
+        let mode = state.mode
         MeetingCapsuleSurface(state: state, presence: presence) {
-            switch state.mode {
+            switch mode {
             case .recording: recording
             default:
                 content
@@ -319,7 +320,7 @@ struct MeetingCapsuleView: View {
                     .padding(.vertical, verticalInset)
                     .fixedSize()
                     .onGeometryChange(for: CardMeasurement.self) { proxy in
-                        CardMeasurement(mode: state.mode, size: proxy.size)
+                        CardMeasurement(mode: mode, size: proxy.size)
                     } action: { change in
                         controller.measured(change.size, compact: false, mode: change.mode)
                     }
