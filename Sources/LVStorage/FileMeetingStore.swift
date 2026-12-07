@@ -287,7 +287,12 @@ public actor FileMeetingStore: MeetingStoring {
     func loadDerived(_ id: MeetingID) throws -> DerivedTranscript? {
         guard let run = currentRunID(id) else { return nil }
         let file = paths.derivedRunDirectory(id, runID: run).appendingPathComponent("transcript.json")
-        return try AtomicFile.readVersioned(DerivedTranscript.self, schemaVersion: DerivedTranscript.schemaVersion, from: file)
+        do {
+            return try AtomicFile.readVersioned(DerivedTranscript.self, schemaVersion: DerivedTranscript.schemaVersion, from: file)
+        } catch StorageError.notFound {
+            // A missing final transcript leaves the meeting openable and reprocessable.
+            return nil
+        }
     }
 
     // MARK: - Edits
@@ -378,7 +383,8 @@ public actor FileMeetingStore: MeetingStoring {
             guard let header = try? loadHeader(id) else { continue }
             if Self.lockHeld(paths.activeLockFile(id)) { continue }
             guard let endedAt = header.endedAt else { continue }
-            guard currentRunID(id) != nil else { continue }
+            // Hex src/meeting/retention.rs. A dangling pointer is not a usable transcript.
+            guard (try? loadDerived(id)) != nil else { continue }
             guard endedAt < cutoff else { continue }
             let tracks = paths.tracksDirectory(id)
             guard let names = try? fm.contentsOfDirectory(atPath: tracks.path) else { continue }

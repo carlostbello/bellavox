@@ -271,6 +271,10 @@ struct LiveMeetingStoreTests {
         // Ended long ago but never finalized (no `current`): audio is the only copy of the speech.
         let unfinalized = try await makeMeeting(store, createdAt: old, endedAt: old)
         _ = try await writeTrack(store, unfinalized.id, frames: 1_600)
+        let missingFinal = try await finalizedMeeting(endedAt: old)
+        let missingRun = try #require(await store.currentRunID(missingFinal.id))
+        let transcript = root.paths.derivedRunDirectory(missingFinal.id, runID: missingRun).appendingPathComponent("transcript.json")
+        try FileManager.default.removeItem(at: transcript)
         // Never ended (interrupted / still recording without a lock): kept for recovery.
         let neverEnded = try await makeMeeting(store, createdAt: old)
         _ = try await writeTrack(store, neverEnded.id, frames: 1_600)
@@ -289,6 +293,9 @@ struct LiveMeetingStoreTests {
         #expect(entries(root.paths.tracksDirectory(recent.id)) == ["microphone.caf", "systemAudio.caf"])
         #expect(entries(root.paths.tracksDirectory(lockedOld.id)) == ["microphone.caf", "systemAudio.caf"])
         #expect(entries(root.paths.tracksDirectory(unfinalized.id)) == ["microphone.caf"])
+        let recoverable = try await store.loadDocument(missingFinal.id)
+        #expect(recoverable.derived == nil)
+        #expect(recoverable.trackURLs.count == 2)
         #expect(entries(root.paths.tracksDirectory(neverEnded.id)) == ["microphone.caf"])
 
         await lock.release()
