@@ -110,6 +110,9 @@ struct SettingsView: View {
                 }
                 .id("Paste Last shortcut")
             }
+            SettingsGroup(title: "Dictation") {
+                dictationVocabularyRows
+            }
             SettingsGroup(title: "Interface") {
                 SettingsRow("Show Dock icon") { rowToggle("Show Dock icon", $dockVisible) }
                     .onChange(of: dockVisible) { _, visible in model.windows.showDockIcon = visible }
@@ -127,6 +130,19 @@ struct SettingsView: View {
                 }
                 .id("Setup Assistant")
             }
+        }
+    }
+
+    var dictationVocabularyRows: some View {
+        Group {
+            SettingsRow("Words on screen", detail: "Names in the window you're dictating into help BellaVox spell them. Never saved") {
+                rowToggle("Words on screen", $model.settings.screenVocabulary)
+            }
+            .id("Words on screen")
+            SettingsRow("Learn from corrections", detail: "When you fix a name in text BellaVox just pasted, BellaVox adds the corrected spelling to Vocabulary") {
+                rowToggle("Learn from corrections", $model.settings.learnFromCorrections)
+            }
+            .id("Learn from corrections")
         }
     }
 
@@ -325,6 +341,8 @@ struct SettingsSearchView: View {
         Result(title: "Setup Assistant", pane: .general, anchor: "Setup Assistant", keywords: "onboarding"),
         Result(title: "Dictation style", pane: .output, anchor: "Style", keywords: "spoken formatting fillers"),
         Result(title: "Apple Intelligence cleanup", pane: .output, anchor: "Apple Intelligence cleanup"),
+        Result(title: "Words on screen", pane: .general, anchor: "Words on screen", keywords: "names spelling vocabulary"),
+        Result(title: "Learn from corrections", pane: .general, anchor: "Learn from corrections", keywords: "spelling vocabulary"),
         Result(title: "Vocabulary", pane: .output, sheet: .vocabulary, keywords: "terms dictionary spelling"),
         Result(title: "Per-app rules", pane: .output, sheet: .appRules, keywords: "signature output"),
         Result(title: "Meeting Settings", pane: .meetings, sheet: .meetingSettings, keywords: "calendar export retention recording"),

@@ -6,6 +6,8 @@ public struct AppSettings: Sendable, Codable, Equatable {
     public static let schemaVersion = 1
     public var hotkey: HotkeyConfiguration
     public var appleIntelligenceCleanup: Bool
+    public var screenVocabulary: Bool
+    public var learnFromCorrections: Bool
     public var retainDictationAudio: Bool
     public var historyRetentionDays: Int
     public var meetingRetentionDays: Int
@@ -79,10 +81,14 @@ public struct AppSettings: Sendable, Codable, Equatable {
         autoExportMarkdown: Bool = false,
         autoExportFolderPath: String? = nil,
         meetingAudioRetentionDays: Int = 0,
-        showCalendarReminders: Bool = true
+        showCalendarReminders: Bool = true,
+        screenVocabulary: Bool = true,
+        learnFromCorrections: Bool = true
     ) {
         self.hotkey = hotkey
         self.appleIntelligenceCleanup = appleIntelligenceCleanup
+        self.screenVocabulary = screenVocabulary
+        self.learnFromCorrections = learnFromCorrections
         self.retainDictationAudio = retainDictationAudio
         self.historyRetentionDays = historyRetentionDays
         self.meetingRetentionDays = meetingRetentionDays
@@ -108,6 +114,7 @@ public struct AppSettings: Sendable, Codable, Equatable {
     private enum CodingKeys: String, CodingKey {
         case hotkey, appleIntelligenceCleanup, retainDictationAudio, historyRetentionDays, meetingRetentionDays
         case pasteSettleMilliseconds, restoreClipboard, output
+        case screenVocabulary, learnFromCorrections
         case dictationStyle, removeFillerWords, spokenFormatting
         case hideOverlaysFromScreenSharing, offerToRecordCalls, onboardingCompleted
         case accessibilityEnhancedMode, copyShortcut
@@ -119,6 +126,8 @@ public struct AppSettings: Sendable, Codable, Equatable {
         var c = encoder.container(keyedBy: CodingKeys.self)
         try c.encode(hotkey, forKey: .hotkey)
         try c.encode(appleIntelligenceCleanup, forKey: .appleIntelligenceCleanup)
+        try c.encode(screenVocabulary, forKey: .screenVocabulary)
+        try c.encode(learnFromCorrections, forKey: .learnFromCorrections)
         try c.encode(retainDictationAudio, forKey: .retainDictationAudio)
         try c.encode(historyRetentionDays, forKey: .historyRetentionDays)
         try c.encode(meetingRetentionDays, forKey: .meetingRetentionDays)
@@ -144,6 +153,8 @@ public struct AppSettings: Sendable, Codable, Equatable {
         let d = AppSettings()
         hotkey = try c.decodeIfPresent(HotkeyConfiguration.self, forKey: .hotkey) ?? d.hotkey
         appleIntelligenceCleanup = try c.decodeIfPresent(Bool.self, forKey: .appleIntelligenceCleanup) ?? d.appleIntelligenceCleanup
+        screenVocabulary = try c.decodeIfPresent(Bool.self, forKey: .screenVocabulary) ?? d.screenVocabulary
+        learnFromCorrections = try c.decodeIfPresent(Bool.self, forKey: .learnFromCorrections) ?? d.learnFromCorrections
         retainDictationAudio = try c.decodeIfPresent(Bool.self, forKey: .retainDictationAudio) ?? d.retainDictationAudio
         historyRetentionDays = try c.decodeIfPresent(Int.self, forKey: .historyRetentionDays) ?? d.historyRetentionDays
         meetingRetentionDays = try c.decodeIfPresent(Int.self, forKey: .meetingRetentionDays) ?? d.meetingRetentionDays

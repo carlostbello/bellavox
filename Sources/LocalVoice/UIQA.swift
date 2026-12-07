@@ -218,6 +218,12 @@ enum UIQA {
                 snapshot(window, "desktop-\(pane.rawValue.lowercased().replacingOccurrences(of: " ", with: "-"))")
             }
 
+            model.openSettings()
+            model.windows.navigation.settingsAnchor = "Words on screen"
+            await pump(0.35)
+            snapshot(window, "desktop-general-dictation-vocabulary")
+            model.windows.navigation.settingsAnchor = nil
+
             for (sheet, name) in [(DesktopSheet.vocabulary, "vocabulary"), (.appRules, "app-rules"), (.meetingSettings, "meeting-settings"), (.search, "settings-search")] {
                 model.windows.navigation.sheet = sheet
                 await pump(0.35)

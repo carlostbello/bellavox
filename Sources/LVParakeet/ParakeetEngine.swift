@@ -162,6 +162,7 @@ public final class ParakeetEngine: ASREngine {
         let windows = planner.plan(samples, allowLongForm: options.allowLongForm)
 
         let decoder = TDTGreedyDecoder(config: contract.decoderConfig)
+        let bias = ScreenVocabulary.Bias(terms: options.screenTerms)
         let sampleRate = Double(contract.sampleRate)
         let frameSeconds = Double(contract.frameSamples) / sampleRate
         var seamWindows: [SeamWindow] = []
@@ -186,10 +187,17 @@ public final class ParakeetEngine: ASREngine {
                 tokens.append(TimedToken(id: emission.token, piece: vocabulary.piece(emission.token) ?? "",
                                          start: start, end: max(start, end), probability: emission.probability))
             }
+            var words = ParakeetVocabulary.words(from: tokens)
+            if QuietPieceTranscript.shouldDrop(words.map(\.text).joined(separator: " "),
+                                               unheard: QuietPieceAudio.heardNothing(samples[window.start..<window.end])) {
+                tokens.removeAll()
+                words.removeAll()
+            }
+            if !options.screenTerms.isEmpty { words = Self.applyScreenVocabulary(words, bias: bias) }
             windowTokens.append(tokens)
             seamWindows.append(SeamWindow(ownStart: Double(window.ownStart) / sampleRate,
                                           ownEnd: Double(window.ownEnd) / sampleRate,
-                                          words: ParakeetVocabulary.words(from: tokens),
+                                          words: words,
                                           overlapsPrevious: window.start < window.ownStart))
         }
         if isCancelled() { throw InferenceError.cancelled }
@@ -207,6 +215,28 @@ public final class ParakeetEngine: ASREngine {
         let meanConfidence = tokens.isEmpty ? 0 : tokens.reduce(Float(0)) { $0 + $1.probability } / Float(tokens.count)
         LVLog.inference.debug("parakeet decoded \(windows.count, privacy: .public) windows, \(tokens.count, privacy: .public) tokens")
         return ASRResult(text: text, words: words.map(\.timedWord), tokens: tokens, meanConfidence: meanConfidence)
+    }
+
+    static func applyScreenVocabulary(_ words: [DecodedWord], bias: ScreenVocabulary.Bias) -> [DecodedWord] {
+        let text = words.map(\.text)
+        var output: [DecodedWord] = []
+        var index = 0
+        while index < words.count {
+            var word = words[index]
+            var end = index + 1
+            for candidate in stride(from: min(index + 4, words.count), through: end, by: -1) {
+                guard let spelling = bias.spelling(for: text[index..<candidate]) else { continue }
+                let last = words[candidate - 1]
+                word.text = spelling
+                word.end = last.end
+                word.tokenRange = word.tokenRange.lowerBound..<last.tokenRange.upperBound
+                end = candidate
+                break
+            }
+            output.append(word)
+            index = end
+        }
+        return output
     }
 
     static func joinWords(

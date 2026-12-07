@@ -1,6 +1,7 @@
 import Foundation
 import LVCore
 import LVDSP
+import LVText
 import os
 
 public struct FinalizeProgress: Sendable, Equatable {
@@ -231,7 +232,7 @@ public struct MeetingFinalizer: Sendable {
 
         func transcribe(_ chunk: MeetingChunk) async throws {
             let firstSkip = skipped.count
-            let result = try await transcribeChunk(chunk.samples, start: chunk.start, source: source, origin: header.origin, job: job, skipped: &skipped)
+            let result = try await transcribeChunk(chunk.samples, start: chunk.start, source: source, origin: header.origin, job: job, skipped: &skipped, unheard: chunk.unheard)
             for gap in skipped.dropFirst(firstSkip) {
                 transcript.gaps.append(TimeRange(start: Double(gap.lowerBound) / CanonicalAudio.sampleRate,
                                                  end: Double(gap.upperBound) / CanonicalAudio.sampleRate))
@@ -276,7 +277,7 @@ public struct MeetingFinalizer: Sendable {
     /// quietest point in the middle half, keeping their word times relative to the parent chunk.
     private func transcribeChunk(
         _ samples: [Float], start: Int, source: CaptureSourceID, origin: HostTime, job: JobID,
-        skipped: inout [Range<Int>]
+        skipped: inout [Range<Int>], unheard: Bool? = nil
     ) async throws -> ASRResult {
         try Task.checkCancellation()
         guard !MeetingChunkLevel.isSilent(samples[...]) else { return .silence }
@@ -291,7 +292,9 @@ public struct MeetingFinalizer: Sendable {
                 return nil
             }
         }
-        if let result { return result }
+        if let result {
+            return QuietPieceTranscript.filter(result, unheard: unheard ?? QuietPieceAudio.heardNothing(samples[...]))
+        }
         guard samples.count > Self.minimumRetrySamples else {
             skipped.append(start..<(start + samples.count))
             return .silence

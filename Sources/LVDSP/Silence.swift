@@ -113,3 +113,17 @@ public struct LevelGate: Sendable {
         return longest
     }
 }
+
+/// The app has no Silero model. Use the same local frame detector as its
+/// pause planner, treating steady loud audio as potentially spoken.
+public enum QuietPieceAudio {
+    public static func heardNothing(_ samples: ArraySlice<Float>) -> Bool {
+        var frames = SpeechFrames()
+        let size = SpeechFrames.frameSamples
+        for start in stride(from: samples.startIndex, to: samples.endIndex, by: size) {
+            let frame = frames.classify(Array(samples[start..<min(start + size, samples.endIndex)]))
+            if frame.speech || frame.dbFS > -40 { return false }
+        }
+        return true
+    }
+}

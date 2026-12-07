@@ -7,11 +7,13 @@ import LVCore
 /// actor's suspension points, so two pastes can never interleave their clipboard handshakes.
 public actor PasteboardDelivery: TextDelivering {
     private var paster: GuardedPaster
+    private let correctionWatch: AXCorrectionWatch?
     private var busy = false
     private var continuation: PasteContinuation?
     private var waiters: [CheckedContinuation<Void, Never>] = []
 
-    public init(settings: AppSettings) {
+    public init(settings: AppSettings, correctionWatch: AXCorrectionWatch? = nil) {
+        self.correctionWatch = correctionWatch
         self.paster = GuardedPaster(
             pasteboard: SystemPasteboard(),
             focus: AXFocusInspector(),
@@ -28,12 +30,14 @@ public actor PasteboardDelivery: TextDelivering {
         poster: any KeystrokePoster,
         sleep: @escaping GuardedPaster.Sleeper = { try? await Task.sleep(for: $0) }
     ) {
+        self.correctionWatch = nil
         self.paster = GuardedPaster(pasteboard: pasteboard, focus: focus, poster: poster, settings: settings, sleep: sleep)
     }
 
     /// Applies new settings (settle delay, restore preference) to later deliveries.
-    public func update(settings: AppSettings) {
+    public func update(settings: AppSettings) async {
         paster.settings = settings
+        await correctionWatch?.update(enabled: settings.learnFromCorrections)
     }
 
     public func deliver(_ text: String, job: JobID, to target: DeliveryTarget, isCurrent: @escaping @Sendable () async -> Bool) async -> DeliveryOutcome {
@@ -46,7 +50,10 @@ public actor PasteboardDelivery: TextDelivering {
         await acquire()
         defer { release() }
         let paster = self.paster
-        let (outcome, next) = await paster.deliver(text, to: target, after: continuation, isCurrent: isCurrent, onPastePosted: onPastePosted)
+        let (outcome, next) = await paster.deliver(
+            text, to: target, after: continuation, isCurrent: isCurrent, onPastePosted: onPastePosted,
+            onInserted: { [correctionWatch] inserted in correctionWatch?.posted(inserted, pid: target.pid) }
+        )
         if outcome == .pasted { continuation = next }
         LVLog.delivery.info("delivery job=\(job.description, privacy: .public) outcome=\(Self.describe(outcome), privacy: .public)")
         return outcome
@@ -73,7 +80,8 @@ public actor PasteboardDelivery: TextDelivering {
         // Never paste into Local Voice's own windows (Settings / Meetings may be frontmost).
         guard front.pid != ProcessInfo.processInfo.processIdentifier else { return .held(.focusChanged) }
         let target = DeliveryTarget(pid: front.pid, bundleID: front.bundleID, launchDate: front.launchDate)
-        let outcome = await paster.deliver(text, to: target, isCurrent: { true })
+        let (outcome, _) = await paster.deliver(text, to: target, after: nil, isCurrent: { true },
+                                                 onInserted: { [correctionWatch] _ in correctionWatch?.supersede() })
         if outcome == .pasted { continuation = nil }
         LVLog.delivery.info("paste last outcome=\(Self.describe(outcome), privacy: .public)")
         return outcome

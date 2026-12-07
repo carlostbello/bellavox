@@ -284,6 +284,15 @@ final class AppModel {
     // MARK: - Launch
 
     func start() {
+        services.correctionWatch.onEdit = { [weak self] baseline, inserted, edited in
+            guard let self, self.settingsLoaded, self.settings.learnFromCorrections else { return }
+            let terms = LearnedVocabulary.terms(baseline: baseline, inserted: inserted, edited: edited, known: self.dictionary)
+            var entries = self.dictionary
+            if LearnedVocabulary.insert(terms, into: &entries) > 0 {
+                self.dictionary = entries
+                self.persistDictionary()
+            }
+        }
         let recorder = services.recorder
         hud = HUDController(level: { recorder.currentLevel() }, model: self)
         pasteLastPicker = PasteLastPickerController(model: self)
