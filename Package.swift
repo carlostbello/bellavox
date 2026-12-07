@@ -70,7 +70,7 @@ let package = Package(
         .testTarget(name: "LVStorageTests", dependencies: ["LVStorage", "LVTestSupport", "LVCore"]),
         .testTarget(name: "LVDSPTests", dependencies: ["LVDSP", "LVCore"]),
         .testTarget(name: "LVInferenceTests", dependencies: ["LVInference", "LVTestSupport", "LVCore"]),
-        .testTarget(name: "LVParakeetTests", dependencies: ["LVParakeet", "LVModelAssets", "LVTestSupport", "LVCore"]),
+        .testTarget(name: "LVParakeetTests", dependencies: ["LVParakeet", "LVModelAssets", "LVTestSupport", "LVCore", "LVMeetings", "LVStorage"]),
         .testTarget(name: "LVDiarizationTests", dependencies: ["LVDiarization", "LVModelAssets", "LVTestSupport", "LVCore", "LVDSP"]),
         .testTarget(name: "LVCaptureTests", dependencies: ["LVCapture", "LVStorage", "LVTestSupport", "LVCore"]),
         .testTarget(name: "LVInputTests", dependencies: ["LVInput", "LVTestSupport", "LVCore"]),

@@ -164,13 +164,51 @@ actor ObservingScheduler: InferenceScheduling {
     private(set) var liveCalls = 0
     private(set) var liveErrors: [String] = []
     private var liveJobs: Set<JobID> = []
+    private(set) var liveSpans: [ReproSpan] = []
+    private(set) var finalizeCalls = 0
+    private var finalizing = false
 
-    init(inner: InferenceScheduler) { self.inner = inner }
+    func beginFinalize() { finalizing = true }
+
+    let origin: HostTime
+    let tracks: [CaptureSourceID: [Float]]
+
+    init(inner: InferenceScheduler, origin: HostTime, tracks: [CaptureSourceID: [Float]]) {
+        self.inner = inner
+        self.origin = origin
+        self.tracks = tracks
+    }
+
+    /// Match scheduler input to its capture track. Cosine similarity ignores the uniform
+    /// microphone gain. Compare only a bounded number of samples because clips can be 16 s.
+    private func source(of audio: AudioSpan, start: Int) -> CaptureSourceID? {
+        func similarity(to track: [Float]) -> Double {
+            guard start >= 0, start + audio.samples.count <= track.count else { return -.infinity }
+            var cross = 0.0, clipPower = 0.0, trackPower = 0.0
+            for index in stride(from: 0, to: audio.samples.count, by: max(1, audio.samples.count / 257)) {
+                let a = Double(audio.samples[index]), b = Double(track[start + index])
+                cross += a * b
+                clipPower += a * a
+                trackPower += b * b
+            }
+            guard clipPower > 0, trackPower > 0 else { return -.infinity }
+            return cross / sqrt(clipPower * trackPower)
+        }
+        let scores = tracks.mapValues(similarity)
+        guard let best = scores.max(by: { $0.value < $1.value }), best.value >= 0.99 else { return nil }
+        return best.key
+    }
 
     func transcribe(_ audio: AudioSpan, job: JobID, priority: InferencePriority, options: ASROptions) async throws -> ASRResult {
-        // Rolling units are the only callers with allowLongForm == false here.
-        let live = !options.allowLongForm
-        if live { liveCalls += 1; liveJobs.insert(job) }
+        let live = !finalizing
+        if live {
+            liveCalls += 1
+            liveJobs.insert(job)
+            let start = Int((audio.start.seconds(since: origin) * CanonicalAudio.sampleRate).rounded())
+            liveSpans.append(ReproSpan(source: source(of: audio, start: start), start: start, samples: audio.samples.count))
+        } else {
+            finalizeCalls += 1
+        }
         inFlight.insert(job)
         defer { inFlight.remove(job) }
         do {
@@ -218,6 +256,13 @@ enum Sanitize {
     }
 }
 
+struct ReproSpan: Codable {
+    let source: CaptureSourceID?
+    let start: Int
+    let samples: Int
+    var end: Int { start + samples }
+}
+
 struct TrialReport: Codable {
     var trial: String
     var build: String
@@ -236,6 +281,7 @@ struct TrialReport: Codable {
     var draftCoveredSeconds: Double?
     var draftError: String?
     var draftIncomplete: Bool?
+    var completeByTrack: [String: Bool]?
     var rollingStopSeconds = 0.0
     var sessionStopSeconds = 0.0
     var sessionIssues = 0
@@ -250,6 +296,55 @@ struct TrialReport: Codable {
     var publishedStats: TranscriptStats?
     var derivedPublished = false
     var draftKeptAfterFinalize: Bool?
+    var liveSpans: [ReproSpan]?
+    var finalizeCalls: Int?
+    var draftByTrack: [String: [TranscriptSegment]]?
+    var finalByTrack: [String: [TranscriptSegment]]?
+    var pauseMeeting: [String: PauseTrackMetrics]?
+}
+
+struct PauseTrackMetrics: Codable {
+    let equalText: Bool?
+    let equalBoundaries: Bool?
+    let liveWER: Double?
+    let finalWER: Double
+    let liveSeams: Int
+    let estimatedMidWordSeams: Int
+    let hardOverlapSeams: Int
+
+    init(draft: [TranscriptSegment]?, final: [TranscriptSegment], script: String,
+         reference: [TranscriptSegment], spans: [ReproSpan], trackFrames: Int, cleanPCM: [Int16]) {
+        func text(_ segments: [TranscriptSegment]) -> String { segments.map(\.text).joined(separator: " ") }
+        equalText = draft.map { $0.map(\.text) == final.map(\.text) }
+        equalBoundaries = draft.map {
+            $0.count == final.count && zip($0, final).allSatisfy {
+                $0.id == $1.id && $0.start == $1.start && $0.end == $1.end && $0.words == $1.words
+            }
+        }
+        liveWER = draft.map { wordErrorRate(reference: script, hypothesis: text($0)) }
+        finalWER = wordErrorRate(reference: script, hypothesis: text(final))
+        let cuts = spans.filter { $0.end < trackFrames }
+        let words = reference.flatMap(\.words)
+        liveSeams = cuts.count
+        // Use the same baseline offline word timing for both builds. TDT can stretch the
+        // last word into silence, so also require audible clean TTS on both sides of the cut.
+        let acousticWindow = CanonicalAudio.sampleRateInt / 100
+        func audible(_ region: ArraySlice<Int16>) -> Bool {
+            let meanSquare = region.reduce(0.0) { $0 + pow(Double($1) / 32_768, 2) } / Double(region.count)
+            return meanSquare >= pow(10, -55.0 / 10)
+        }
+        estimatedMidWordSeams = cuts.count { cut in
+            let edge = cut.end
+            let time = Double(edge) / CanonicalAudio.sampleRate
+            guard edge >= acousticWindow, edge + acousticWindow <= cleanPCM.count,
+                  audible(cleanPCM[(edge - acousticWindow)..<edge]),
+                  audible(cleanPCM[edge..<(edge + acousticWindow)]) else { return false }
+            return words.contains { $0.start + 0.04 < time && time < $0.end - 0.04 }
+        }
+        hardOverlapSeams = zip(spans, spans.dropFirst()).count {
+            $0.end - $1.start == 2 * CanonicalAudio.sampleRateInt
+        }
+    }
 }
 
 struct TranscriptStats: Codable {
@@ -292,11 +387,11 @@ struct LiveFinalizeReproTests {
         let modelsRoot = URL(fileURLWithPath: ReproEnvironment.env["LV_MODELS_DIR"]!, isDirectory: true)
         let assets = ModelAssetStore(manifest: manifest, searchRoots: [modelsRoot], allowCandidate: true)
         let real = InferenceScheduler(factory: ReproEngineFactory(assets: assets))
-        let scheduler = ObservingScheduler(inner: real)
         defer { Task { await real.shutdown() } }
 
         let audio = SyntheticMeeting.tracks(seconds: trial.seconds, seed: trial.seed)
         let origin = HostTime(nanos: 50_000_000_000)
+        let scheduler = ObservingScheduler(inner: real, origin: origin, tracks: [.microphone: audio.microphone, .systemAudio: audio.system])
         let capture = PacedCapture(microphone: audio.microphone, system: audio.system, origin: origin, speed: trial.speed)
         let session = MeetingSession(store: store, capture: capture, clock: ManualClock(start: origin))
         var report = TrialReport(trial: trial.description, build: ReproEnvironment.env["LV_REPRO_BUILD"] ?? "?", live: trial.live, audioSeconds: trial.seconds, feedSeconds: trial.seconds / trial.speed)
@@ -384,6 +479,12 @@ struct LiveFinalizeReproTests {
             report.draftCoveredSeconds = draft.coveredSeconds
             report.draftError = draft.errorMessage
             report.draftIncomplete = draft.isIncomplete
+            report.completeByTrack = draft.completeBySource.map { tracks in
+                Dictionary(uniqueKeysWithValues: tracks.map { ($0.key.rawValue, $0.value) })
+            }
+            if ReproEnvironment.env["LV_REPRO_AUDIO"] != nil {
+                report.draftByTrack = Self.byTrack(draft.segments)
+            }
         }
         report.liveCalls = await scheduler.liveCalls
         report.liveErrors = await scheduler.liveErrors
@@ -394,18 +495,31 @@ struct LiveFinalizeReproTests {
             asrModel: ModelDescriptor(kind: .asr, assetSetId: manifest.assetSetId, componentId: "asr", revision: "repro"),
             diarizerModel: ModelDescriptor(kind: .diarizer, assetSetId: manifest.assetSetId, componentId: "diarizer", revision: "repro")
         )
+        await scheduler.beginFinalize()
         started = clock.now
         do {
             let transcript = try await finalizer.finalize(id)
             report.outcome = "published"
             report.publishedSegments = transcript.segments.count
+            if ReproEnvironment.env["LV_REPRO_AUDIO"] != nil {
+                report.finalByTrack = Self.byTrack(transcript.segments)
+            }
             report.publishedStats = TranscriptStats(model: MeetingDocumentModel(document: try await store.loadDocument(id)))
         } catch {
             report.outcome = "failed"
             report.failure = Sanitize.error(error)
         }
         report.finalizeSeconds = (clock.now - started).seconds
+        report.liveSpans = await scheduler.liveSpans
+        report.finalizeCalls = await scheduler.finalizeCalls
         report.derivedPublished = await store.currentRunID(id) != nil
+        report.pauseMeeting = try pauseMetrics(report)
+        if trial.live, ReproEnvironment.env["LV_REPRO_EXPECT_REUSE"] == "1" {
+            #expect(report.finalizeCalls == 0)
+            let metrics = try #require(report.pauseMeeting)
+            #expect(metrics.values.allSatisfy { $0.equalText == true && $0.equalBoundaries == true })
+            #expect(metrics[CaptureSourceID.systemAudio.rawValue]?.hardOverlapSeams ?? 0 > 0)
+        }
         if trial.live { report.draftKeptAfterFinalize = (try? await store.loadRolling(id)) != nil }
         if let readsTask {
             readsTask.cancel()
@@ -414,6 +528,42 @@ struct LiveFinalizeReproTests {
             report.concurrentReadErrors = errors
         }
         return report
+    }
+
+    private static func pauseMetrics(_ report: TrialReport) throws -> [String: PauseTrackMetrics]? {
+        guard let directory = ReproEnvironment.env["LV_REPRO_AUDIO"], let final = report.finalByTrack else { return nil }
+        let folder = URL(fileURLWithPath: directory)
+        let scripts: [CaptureSourceID: URL] = [
+            .microphone: folder.appendingPathComponent("mic.txt"),
+            .systemAudio: folder.appendingPathComponent("system.txt"),
+        ]
+        guard scripts.values.allSatisfy({ FileManager.default.fileExists(atPath: $0.path) }) else { return nil }
+        let reference: [String: [TranscriptSegment]]
+        if let path = ReproEnvironment.env["LV_REPRO_SEAM_REFERENCE"] {
+            let baseline = try JSONDecoder().decode(TrialReport.self, from: Data(contentsOf: URL(fileURLWithPath: path)))
+            #expect(report.trackFrames == baseline.trackFrames)
+            #expect(report.trackSHA256 == baseline.trackSHA256)
+            reference = try #require(baseline.finalByTrack)
+        } else {
+            reference = final
+        }
+        let spans = report.liveSpans ?? []
+        #expect(spans.allSatisfy { $0.source != nil })
+        return try Dictionary(uniqueKeysWithValues: scripts.map { source, script in
+            let key = source.rawValue
+            let pcm = try Data(contentsOf: script.deletingPathExtension().appendingPathExtension("s16"))
+            let cleanPCM = pcm.withUnsafeBytes { $0.bindMemory(to: Int16.self).map(Int16.init(littleEndian:)) }
+            let metrics = try PauseTrackMetrics(
+                draft: report.draftByTrack.map { $0[key] ?? [] }, final: final[key] ?? [],
+                script: String(contentsOf: script, encoding: .utf8), reference: reference[key] ?? [],
+                spans: spans.filter { $0.source == source }, trackFrames: Int(report.trackFrames[key] ?? 0), cleanPCM: cleanPCM
+            )
+            return (key, metrics)
+        })
+    }
+
+    private static func byTrack(_ segments: [TranscriptSegment]) -> [String: [TranscriptSegment]] {
+        Dictionary(grouping: segments, by: { $0.source.rawValue })
     }
 }
 
