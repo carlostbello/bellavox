@@ -4,6 +4,35 @@ import Testing
 
 @Suite struct HexSpokenFormattingTests {
     @Test(arguments: [
+        ("quote weekly sync unquote", "\"weekly sync\""),
+        ("They said quote, check the parser. Unquote.", "They said \"check the parser.\""),
+        ("quote: Parser ready end quote.", "\"Parser ready\"."),
+        ("quote, Parser ready, unquote,", "\"Parser ready\","),
+        ("quote Parser ready. end quote.", "\"Parser ready.\""),
+        ("quote are you ready? End quote.", "\"are you ready?\""),
+        ("quote stop! Unquote.", "\"stop!\""),
+        ("Quote weekly sync end quote.", "\"weekly sync\"."),
+        ("Give me a quote before the end quote please", "Give me a quote before the end quote please"),
+        ("self-quote hello unquote", "self-quote hello unquote"),
+        ("single-quote foo unquote", "single-quote foo unquote"),
+        ("Send me a quote. Don't unquote that string.", "Send me a quote. Don't unquote that string."),
+        ("quote hello\nworld unquote", "quote hello\nworld unquote"),
+        ("quote hello.\rEnd quote.", "quote hello.\rEnd quote."),
+        ("quote hello end\rquote", "quote hello end\rquote"),
+        ("quote hello. A new sentence unquote", "quote hello. A new sentence unquote"),
+        ("quote", "quote"),
+        ("quote unquote", "quote unquote"),
+        ("quote end quote", "quote end quote"),
+        ("quote one two three four five six seven eight nine ten eleven twelve thirteen unquote",
+         "quote one two three four five six seven eight nine ten eleven twelve thirteen unquote"),
+        ("quote one two three four five six seven eight nine ten eleven twelve unquote",
+         "\"one two three four five six seven eight nine ten eleven twelve\""),
+    ])
+    func pairedQuotesAreBounded(example: (heard: String, expected: String)) {
+        #expect(SpokenFormatting.apply(example.heard) == example.expected)
+    }
+
+    @Test(arguments: [
         ("Hello. New line. Next", "Hello.\nNext"),
         ("One. New paragraph. Two.", "One.\n\nTwo."),
         ("one, line break, two", "one\ntwo"),

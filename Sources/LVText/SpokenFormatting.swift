@@ -110,7 +110,6 @@ public enum SpokenFormatting {
             Command("close brace", closing("}")),
             Command("open quote", .pieces([.opening("\"")], endsSentence: false)),
             Command("close quote", closing("\"")),
-            Command("end quote", closing("\"")),
 
             Command("em dash", .pieces([.joining("—")], endsSentence: false)),
             Command("dash", .pieces([.spaced("-")], endsSentence: false), blockedAfter: ["dot", "cam", "dash"], blockedBefore: ["board", "cam"]),
