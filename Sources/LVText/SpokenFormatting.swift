@@ -31,12 +31,24 @@ public enum SpokenFormatting {
         let blockedAfter: Set<String>
         /// Next words that make this a plain word rather than a command.
         let blockedBefore: Set<String>
+        let spanish: Bool
 
-        init(_ phrase: String, _ output: Output, blockedAfter: Set<String> = [], blockedBefore: Set<String> = []) {
+        init(_ phrase: String, _ output: Output, blockedAfter: Set<String> = [], blockedBefore: Set<String> = [], spanish: Bool = false) {
             self.words = phrase.split(separator: " ").map(String.init)
             self.output = output
             self.blockedAfter = blockedAfter
             self.blockedBefore = blockedBefore
+            self.spanish = spanish
+        }
+
+        func end(in input: [Piece], at start: Int) -> Int? {
+            guard spanish else { return TextPieces.matchWords(input, at: start, keys: words) }
+            let end = start + words.count
+            guard end <= input.count,
+                  zip(input[start..<end], words).allSatisfy({ piece, word in
+                      piece.isWord && piece.key.folding(options: .diacriticInsensitive, locale: nil) == word
+                  }) else { return nil }
+            return end
         }
 
         /// Whether this command is itself a sentence mark that replaces recognizer punctuation on
@@ -129,6 +141,19 @@ public enum SpokenFormatting {
             Command("asterisk", .pieces([.spaced("*")], endsSentence: false)),
             Command("plus sign", .pieces([.spaced("+")], endsSentence: false)),
             Command("equals sign", .pieces([.spaced("=")], endsSentence: false)),
+            Command("nuevo parrafo", .lineBreaks(2, preservesCase: true), spanish: true),
+            Command("nueva linea", .lineBreaks(1, preservesCase: true), spanish: true),
+            Command("salto de linea", .lineBreaks(1, preservesCase: true), spanish: true),
+            Command("abrir comillas", .pieces([.opening("\"")], endsSentence: false), spanish: true),
+            Command("abre comillas", .pieces([.opening("\"")], endsSentence: false), spanish: true),
+            Command("cerrar comillas", closing("\""), spanish: true),
+            Command("cierra comillas", closing("\""), spanish: true),
+            Command("arroba", .pieces([.opening("@")], endsSentence: false), spanish: true),
+            Command("guion bajo", .pieces([.joining("_")], endsSentence: false), spanish: true),
+            Command("guion", .pieces([.joining("-")], endsSentence: false), spanish: true),
+            Command("punto y coma", closing(";"), spanish: true),
+            Command("coma", closing(","), spanish: true),
+            Command("dos puntos", closing(":"), spanish: true),
             Command("dot com", closing(".com")),
             Command("dot org", closing(".org")),
             Command("dot net", closing(".net")),
@@ -242,9 +267,9 @@ public enum SpokenFormatting {
     static func match(_ input: [Piece], at index: Int, out: [Piece]) -> (Command, Int)? {
         let previousWord: String? = out.last.flatMap { $0.isWord ? $0.key : nil }
         for command in commands {
-            guard let end = TextPieces.matchWords(input, at: index, keys: command.words) else { continue }
+            guard let end = command.end(in: input, at: index) else { continue }
             if let prev = previousWord, command.blockedAfter.contains(prev) { continue }
-            if let prev = previousWord, determiners.contains(prev) {
+            if let prev = previousWord, determiners.contains(prev), !command.spanish {
                 switch command.output {
                 case .lineBreaks where command.words.count > 1:
                     break
