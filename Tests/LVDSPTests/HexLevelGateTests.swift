@@ -83,4 +83,16 @@ import Testing
         #expect(!LevelGate(opening + quiet + quiet + closing).passes)
         #expect(LevelGate(opening + quiet + speech(-54, 2 * window) + quiet + closing).passes)
     }
+    @Test(arguments: [
+        ([-80, -80, -80, -40, -40], 2),
+        ([-80, -80, -80, -40, -80, -40], 2),
+        ([-80, -80, -80, -80, -40, -80, -40], 2),
+        ([-40, -40, -80, -40, -80, -40, -40, -40], 6),
+        ([-40, -40, -80, -80, -40, -40, -40], 3),
+    ])
+    func longestRunBridgesOneQuietWindowPerGap(example: (levels: [Float], expected: Int)) {
+        let samples = example.levels.flatMap { noise($0, window) }
+        #expect(LevelGate(samples).sustainedWindows == example.expected)
+    }
+
 }
