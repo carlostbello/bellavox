@@ -58,6 +58,8 @@ public enum PauseCasing {
     }
 
     private static func endsSentence(_ text: String) -> Bool {
+        let withoutSpaces = text.trimmingCharacters(in: .whitespaces)
+        if withoutSpaces.last?.isNewline == true { return true }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         let closers = "'\"”’)]}）】」』》—"
         let last = trimmed.last(where: { !closers.contains($0) })

@@ -22,6 +22,22 @@ import Testing
         #expect(turns.first?.end == 5)
     }
 
+    @Test func repairsCasingAtSubHalfSecondSeamsOnly() {
+        let turns = TranscriptTurnBuilder.build([
+            entry("a", 0, 1, "we should probably do."),
+            entry("b", 1.2, 2, "Onboarding audits."),
+            entry("c", 2.4, 3, "Maybe later.")
+        ])
+        // 200 ms seam: Hex pause_casing drops the dangling period and lowers the clip capital.
+        // 400 ms after a real sentence end: the capital stays.
+        #expect(turns.map(\.text) == ["we should probably do onboarding audits. Maybe later."])
+        let spaced = TranscriptTurnBuilder.build([
+            entry("a", 0, 1, "we should probably do."),
+            entry("b", 1.6, 2, "Onboarding audits.")
+        ])
+        #expect(spaced.map(\.text) == ["we should probably do. Onboarding audits."])
+    }
+
     @Test func sameNameDoesNotMergeDifferentSpeakersAndInterleavingBreaksTurns() {
         let a = SpeakerKey(source: .systemAudio, slot: 0)
         let b = SpeakerKey(source: .systemAudio, slot: 1)

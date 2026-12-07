@@ -1,5 +1,6 @@
 import Foundation
 import LVCore
+import LVText
 
 public struct TranscriptTurn: Sendable, Equatable, Identifiable {
     public var id: String { segmentIDs[0] }
@@ -57,9 +58,14 @@ public enum TranscriptTurnBuilder {
                (entry.start * 1_000).rounded() - (last.end * 1_000).rounded() <= 3_000,
                maxWords.map({ currentWords + words <= $0 }) ?? true {
                 var text = last.text
-                // PauseCasing integration point (Hex src/transcription/engine/pause_casing.rs):
-                // repair the seam here for gaps <500 ms when text is nonempty and has no closing bracket.
-                appendText(entry.text, to: &text)
+                var addition = entry.text
+                let gapMilliseconds = (entry.start * 1_000).rounded() - (last.end * 1_000).rounded()
+                // Hex SEAM_PAUSE_CASING_MS: a sub-500 ms gap is a chunk seam, not a sentence break.
+                if gapMilliseconds < 500, !text.isEmpty, !addition.isEmpty,
+                   let close = text.trimmingCharacters(in: .whitespaces).last, !")]}".contains(close) {
+                    addition = PauseCasing.join(previous: &text, next: addition)
+                }
+                appendText(addition, to: &text)
                 turns[turns.count - 1].append(entry, text: text)
                 currentWords += words
             } else {

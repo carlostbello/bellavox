@@ -87,23 +87,11 @@ public struct MeetingDocumentModel: Sendable, Equatable {
         self.init(header: document.header, derived: document.derived, edits: document.edits, trackURLs: document.trackURLs, rolling: document.rolling, isRecordingActive: document.isRecordingActive)
     }
 
-    /// Applies the changed suffix to an open live document. A full in-memory snapshot covers a
-    /// newly opened editor or a missed revision.
+    /// Applies a newer live snapshot to an open document in memory (no disk reload).
     public mutating func applyRollingUpdate(_ update: RollingTranscriber.Update) {
         guard derived == nil, update.meetingID == header.id else { return }
         let next = update.transcript
-        if let current = rolling, current.sessionID == next.sessionID {
-            guard next.revision > current.revision else { return }
-            if let delta = update.delta, delta.baseRevision == current.revision,
-               delta.retainedCount >= 0, delta.retainedCount <= min(current.segments.count, next.segments.count) {
-                var updated = next
-                var segments = current.segments
-                segments.replaceSubrange(delta.retainedCount..., with: next.segments.dropFirst(delta.retainedCount))
-                updated.segments = segments
-                rolling = updated
-                return
-            }
-        }
+        if let current = rolling, current.sessionID == next.sessionID, next.revision <= current.revision { return }
         rolling = next
     }
 

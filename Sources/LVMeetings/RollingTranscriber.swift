@@ -100,20 +100,14 @@ public actor RollingTranscriber {
     public struct Update: Sendable, Equatable {
         public let meetingID: MeetingID
         public let transcript: RollingTranscript
-        public struct Delta: Sendable, Equatable {
-            public let baseRevision: Int
-            public let retainedCount: Int
-        }
-        public let delta: Delta?
         /// Live chapters when they changed in this pass; nil otherwise.
         public let chapters: [MeetingChapter]?
         /// Provisional notes when they were produced in this pass; nil otherwise.
         public let provisionalNotes: MeetingNotes?
 
-        public init(meetingID: MeetingID, transcript: RollingTranscript, chapters: [MeetingChapter]? = nil, provisionalNotes: MeetingNotes? = nil, delta: Delta? = nil) {
+        public init(meetingID: MeetingID, transcript: RollingTranscript, chapters: [MeetingChapter]? = nil, provisionalNotes: MeetingNotes? = nil) {
             self.meetingID = meetingID
             self.transcript = transcript
-            self.delta = delta
             self.chapters = chapters
             self.provisionalNotes = provisionalNotes
         }
@@ -206,7 +200,6 @@ public actor RollingTranscriber {
 
     /// The most recently persisted snapshot (nil before the first publish).
     public private(set) var latestTranscript: RollingTranscript?
-    private var latestDelta: Update.Delta?
 
     public init(
         store: any MeetingStoring,
@@ -282,7 +275,6 @@ public actor RollingTranscriber {
         notesRequested = false
         bleedDropped = 0
         latestTranscript = nil
-        latestDelta = nil
         LVLog.meetings.info("rolling transcription prepared sources=\(self.sources.count, privacy: .public)")
     }
 
@@ -335,7 +327,7 @@ public actor RollingTranscriber {
         }
         reconcileEcho(finishing: true)
         if await publishIfNeeded(id: id, epoch: passEpoch, caughtUp: true, force: true), let latestTranscript {
-            onUpdate?(Update(meetingID: id, transcript: latestTranscript, delta: latestDelta))
+            onUpdate?(Update(meetingID: id, transcript: latestTranscript))
         }
         if passEpoch == epoch {
             meetingID = nil
@@ -416,7 +408,7 @@ public actor RollingTranscriber {
         let didPublish = await publishIfNeeded(id: id, epoch: passEpoch, caughtUp: !more)
         guard passEpoch == epoch else { return false }
         if didPublish, let latestTranscript {
-            onUpdate?(Update(meetingID: id, transcript: latestTranscript, delta: latestDelta))
+            onUpdate?(Update(meetingID: id, transcript: latestTranscript))
         }
         if finishTask == nil { await runIntelligence(id: id, epoch: passEpoch) }
         return more
@@ -846,10 +838,6 @@ public actor RollingTranscriber {
             rewriteHistory = nextHistory
             rewriteHistoryBase = nextHistoryBase
             pendingRewriteFrom = nil
-        }
-        if let previous = latestTranscript {
-            let retained = zip(previous.segments, next.segments).prefix { $0 == $1 }.count
-            latestDelta = Update.Delta(baseRevision: previous.revision, retainedCount: retained)
         }
         latestTranscript = next
         segmentsDirty = false
