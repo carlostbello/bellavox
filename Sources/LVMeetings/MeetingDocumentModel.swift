@@ -63,12 +63,12 @@ public enum MeetingEditOperation: Sendable, Equatable {
 /// Default speaker names are "Speaker N", numbered by first appearance of the model's speaker in
 /// the system track. Numbers are stable under merges and reassignment. The microphone is You.
 public struct MeetingDocumentModel: Sendable, Equatable {
-    public let header: MeetingHeader
+    public private(set) var header: MeetingHeader
     public let derived: DerivedTranscript?
     public private(set) var edits: MeetingEdits
     public let trackURLs: [CaptureSourceID: URL]
     /// Live rolling draft, shown only while no derived transcript exists.
-    public let rolling: RollingTranscript?
+    public private(set) var rolling: RollingTranscript?
     /// The meeting's `active.lock` is held (it is recording right now).
     public let isRecordingActive: Bool
     private let numbering: [SpeakerKey: Int]
@@ -85,6 +85,32 @@ public struct MeetingDocumentModel: Sendable, Equatable {
 
     public init(document: MeetingDocument) {
         self.init(header: document.header, derived: document.derived, edits: document.edits, trackURLs: document.trackURLs, rolling: document.rolling, isRecordingActive: document.isRecordingActive)
+    }
+
+    /// Applies the changed suffix to an open live document. A full in-memory snapshot covers a
+    /// newly opened editor or a missed revision.
+    public mutating func applyRollingUpdate(_ update: RollingTranscriber.Update) {
+        guard derived == nil, update.meetingID == header.id else { return }
+        let next = update.transcript
+        if let current = rolling, current.sessionID == next.sessionID {
+            guard next.revision > current.revision else { return }
+            if let delta = update.delta, delta.baseRevision == current.revision,
+               delta.retainedCount >= 0, delta.retainedCount <= min(current.segments.count, next.segments.count) {
+                var updated = next
+                var segments = current.segments
+                segments.replaceSubrange(delta.retainedCount..., with: next.segments.dropFirst(delta.retainedCount))
+                updated.segments = segments
+                rolling = updated
+                return
+            }
+        }
+        rolling = next
+    }
+
+    public mutating func applyLiveIntelligence(_ updated: MeetingHeader) {
+        guard derived == nil, header.endedAt == nil, updated.id == header.id else { return }
+        header.notes = updated.notes
+        header.chapters = updated.chapters
     }
 
     public static func sourceBadge(_ source: CaptureSourceID) -> String {

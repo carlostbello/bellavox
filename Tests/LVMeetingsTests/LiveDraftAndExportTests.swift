@@ -42,6 +42,23 @@ enum LiveFixtures {
         #expect(TranscriptExporter.plainText(model).contains("You (Mic): Good morning everyone."))
     }
 
+    @Test func aLiveDeltaAppliesOnlyToItsMeetingAndCannotRollBackTheDraft() {
+        let header = LiveFixtures.header()
+        let first = LiveFixtures.rolling
+        var model = MeetingDocumentModel(header: header, derived: nil, edits: MeetingEdits(), rolling: first, isRecordingActive: true)
+        var second = first
+        second.revision += 1
+        let delayed = DocumentFixtures.segment("late", .systemAudio, .unknown(.systemAudio), 2.5, 2.9, "A reply.")
+        second.segments.insert(delayed, at: 1)
+        let delta = RollingTranscriber.Update.Delta(baseRevision: first.revision, retainedCount: 1)
+        model.applyRollingUpdate(.init(meetingID: MeetingID(), transcript: second, delta: delta))
+        #expect(model.rolling == first)
+        model.applyRollingUpdate(.init(meetingID: header.id, transcript: second, delta: delta))
+        model.applyRollingUpdate(.init(meetingID: header.id, transcript: first))
+        #expect(model.rolling == second)
+        #expect(model.turns.map(\.segmentIDs) == [[first.segments[0].id], [delayed.id, first.segments[1].id]])
+    }
+
     @Test func liveDraftIsReadOnly() {
         var model = MeetingDocumentModel(header: LiveFixtures.header(), derived: nil, edits: MeetingEdits(), rolling: LiveFixtures.rolling, isRecordingActive: true)
         model.apply(.editText(segmentID: "microphone-500", text: "Changed"))

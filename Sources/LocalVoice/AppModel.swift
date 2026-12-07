@@ -61,7 +61,7 @@ final class AppModel {
     var meetingLevels: [MeetingSourceLevel] = []
     var startingMeeting = false
     /// True from the moment a meeting start begins until its stop has fully closed the tracks.
-    var meetingLifecycleBusy: Bool { startingMeeting || meetingState != .idle }
+    var meetingLifecycleBusy: Bool { startingMeeting || meetingState != .idle || stopGate.inFlight != nil }
     var isMeetingStopping: Bool {
         if case .stopping = meetingState { return true }
         return false
@@ -146,6 +146,9 @@ final class AppModel {
     /// The meeting `rollingTranscriber` follows; updates for any other meeting are ignored.
     @ObservationIgnored private var rollingMeetingID: MeetingID?
     @ObservationIgnored private var liveRollingRevision = -1
+    @ObservationIgnored private var liveChapterRevision = -1
+    private(set) var liveRollingUpdate: RollingTranscriber.Update?
+    private(set) var liveIntelligenceHeader: MeetingHeader?
     /// Settled live transcript coverage (seconds of meeting audio) for the capsule.
     var liveRollingCoveredSeconds: Double = 0
     var liveRollingSegmentCount: Int = 0
@@ -171,7 +174,8 @@ final class AppModel {
     @ObservationIgnored private var callMonitorRunning = false
     @ObservationIgnored private var callEventsTask: Task<Void, Never>?
     /// One stop (drain + finalize) per recording, whichever path asks first.
-    @ObservationIgnored private var stopGate = MeetingStopGate()
+    private var stopGate = MeetingStopGate()
+    @ObservationIgnored private var deferredMeetingIdle = false
     /// Callers that lost the stop race wait here until the owner's drain has finished, so e.g.
     /// app termination never proceeds while another stop is still closing the tracks.
     @ObservationIgnored private var stopWaiters: [CheckedContinuation<Void, Never>] = []
@@ -1096,7 +1100,7 @@ final class AppModel {
     @discardableResult
     func startMeeting(title: String? = nil, calendar: MeetingCalendarContext? = nil) async -> Bool {
         // Ignore overlapping Start clicks (e.g. while the permission dialog is up).
-        guard !startingMeeting else { return false }
+        guard !meetingLifecycleBusy else { return false }
         startingMeeting = true
         defer { startingMeeting = false }
         if microphonePermission != .granted {
@@ -1139,7 +1143,7 @@ final class AppModel {
         // One stop per recording: a manual Stop, quitting and a total source loss can race; the
         // first owns the drain and the single finalize, the rest wait for that drain here.
         // A stop aimed at a specific recording never falls through to whatever is active now.
-        let target = expected ?? activeMeetingID
+        let target = expected ?? activeMeetingID ?? stopGate.inFlight
         if let expected, let active = activeMeetingID, active != expected { return }
         if let target, !stopGate.begin(target) {
             // Another path owns this stop: wait for its drain (not its finalize) to finish.
@@ -1149,6 +1153,10 @@ final class AppModel {
             return
         }
         defer {
+            if deferredMeetingIdle {
+                deferredMeetingIdle = false
+                meetingStateChanged(.idle)
+            }
             let waiters = stopWaiters
             stopWaiters.removeAll()
             for waiter in waiters { waiter.resume() }
@@ -1158,9 +1166,6 @@ final class AppModel {
         // Captured before `stop()`, whose `.idle` state resets the flag.
         let callEnded = callEndedWhileRecording
         let silenceSeen = systemAudioSilenceSeen
-        // Live transcription first: cancels any in-flight rolling ASR unit, so Stop is never
-        // blocked by it (finalize re-transcribes the full tracks anyway).
-        await stopRollingTranscription()
         let summary: MeetingRecordingSummary
         do {
             if let target {
@@ -1177,11 +1182,21 @@ final class AppModel {
             }
             summary = last
         } catch {
+            // The header write can fail after the session has already closed its track writers.
+            if let target, let stopped = await services.meetingSession.lastStopSummary, stopped.header.id == target,
+               rollingMeetingID == target {
+                await stopRollingTranscription()
+            }
             abandonStop(target)
             lastMeetingMessage = "The meeting could not be stopped cleanly."
             return
         }
+        if rollingMeetingID == summary.header.id { await stopRollingTranscription() }
         stopGate.end(summary.header.id)
+        if deferredMeetingIdle {
+            deferredMeetingIdle = false
+            meetingStateChanged(.idle)
+        }
         let warning = Self.captureWarning(summary, systemAudioSilenceSeen: silenceSeen)
         lastMeetingMessage = warning
         meetingChanged(summary.header.id)
@@ -1254,6 +1269,10 @@ final class AppModel {
     }
 
     private func meetingStateChanged(_ state: MeetingSessionState) {
+        if state == .idle, let following = rollingMeetingID, stopGate.inFlight == following {
+            deferredMeetingIdle = true
+            return
+        }
         let wasIdle = meetingState == .idle
         meetingState = state
         switch state {
@@ -1287,8 +1306,9 @@ final class AppModel {
             // Normally already stopped by `stopMeeting`; covers any other way a session ends.
             if let following = rollingMeetingID {
                 Task {
-                    guard self.rollingMeetingID == following, self.activeMeetingID != following else { return }
-                    await self.stopRollingTranscription()
+                    guard self.rollingMeetingID == following, self.activeMeetingID != following,
+                          self.stopGate.inFlight != following else { return }
+                    await self.stopMeeting(finalizeAfter: true, expecting: following)
                 }
             }
         }
@@ -1326,47 +1346,62 @@ final class AppModel {
         rollingTranscriber = transcriber
         rollingMeetingID = id
         liveRollingRevision = -1
+        liveChapterRevision = -1
+        liveRollingUpdate = nil
+        liveIntelligenceHeader = nil
         liveRollingCoveredSeconds = 0
         liveRollingSegmentCount = 0
         liveRollingError = nil
         await transcriber.start(meetingID: id, origin: header.origin, sources: header.sources)
     }
 
-    /// Stops live transcription at once (an in-flight unit is cancelled) and clears its UI state.
+    /// Drains the draft after capture closes the tracks and clears the recording-only status.
     private func stopRollingTranscription() async {
-        let transcriber = rollingTranscriber
+        guard let transcriber = rollingTranscriber, let id = rollingMeetingID else { return }
+        if let tail = await transcriber.stop(), rollingMeetingID == id {
+            handleRollingUpdate(RollingTranscriber.Update(meetingID: id, transcript: tail))
+        }
+        guard rollingMeetingID == id else { return }
         rollingTranscriber = nil
         rollingMeetingID = nil
         liveRollingRevision = -1
         liveRollingCoveredSeconds = 0
         liveRollingSegmentCount = 0
         liveRollingError = nil
-        if let transcriber { await transcriber.stop() }
     }
 
     private func handleRollingUpdate(_ update: RollingTranscriber.Update) {
         let id = update.meetingID
         guard id == rollingMeetingID, rollingTranscriber != nil else { return }
-        // Updates hop to the main actor in separate tasks; never let an older one win.
-        guard update.transcript.revision >= liveRollingRevision else { return }
-        liveRollingRevision = update.transcript.revision
-        liveRollingCoveredSeconds = update.transcript.coveredSeconds
-        liveRollingSegmentCount = update.transcript.segments.count
-        liveRollingError = update.transcript.errorMessage
-        if !update.transcript.segments.isEmpty { draftTranscripts.insert(id) }
-        // An open editor reloads the draft; the list itself does not change.
-        meetingRevisions[id, default: 0] += 1
-        meetingSearchIndex = nil
+        // Publish and intelligence callbacks arrive separately. Move the draft forward only.
+        if update.transcript.revision > liveRollingRevision {
+            liveRollingRevision = update.transcript.revision
+            liveRollingCoveredSeconds = update.transcript.coveredSeconds
+            liveRollingSegmentCount = update.transcript.segments.count
+            liveRollingError = update.transcript.errorMessage
+            if !update.transcript.segments.isEmpty { draftTranscripts.insert(id) }
+            liveRollingUpdate = update
+            meetingSearchIndex = nil
+        }
         if update.provisionalNotes != nil || update.chapters != nil {
             let session = services.meetingSession
-            let notes = update.provisionalNotes
-            let chapters = update.chapters
             Task {
-                // The session owns the header while recording; it rejects a stopped meeting.
-                guard await session.currentMeeting == id else { return }
+                guard await session.currentMeeting == id, self.rollingMeetingID == id else { return }
+                let chapters: [MeetingChapter]?
+                if let newer = update.chapters, update.transcript.revision >= self.liveChapterRevision {
+                    self.liveChapterRevision = update.transcript.revision
+                    chapters = newer
+                } else {
+                    chapters = nil
+                }
+                let notes = update.provisionalNotes
+                guard notes != nil || chapters != nil else { return }
                 do {
-                    try await session.updateIntelligence(notes: notes, chapters: chapters)
-                    self.meetingChanged(id)
+                    let header = try await session.updateIntelligence(notes: notes, chapters: chapters)
+                    guard self.rollingMeetingID == id else { return }
+                    self.liveIntelligenceHeader = header
+                    self.meetingsRevision += 1
+                    self.meetingSearchIndex = nil
                 } catch {
                     LVLog.meetings.info("live meeting intelligence not saved")
                 }
@@ -1848,7 +1883,7 @@ final class AppModel {
             let before = document.header
             let lines = document.visibleTranscriptLines
             let outcome: MeetingNotesOutcome? = lines.isEmpty || !targets.notes ? nil : await generator.finalNotes(from: lines, calendar: before.calendar)
-            let chapters = lines.isEmpty || !targets.chapters ? [] : await MeetingChapterDetector.detectChapters(from: lines, judge: judge)
+            let chapters = lines.isEmpty || !targets.chapters ? [] : await MeetingChapterDetector.detectChapters(from: document.rows, judge: judge)
             guard !Task.isCancelled, self.intelligenceGeneration[id, default: 0] == generation else { return }
             // Re-read right before writing so a concurrent header change is not clobbered.
             guard var header = try? await store.loadDocument(id).header else { return }
@@ -1945,6 +1980,7 @@ final class AppModel {
 
     /// False while `id` is the meeting being recorded or stopped.
     func canModifyMeeting(_ id: MeetingID) -> Bool {
+        guard stopGate.inFlight != id else { return false }
         switch meetingState {
         case .recording(let current, _, _), .stopping(let current): return current != id
         case .idle: return true
@@ -1986,7 +2022,7 @@ final class AppModel {
     nonisolated static func meetingRecord(_ document: MeetingDocumentModel) -> MeetingRecord {
         let segments = document.rows.map { row in
             MeetingRecord.Segment(id: row.id, start: row.start, end: row.end, speaker: row.speakerLabel,
-                                  source: row.source.rawValue, text: row.text)
+                                  source: row.source.rawValue, text: row.text, speakerKey: row.speaker)
         }
         return MeetingRecord(header: document.header, segments: segments)
     }

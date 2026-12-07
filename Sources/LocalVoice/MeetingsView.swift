@@ -268,6 +268,8 @@ struct MeetingEditorView: View {
     @FocusState private var focusedRow: String?
     /// Natural height of the banners + notes/chapters block, measured inside its scroll view.
     @ViewState private var detailsHeight: CGFloat = 0
+    @ViewState private var transcriptPinned = true
+    @ViewState private var transcriptUserScrolling = false
 
     var body: some View {
         GeometryReader { proxy in
@@ -292,7 +294,7 @@ struct MeetingEditorView: View {
                 .frame(height: min(detailsHeight, max(96, proxy.size.height * 0.35)))
                 if detailsHeight > 1 { Divider() }
                 if let document {
-                    if document.isLiveDraft && document.hasAnyTranscript {
+                    if document.isLiveDraft || (isCurrentlyRecording && model.settings.liveRollingTranscription) {
                         // Provisional and read-only: speaker labels and editing unlock after the
                         // final transcript exists (edits anchor to finalized segments only).
                         transcript(document)
@@ -319,6 +321,12 @@ struct MeetingEditorView: View {
         // the one being edited.
         .task(id: model.meetingRevisions[meetingID] ?? 0) {
             editQueue.enqueue { await reload() }
+        }
+        .onChange(of: model.liveRollingUpdate) { _, update in
+            if let update { document?.applyRollingUpdate(update) }
+        }
+        .onChange(of: model.liveIntelligenceHeader) { _, header in
+            if let header { document?.applyLiveIntelligence(header) }
         }
         .onChange(of: focusedRow) { old, _ in
             if let old { commitText(old) }
@@ -546,53 +554,99 @@ struct MeetingEditorView: View {
 
     // MARK: Transcript
 
+    // Hex src/rune_ui/meetings/detail.rs and meetings_host.rs: one header per turn and a
+    // listening row during recording. Only a reader already at the bottom follows new text.
     private func transcript(_ document: MeetingDocumentModel) -> some View {
-        let live = document.isLiveDraft
         let rows = document.rows
+        let byID = Dictionary(rows.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let recording = isCurrentlyRecording
         return ScrollViewReader { proxy in
-            List(rows) { row in
-                if live {
-                    liveRow(row, document: document)
-                } else {
-                    editableRow(row, document: document)
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 10) {
+                    ForEach(MeetingDocumentModel.turns(from: rows)) { turn in
+                        let sentences = turn.segmentIDs.compactMap { byID[$0] }
+                        if let first = sentences.first {
+                            transcriptTurn(turn, first: first, sentences: sentences, document: document)
+                            Divider()
+                        }
+                    }
+                    if recording {
+                        Text("Listening…").foregroundStyle(.secondary)
+                    }
+                    Color.clear.frame(height: 1).id("transcript-bottom")
+                }
+                .padding(12)
+            }
+            .onScrollGeometryChange(for: Bool.self, of: Self.isTranscriptPinned) { _, pinned in
+                if transcriptUserScrolling { transcriptPinned = pinned }
+            }
+            .onScrollPhaseChange { oldPhase, phase, context in
+                let wasUserScrolling = oldPhase.isScrolling && oldPhase != .animating
+                transcriptUserScrolling = phase.isScrolling && phase != .animating
+                if wasUserScrolling || transcriptUserScrolling {
+                    transcriptPinned = Self.isTranscriptPinned(context.geometry)
                 }
             }
-            .onChange(of: rows.last?.id) { _, last in
-                // Follow the newest settled speech while the draft grows.
-                guard live, let last else { return }
-                withAnimation(.easeOut(duration: 0.2)) { proxy.scrollTo(last, anchor: .bottom) }
-            }
-            .onAppear {
-                guard live, let last = rows.last?.id else { return }
-                proxy.scrollTo(last, anchor: .bottom)
+            .onChange(of: document.rolling?.revision, initial: true) {
+                guard recording, transcriptPinned, !transcriptUserScrolling else { return }
+                proxy.scrollTo("transcript-bottom", anchor: .bottom)
             }
         }
     }
 
-    /// Read-only provisional row: selectable text, no speaker reassignment or delete.
-    private func liveRow(_ row: MeetingRow, document: MeetingDocumentModel) -> some View {
+    private static func isTranscriptPinned(_ geometry: ScrollGeometry) -> Bool {
+        geometry.contentSize.height + geometry.contentInsets.bottom - geometry.visibleRect.maxY <= 24
+    }
+
+    @ViewBuilder
+    private func transcriptTurn(_ turn: TranscriptTurn, first: MeetingRow, sentences: [MeetingRow], document: MeetingDocumentModel) -> some View {
+        let live = document.isLiveDraft || isCurrentlyRecording
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 8) {
-                Text(row.speakerLabel).font(.callout.weight(.semibold))
-                sourceBadge(row)
-                Text(TranscriptExporter.clock(row.start))
+                Text(turn.speakerLabel).font(.callout.weight(.semibold))
+                sourceBadge(first)
+                Text(TranscriptExporter.clock(turn.start))
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(.secondary)
-                if !isCurrentlyRecording {
-                    playButton(row, document: document)
-                }
                 Spacer()
             }
-            Text(row.text)
-                .textSelection(.enabled)
-                .fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: .infinity, alignment: .leading)
+            if isCurrentlyRecording {
+                transcriptTurnText(turn)
+            } else if sentences.count == 1 {
+                if live {
+                    transcriptTurnText(turn)
+                    playButton(first, document: document)
+                } else {
+                    editableRow(first, document: document, showTime: false)
+                }
+            } else {
+                DisclosureGroup {
+                    ForEach(sentences) { row in
+                        if live {
+                            HStack {
+                                Text(row.text).textSelection(.enabled)
+                                playButton(row, document: document)
+                            }
+                        } else {
+                            editableRow(row, document: document, showTime: true)
+                        }
+                    }
+                } label: {
+                    transcriptTurnText(turn)
+                }
+            }
         }
         .padding(.vertical, 4)
-        .id(row.id)
-        .contextMenu {
-            Button("Copy Text") { Task { await model.copy(text: row.text) } }
-        }
+    }
+
+    private func transcriptTurnText(_ turn: TranscriptTurn) -> some View {
+        Text(turn.text)
+            .textSelection(.enabled)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contextMenu {
+                Button("Copy Text") { Task { await model.copy(text: turn.text) } }
+            }
     }
 
     private func sourceBadge(_ row: MeetingRow) -> some View {
@@ -614,14 +668,15 @@ struct MeetingEditorView: View {
         .accessibilityLabel(player.playingSegmentID == row.id ? "Stop" : "Play segment")
     }
 
-    private func editableRow(_ row: MeetingRow, document: MeetingDocumentModel) -> some View {
+    private func editableRow(_ row: MeetingRow, document: MeetingDocumentModel, showTime: Bool) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 8) {
-                speakerMenu(row, document: document)
-                sourceBadge(row)
-                Text(TranscriptExporter.clock(row.start))
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(.secondary)
+                if row.source == .systemAudio { speakerMenu(row, document: document) }
+                if showTime {
+                    Text(TranscriptExporter.clock(row.start))
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
                 playButton(row, document: document)
                 if row.isTextEdited {
                     Text("edited").font(.caption2).foregroundStyle(.secondary)
@@ -662,10 +717,11 @@ struct MeetingEditorView: View {
                 Button("Restore model speaker") { apply(.reassignSegment(segmentID: row.id, to: nil)) }
             }
         } label: {
-            Text(row.speakerLabel).font(.callout.weight(.semibold))
+            Image(systemName: "person.crop.circle")
         }
         .menuStyle(.button)
         .buttonStyle(.borderless)
+        .accessibilityLabel("Assign segment speaker")
         .fixedSize()
     }
 
@@ -724,7 +780,9 @@ struct MeetingEditorView: View {
     /// Unsaved drafts that still differ from the reloaded text are kept, not wiped.
     private func reload() async {
         do {
-            let loaded = try await model.loadDocument(meetingID)
+            var loaded = try await model.loadDocument(meetingID)
+            if let update = model.liveRollingUpdate { loaded.applyRollingUpdate(update) }
+            if let header = model.liveIntelligenceHeader { loaded.applyLiveIntelligence(header) }
             document = loaded
             drafts = loaded.unsavedTextDrafts(drafts)
             nameDrafts = loaded.unsavedNameDrafts(nameDrafts)
