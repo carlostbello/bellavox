@@ -314,9 +314,8 @@ public enum SpokenFormatting {
                 words += 1
                 lastWord = key
             } else if piece.isTerminal {
-                // A recognizer period directly after the opening command is discarded.
-                if terminal { return nil }
-                terminal = words > 0
+                if terminal || words == 0 { return nil }
+                terminal = true
             } else if terminal {
                 return nil
             }
