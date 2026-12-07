@@ -44,12 +44,13 @@ let package = Package(
         .target(name: "LVBrandAssets", resources: [.copy("Artwork")], swiftSettings: strict),
         // Pure overlay geometry/hover policy (meeting capsule), testable without AppKit.
         .target(name: "LVOverlay", swiftSettings: strict),
+        .target(name: "LVAppUI", dependencies: ["LVCore"], swiftSettings: strict),
         .executableTarget(
             name: "LocalVoice",
             dependencies: [
                 "LVCore", "LVModelAssets", "LVStorage", "LVDSP", "LVInference", "LVParakeet",
                 "LVDiarization", "LVCapture", "LVInput", "LVDelivery", "LVText", "LVCleanup",
-                "LVDictation", "LVMeetings", "LVBrandAssets", "LVOverlay",
+                "LVDictation", "LVMeetings", "LVBrandAssets", "LVOverlay", "LVAppUI",
             ],
             swiftSettings: strict
         ),
@@ -79,6 +80,7 @@ let package = Package(
         .testTarget(name: "LVCleanupTests", dependencies: ["LVCleanup", "LVTestSupport", "LVCore"]),
         .testTarget(name: "LVDictationTests", dependencies: ["LVDictation", "LVTestSupport", "LVCore"]),
         .testTarget(name: "LVOverlayTests", dependencies: ["LVOverlay"]),
+        .testTarget(name: "LVAppUITests", dependencies: ["LVAppUI", "LVCore"]),
         // Opt-in end-to-end reproduction harness (LV_REPRO=1 + LV_MODELS_DIR); skips otherwise.
         .testTarget(
             name: "LVPipelineReproTests",
