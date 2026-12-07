@@ -7,6 +7,7 @@ import LVCore
 import LVDictation
 import LVInput
 import LVMeetings
+import LVOverlay
 import LVStorage
 import LVText
 import Observation
@@ -57,8 +58,18 @@ final class AppModel {
 
     var dictationState: DictationState = .idle
     var meetingState: MeetingSessionState = .idle
-    /// Per-source levels while a meeting records (polled at 2 Hz).
-    var meetingLevels: [MeetingSourceLevel] = []
+    /// Only changes when a source enters or leaves digital silence. Level meters sample
+    /// MeetingSession's atomics directly and do not publish through AppModel.
+    private var silentMeetingSources: [CaptureSourceID: Date] = [:]
+
+    var meetingLevels: [MeetingSourceLevel] {
+        guard case .recording(_, let sources, _) = meetingState else { return [] }
+        let now = Date.now
+        return sources.map { source in
+            MeetingSourceLevel(source: source, peak: services.meetingSession.meterPeak(for: source),
+                               silentSeconds: silentMeetingSources[source].map { now.timeIntervalSince($0) } ?? 0)
+        }
+    }
     var startingMeeting = false
     /// True from the moment a meeting start begins until its stop has fully closed the tracks.
     var meetingLifecycleBusy: Bool { startingMeeting || meetingState != .idle }
@@ -194,8 +205,8 @@ final class AppModel {
     @ObservationIgnored private var finalizeTasks: [MeetingID: Task<Void, Never>] = [:]
     @ObservationIgnored private var editors: [MeetingID: MeetingEditor] = [:]
     @ObservationIgnored private var permissionPoll: Task<Void, Never>?
-    /// Level and elapsed-timer poll; runs only while a meeting is recording or stopping.
-    @ObservationIgnored private var meetingPoll: Task<Void, Never>?
+    @ObservationIgnored private var meetingClock: Timer?
+    @ObservationIgnored private var meetingHealthTask: Task<Void, Never>?
     @ObservationIgnored private var dictionarySave: Task<Void, Never>?
     @ObservationIgnored private var settingsLoaded = false
 
@@ -304,34 +315,44 @@ final class AppModel {
         Task { await services.prewarmASR() }
     }
 
-    // MARK: - Meeting poll
+    // MARK: - Meeting clock and source health
 
-    /// Level poll: makes a silently-denied system audio tap visible (plan §8.1 #10) and drives the
-    /// capsule's level bars and the elapsed timers. Started on recording, cancelled on idle.
-    private func startMeetingPoll() {
-        guard meetingPoll == nil else { return }
-        meetingPoll = Task { [weak self] in
-            while !Task.isCancelled {
-                try? await Task.sleep(for: .milliseconds(200))
-                guard let self, !Task.isCancelled else { return }
-                if self.meetingState.isRecording {
-                    let levels = await self.services.meetingSession.sourceLevels()
-                    self.meetingLevels = levels
-                    if levels.contains(where: { $0.source == .systemAudio && $0.looksDigitallySilent }) {
-                        self.systemAudioSilenceSeen = true
-                    }
-                }
-                if let started = self.meetingStartedAt {
-                    let elapsed = Date().timeIntervalSince(started).rounded(.down)
-                    if elapsed != self.meetingElapsed { self.meetingElapsed = elapsed }
-                }
-            }
+    private func startMeetingClock() {
+        guard meetingClock == nil else { return }
+        let timer = Timer(timeInterval: OverlayMotion.meetingClockInterval, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.updateMeetingClock() }
+        }
+        meetingClock = timer
+        RunLoop.main.add(timer, forMode: .common)
+        updateMeetingClock()
+    }
+
+    private func updateMeetingClock() {
+        if let started = meetingStartedAt {
+            let elapsed = Date().timeIntervalSince(started).rounded(.down)
+            if elapsed != meetingElapsed { meetingElapsed = elapsed }
+        }
+        guard meetingHealthTask == nil, case .recording(let id, _, _) = meetingState else { return }
+        meetingHealthTask = Task { [weak self] in
+            guard let self else { return }
+            let levels = await self.services.meetingSession.sourceLevels()
+            guard !Task.isCancelled else { return }
+            self.meetingHealthTask = nil
+            guard case .recording(let current, _, _) = self.meetingState, current == id else { return }
+            let now = Date.now
+            let silent = Dictionary(uniqueKeysWithValues: levels.filter(\.looksDigitallySilent).map { level in
+                (level.source, self.silentMeetingSources[level.source] ?? now.addingTimeInterval(-level.silentSeconds))
+            })
+            if silent != self.silentMeetingSources { self.silentMeetingSources = silent }
+            if silent[.systemAudio] != nil { self.systemAudioSilenceSeen = true }
         }
     }
 
-    private func stopMeetingPoll() {
-        meetingPoll?.cancel()
-        meetingPoll = nil
+    private func stopMeetingClock() {
+        meetingClock?.invalidate()
+        meetingClock = nil
+        meetingHealthTask?.cancel()
+        meetingHealthTask = nil
     }
 
     // MARK: - Status
@@ -1232,7 +1253,7 @@ final class AppModel {
         guard requested else { return nil }
         if !active.contains(source) || issues.contains(where: { $0.source == source }) { return .failed }
         if source == .microphone && meetingMicMuted { return .muted }
-        if meetingLevels.first(where: { $0.source == source })?.looksDigitallySilent == true { return .silent }
+        if silentMeetingSources[source] != nil { return .silent }
         return .ok
     }
 
@@ -1267,7 +1288,7 @@ final class AppModel {
             // A visible calendar reminder is answered by any recording start.
             activeReminder = nil
             capsule?.showRecording()
-            startMeetingPoll()
+            startMeetingClock()
             if active.isEmpty, sourceLossHandled != id {
                 // Every source failed: the session is stopping itself. Surface it and show the
                 // finished card (with whatever audio was captured before) like a manual stop.
@@ -1278,8 +1299,8 @@ final class AppModel {
         case .stopping:
             break
         case .idle:
-            stopMeetingPoll()
-            meetingLevels = []
+            stopMeetingClock()
+            silentMeetingSources = [:]
             meetingStartedAt = nil
             meetingMicMuted = false
             callEndedWhileRecording = false
@@ -1427,7 +1448,7 @@ final class AppModel {
             }
             if meetingFromCallOffer, isMeetingRecording, recordingCallAppID == detection.appID {
                 callEndedWhileRecording = true
-                capsule?.state.expanded = true
+                capsule?.expandRecording()
             }
         }
     }
