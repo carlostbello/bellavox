@@ -44,7 +44,7 @@ enum RepoManifest {
         #expect(contract.durationBins == [0, 1, 2, 3, 4])
         #expect(contract.maxSymbolsPerFrame == 10)
         #expect(contract.maxTokensPerWindow == 2_048)
-        #expect(WindowPlanner(frameSamples: contract.frameSamples).maxWindowSamples <= contract.windowSamples)
+        #expect(WindowPlanner(maxWindowSamples: contract.windowSamples).maxWindowSamples <= contract.windowSamples)
     }
 
     @Test func computeUnitNamesMapToCoreML() {

@@ -28,7 +28,7 @@ let package = Package(
         // Agent B: inference
         .target(name: "LVDSP", dependencies: ["LVCore"], swiftSettings: strict),
         .target(name: "LVInference", dependencies: ["LVCore"], swiftSettings: strict),
-        .target(name: "LVParakeet", dependencies: ["LVCore", "LVDSP"], swiftSettings: strict),
+        .target(name: "LVParakeet", dependencies: ["LVCore", "LVDSP", "LVText"], swiftSettings: strict),
         .target(name: "LVDiarization", dependencies: ["LVCore", "LVDSP"], swiftSettings: strict),
 
         // Agent C: system I/O

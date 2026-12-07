@@ -6,11 +6,13 @@ public struct SeamWindow: Sendable, Equatable {
     public let ownStart: Double
     public let ownEnd: Double
     public let words: [DecodedWord]
+    public let overlapsPrevious: Bool
 
-    public init(ownStart: Double, ownEnd: Double, words: [DecodedWord]) {
+    public init(ownStart: Double, ownEnd: Double, words: [DecodedWord], overlapsPrevious: Bool = true) {
         self.ownStart = ownStart
         self.ownEnd = ownEnd
         self.words = words
+        self.overlapsPrevious = overlapsPrevious
     }
 }
 
@@ -51,13 +53,13 @@ public struct SeamMerger: Sendable, Equatable {
         var include: [[Bool]] = []
         include.reserveCapacity(windows.count)
         for k in windows.indices {
-            let lower = k == 0 ? -Double.infinity : windows[k].ownStart
-            let upper = k == last ? Double.infinity : windows[k].ownEnd
+            let lower = k == 0 || !windows[k].overlapsPrevious ? -Double.infinity : windows[k].ownStart
+            let upper = k == last || !windows[k + 1].overlapsPrevious ? Double.infinity : windows[k].ownEnd
             include.append(windows[k].words.map { $0.midpoint >= lower && $0.midpoint < upper })
         }
 
         if windows.count > 1 {
-            for k in 0..<last {
+            for k in 0..<last where windows[k + 1].overlapsPrevious {
                 let boundary = windows[k].ownEnd
                 let left = windows[k].words
                 let right = windows[k + 1].words

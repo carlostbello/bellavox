@@ -1,6 +1,7 @@
 import Foundation
 import LVCore
-import LVParakeet
+@testable import LVParakeet
+import LVTestSupport
 import Testing
 
 @Suite struct ParakeetVocabularyTests {
@@ -63,6 +64,14 @@ import Testing
         #expect(words[0].tokenRange == 0..<2)
     }
 
+    @Test func isolatedOpeningPunctuationAndStraightQuotesAttachToWords() {
+        let pieces = ["▁say", "▁(", "▁hello", "▁)", "▁then", "▁\"", "▁good", "▁day", "▁\""]
+        let tokens = pieces.enumerated().map { token($0.offset, $0.element, Double($0.offset), Double($0.offset + 1)) }
+        let words = ParakeetVocabulary.words(from: tokens)
+        #expect(words.map(\.text) == ["say", "(hello)", "then", "\"good", "day\""])
+        #expect(words.map(\.tokenRange) == [0..<1, 1..<4, 4..<5, 5..<7, 7..<9])
+    }
+
     @Test func unknownPiecesAddNoTextAndZeroConfidence() {
         let tokens = [token(1, "▁hel", 0, 0.08), token(0, "<unk>", 0.08, 0.16), token(5, "▁a", 0.3, 0.38)]
         let words = ParakeetVocabulary.words(from: tokens)
@@ -85,36 +94,65 @@ import Testing
     let planner = WindowPlanner()
 
     @Test func shortAudioIsOneWindow() {
-        #expect(planner.plan(sampleCount: 0).isEmpty)
-        #expect(planner.plan(sampleCount: 16_000) == [ASRWindow(index: 0, start: 0, end: 16_000, ownStart: 0, ownEnd: 16_000)])
-        #expect(planner.plan(sampleCount: 230_400).count == 1)
+        #expect(planner.plan([]).isEmpty)
+        #expect(planner.plan(Array(repeating: 0, count: 16_000)) ==
+                [ASRWindow(index: 0, start: 0, end: 16_000, ownStart: 0, ownEnd: 16_000)])
+        #expect(planner.plan(Array(repeating: 0, count: 240_000)).count == 1)
+        #expect(planner.plan(Array(repeating: 0, count: 255_000), allowLongForm: false).first?.end == 240_000)
     }
 
-    @Test func justOverTheSingleWindowLimitSplits() {
-        let windows = planner.plan(sampleCount: 230_401)
-        #expect(windows == [
-            ASRWindow(index: 0, start: 0, end: 204_800, ownStart: 0, ownEnd: 179_200),
-            ASRWindow(index: 1, start: 153_600, end: 230_401, ownStart: 179_200, ownEnd: 230_401),
+    @Test func prefersTheLastWholePauseAndKeepsBothHalves() {
+        let lead = Signals.sine(frequency: 220, seconds: 10)
+        let earlyPause = Signals.silence(seconds: 0.6)
+        let middle = Signals.sine(frequency: 220, seconds: 2)
+        let pause = Signals.silence(seconds: 0.8)
+        let tail = Signals.sine(frequency: 220, seconds: 4)
+        let samples = lead + earlyPause + middle + pause + tail
+        let midpoint = 13 * 16_000
+        #expect(planner.plan(samples) == [
+            ASRWindow(index: 0, start: 0, end: midpoint, ownStart: 0, ownEnd: midpoint),
+            ASRWindow(index: 1, start: midpoint, end: samples.count, ownStart: midpoint, ownEnd: samples.count),
         ])
     }
 
-    @Test(arguments: [1, 1_279, 1_280, 230_400, 230_401, 358_400, 358_410, 400_000, 1_120_000, 16_000 * 600 + 7])
-    func planCoversTheAudioOnFrameBoundaries(count: Int) {
-        let windows = planner.plan(sampleCount: count)
-        #expect(!windows.isEmpty)
+    @Test func pauseMayStraddleTheCapWhenItsMidpointFits() {
+        let speech = Signals.sine(frequency: 220, seconds: 14.4)
+        let pause = Signals.silence(seconds: 1)
+        let tail = Signals.sine(frequency: 220, seconds: 2)
+        let windows = planner.plan(speech + pause + tail)
+        #expect(windows.first?.end == 238_400)
+        #expect(windows.last?.start == windows.first?.end)
+    }
+
+    @Test func steadyRoomNoiseAndSoftOpeningRemainInTheFirstPiece() {
+        let preRoll = Signals.silence(seconds: 0.4)
+        let room = Signals.sine(frequency: 73, seconds: 1, amplitude: 0.001)
+        let opening = Signals.sine(frequency: 220, seconds: 1, amplitude: 0.002)
+        let body = Signals.sine(frequency: 220, seconds: 10)
+        let pause = Signals.silence(seconds: 0.8)
+        let tail = Signals.sine(frequency: 220, seconds: 4)
+        let windows = planner.plan(preRoll + room + opening + body + pause + tail)
+        #expect(windows.first?.start == 0)
+        #expect(windows.first?.end == 204_800)
+        #expect(windows.last?.start == 204_800)
+    }
+
+    @Test(arguments: [240_001, 400_000, 1_120_000])
+    func hardCutsCoverContinuousSpeechWithinTheCoreMLLimit(count: Int) {
+        let samples = (0..<count).map { Float(0.1 * sin(Double($0) * 0.1)) }
+        let windows = planner.plan(samples)
         #expect(windows.first?.ownStart == 0)
         #expect(windows.last?.ownEnd == count)
         #expect(windows.last?.end == count)
-        for (i, w) in windows.enumerated() {
-            #expect(w.index == i)
-            #expect(w.start <= w.ownStart && w.ownStart < w.ownEnd && w.ownEnd <= w.end)
-            #expect(w.start >= 0 && w.end <= count)
-            #expect(w.sampleCount <= 230_400)
-            #expect(w.ownStart - w.start <= 25_600 && w.end - w.ownEnd <= 25_600)
-            for boundary in [w.start, w.ownStart, w.ownEnd, w.end] where boundary != count {
-                #expect(boundary % 1_280 == 0)
+        for (index, window) in windows.enumerated() {
+            #expect(window.index == index)
+            #expect(window.start <= window.ownStart && window.ownStart < window.ownEnd && window.ownEnd <= window.end)
+            #expect(window.sampleCount <= 240_000)
+            if index > 0 {
+                let previous = windows[index - 1]
+                #expect(previous.ownEnd == window.ownStart)
+                #expect(previous.end - window.start == 10_240)
             }
-            if i > 0 { #expect(windows[i - 1].ownEnd == w.ownStart) }
         }
     }
 }
@@ -171,10 +209,21 @@ import Testing
         #expect(merge(left, right) == ["no", "no"])
     }
 
-    @Test func disagreeingWordsFollowTheMidpointRule() {
-        let left = [word("cat", 11.0, 11.36)]
-        let right = [word("hat", 11.05, 11.40)]
-        #expect(merge(left, right) == ["cat", "hat"])
+    @Test(arguments: [
+        (["Check", "their"], ["Files", "over", "there"], "Check their files over there"),
+        (["Ask", "someone"], ["Else", "about", "it"], "Ask someone else about it"),
+        (["We", "finish", "today."], ["Then", "we", "can", "go"], "We finish today. Then we can go"),
+        (["We", "should", "do."], ["Onboarding", "audits"], "We should do onboarding audits"),
+        (["This", "is", "very"], ["Very", "good"], "This is very very good"),
+    ])
+    func pauseSeamsKeepDisagreeingAndRepeatedWordsWithoutMatching(example: ([String], [String], String)) {
+        let left = example.0.enumerated().map { word($0.element, 9 + Double($0.offset) * 0.2, 10) }
+        let right = example.1.enumerated().map { word($0.element, 10 + Double($0.offset) * 0.2, 11) }
+        let windows = [
+            SeamWindow(ownStart: 0, ownEnd: 10, words: left, overlapsPrevious: false),
+            SeamWindow(ownStart: 10, ownEnd: 20, words: right, overlapsPrevious: false),
+        ]
+        #expect(ParakeetEngine.joinWords(windows).map(\.text).joined(separator: " ") == example.2)
     }
 
     @Test func mergedOutputIsSortedByStart() {
