@@ -221,6 +221,20 @@ import Testing
         #expect(timeline.releaseTail(at: at(1), baseSeconds: 0.2) == .through(0.04))
     }
 
+    @Test func releaseThroughStopCueChecksForSpeechAfterTheCue() {
+        var timeline = DictationTimeline(preRollSeconds: 0, maxDictationSeconds: 3)
+        timeline.begin(JobID(), pressedAt: origin)
+        timeline.append(Signals.silence(seconds: 0.2), start: origin, startsSegment: false)
+        timeline.append(Signals.sine(frequency: 200, seconds: 0.8), start: at(0.2), startsSegment: false)
+        timeline.append(Signals.silence(seconds: 0.26), start: at(1), startsSegment: false)
+        #expect(timeline.releaseTail(at: at(1), baseSeconds: 0.2, stopCueEnd: at(1.26)) == .waiting(0.6))
+        var continuing = timeline
+        timeline.append(Signals.silence(seconds: 0.12), start: at(1.26), startsSegment: false)
+        #expect(timeline.releaseTail(at: at(1), baseSeconds: 0.2, stopCueEnd: at(1.26)) == .through(0.2))
+        continuing.append(Signals.sine(frequency: 200, seconds: 0.34), start: at(1.26), startsSegment: false)
+        #expect(continuing.releaseTail(at: at(1), baseSeconds: 0.2, stopCueEnd: at(1.26)) == .through(0.6))
+    }
+
     @Test func continuousSpeechCapsAtSixHundredMilliseconds() {
         var timeline = DictationTimeline(preRollSeconds: 0, maxDictationSeconds: 3)
         timeline.begin(JobID(), pressedAt: origin)

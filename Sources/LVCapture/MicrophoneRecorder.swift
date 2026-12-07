@@ -18,22 +18,68 @@ public actor MicrophoneRecorder: DictationRecording {
     private var configurationObserver: (any NSObjectProtocol)?
     private var currentJob: JobID?
     private var jobPressedAt: HostTime?
+    private var selection = MicrophoneSelection()
+    private var releaseWhileIdle = false
+    private var devices: MicrophoneDevices?
+    private let feedback: (any DictationFeedback)?
 
-    public init(config: CaptureConfig = CaptureConfig(), clock: any HostClock = SystemHostClock()) {
+    public init(config: CaptureConfig = CaptureConfig(), clock: any HostClock = SystemHostClock(),
+                feedback: (any DictationFeedback)? = nil) {
+        self.feedback = feedback
         self.config = config
         self.clock = clock
         let meter = LevelMeter()
         self.meter = meter
-        self.processor = DictationProcessor(config: config, clock: clock, meter: meter)
+        self.processor = DictationProcessor(config: config, clock: clock, meter: meter, feedback: feedback)
+    }
+
+    public func configure(selection: MicrophoneSelection, releaseWhileIdle: Bool) async {
+        self.selection = selection
+        self.releaseWhileIdle = releaseWhileIdle
+        await refreshIdleMicrophone()
+    }
+
+    public func routeChanged(_ devices: MicrophoneDevices) async {
+        self.devices = devices
+        if currentJob != nil, let host, let device = host.device,
+           !devices.inputs.contains(where: { $0.audioID == device.audioID && !devices.isOffWithLidClosed($0) }) {
+            await handleConfigurationChange(hostID: ObjectIdentifier(host))
+        } else {
+            await refreshIdleMicrophone()
+        }
+    }
+
+    public func refreshIdleMicrophone() async {
+        switch MicrophoneIdlePolicy.action(isCapturing: currentJob != nil, releaseWhileIdle: releaseWhileIdle,
+                                          authorized: MicrophoneEngineHost.microphoneAuthorized) {
+        case .keepRecording:
+            return
+        case .release:
+            if host != nil { await idle() }
+        case .keepReady:
+            let input = resolvedInput()
+            if let host, host.device == input { return }
+            stopEngine()
+            if input != nil {
+                do {
+                    try await startEngine(on: input, resetTimeline: true)
+                } catch {
+                    LVLog.capture.error("mic prewarm failed code=\((error as NSError).code, privacy: .public)")
+                    await processor.run { $0.detachAndReset() }
+                }
+            } else {
+                await processor.run { $0.detachAndReset() }
+            }
+        }
     }
 
     // MARK: DictationRecording
 
     public func prewarm() async throws {
-        guard host == nil else { return }
+        guard !releaseWhileIdle, host == nil else { return }
         try await MicrophoneEngineHost.ensureMicrophonePermission()
-        guard host == nil else { return } // re-check after the suspension
-        try await startEngine()
+        guard !releaseWhileIdle, host == nil else { return }
+        try await startEngine(on: resolvedInput())
     }
 
     public func idle() async {
@@ -41,24 +87,36 @@ public actor MicrophoneRecorder: DictationRecording {
         currentJob = nil
         jobPressedAt = nil
         await processor.run { $0.detachAndReset() }
-        meter.set(0)
     }
 
     public func begin(_ job: JobID, pressedAt: HostTime) async throws {
-        // Reserve before suspending; a cancel or newer begin during prewarm wins (Neon review 4, #5).
+        try await begin(job, pressedAt: pressedAt, provisional: false)
+    }
+
+    public func begin(_ job: JobID, pressedAt: HostTime, provisional: Bool) async throws {
+        // Reserve before suspending; only a still-current begin may open the input.
         currentJob = job
         jobPressedAt = pressedAt
-        if host == nil {
-            do {
-                try await prewarm()
-            } catch {
-                if currentJob == job { currentJob = nil; jobPressedAt = nil }
-                throw error
+        let wasWarm = host != nil
+        do {
+            if !wasWarm {
+                try await MicrophoneEngineHost.ensureMicrophonePermission()
+                guard currentJob == job else { throw CaptureError.jobMismatch }
+                devices = .current()
+                try await startEngine(on: resolvedInput(), resetTimeline: true)
             }
+            guard currentJob == job else { throw CaptureError.jobMismatch }
+            await processor.run { $0.begin(job, pressedAt: pressedAt, warm: wasWarm, provisional: provisional) }
+        } catch {
+            await cancel(job)
+            throw error
         }
-        guard currentJob == job else { throw CaptureError.jobMismatch }
-        await processor.run { $0.begin(job, pressedAt: pressedAt) }
         LVLog.capture.info("dictation capture began job=\(job.description, privacy: .public)")
+    }
+
+    public func markIntentional(_ job: JobID) async {
+        guard currentJob == job else { return }
+        await processor.run { $0.markIntentional(job) }
     }
 
     public func setMuted(_ muted: Bool, at: HostTime, job: JobID) async {
@@ -68,6 +126,17 @@ public actor MicrophoneRecorder: DictationRecording {
 
     public func finish(_ job: JobID, releasedAt: HostTime) async throws -> AudioSpan {
         guard currentJob == job, let pressedAt = jobPressedAt else { throw CaptureError.jobMismatch }
+        do {
+            return try await finishCapture(job, pressedAt: pressedAt, releasedAt: releasedAt)
+        } catch {
+            await cancel(job)
+            throw error
+        }
+    }
+
+    private func finishCapture(_ job: JobID, pressedAt: HostTime, releasedAt: HostTime) async throws -> AudioSpan {
+        let bluetoothTeardown = host?.device?.transport == .bluetooth && releaseWhileIdle
+        let announce = await processor.run { $0.beginRelease(job, at: releasedAt, playStop: !bluetoothTeardown) }
         let limit = pressedAt.adding(seconds: config.maxDictationSeconds)
         let base = config.releaseTailSeconds
         var tail = base
@@ -95,8 +164,11 @@ public actor MicrophoneRecorder: DictationRecording {
             p.drain()
             return try p.finish(job, end: end)
         }
+        guard currentJob == job else { throw CaptureError.jobMismatch }
         currentJob = nil
         jobPressedAt = nil
+        await refreshIdleMicrophone()
+        if announce && bluetoothTeardown { feedback?.play(.stop, job: job) }
         if span.isEmpty && !hadEngine { throw CaptureError.notRecording }
         LVLog.capture.info("dictation capture finished job=\(job.description, privacy: .public) samples=\(span.samples.count, privacy: .public) muted=\(span.muteRanges.count, privacy: .public) gaps=\(span.gaps.count, privacy: .public)")
         return span
@@ -106,8 +178,13 @@ public actor MicrophoneRecorder: DictationRecording {
         guard currentJob == job else { return }
         currentJob = nil
         jobPressedAt = nil
-        await processor.run { $0.cancel(job) }
-        meter.set(0)
+        if releaseWhileIdle { stopEngine() }
+        let reset = host == nil
+        await processor.run {
+            $0.cancel(job)
+            if reset { $0.detachAndReset() }
+        }
+        if !reset { await refreshIdleMicrophone() }
         LVLog.capture.info("dictation capture cancelled job=\(job.description, privacy: .public)")
     }
 
@@ -122,21 +199,29 @@ public actor MicrophoneRecorder: DictationRecording {
 
     // MARK: Engine lifecycle
 
-    private func startEngine() async throws {
+    private func resolvedInput() -> MicrophoneDevice? {
+        (devices ?? .current()).resolve(selection).input
+    }
+
+    private func startEngine(on input: MicrophoneDevice?, resetTimeline: Bool = false) async throws {
         let newHost = MicrophoneEngineHost()
-        let ring = try newHost.start()
+        let ring = try newHost.start(device: input)
         host = newHost
-        await processor.run { $0.attach(ring) }
+        await processor.run {
+            if resetTimeline { $0.detachAndReset() }
+            $0.attach(ring)
+        }
         // idle() may have stopped this engine while we were attaching: do not observe a dead engine.
         guard host === newHost else { return }
         if let configurationObserver { NotificationCenter.default.removeObserver(configurationObserver) }
+        let identity = ObjectIdentifier(newHost)
         configurationObserver = NotificationCenter.default.addObserver(
             forName: .AVAudioEngineConfigurationChange,
             object: newHost.engine,
             queue: nil
         ) { [weak self] _ in
             guard let self else { return }
-            Task { await self.handleConfigurationChange() }
+            Task { await self.handleConfigurationChange(hostID: identity) }
         }
     }
 
@@ -152,12 +237,18 @@ public actor MicrophoneRecorder: DictationRecording {
     /// Device switch (e.g. AirPods 48 kHz <-> 16 kHz HFP): rebuild the engine. The consumer's
     /// assembler sees the host-time jump / rate change and records a `TimelineGap` instead of
     /// stretching timestamps. A job in progress keeps its audio.
-    private func handleConfigurationChange() async {
-        guard host != nil else { return }
+    private func handleConfigurationChange(hostID: ObjectIdentifier) async {
+        guard let host, ObjectIdentifier(host) == hostID else { return }
+        devices = .current()
+        if currentJob == nil {
+            stopEngine()
+            await refreshIdleMicrophone()
+            return
+        }
         LVLog.capture.info("input configuration changed; restarting microphone engine")
         stopEngine()
         do {
-            try await startEngine()
+            try await startEngine(on: resolvedInput())
         } catch {
             let now = clock.now()
             await processor.run { $0.recordGap(TimelineGap(start: now, end: now, reason: .deviceChanged)) }
@@ -176,8 +267,14 @@ final class DictationProcessor: @unchecked Sendable {
     private var timeline: DictationTimeline
     private let clock: any HostClock
     private let meter: LevelMeter
+    private let feedback: (any DictationFeedback)?
+    private var coldStart: (job: JobID, eligibleAt: HostTime)?
+    private var cueWindows: [Range<HostTime>] = []
+    private var intentional = false
+    private var stopCueEnd: HostTime?
 
-    init(config: CaptureConfig, clock: any HostClock, meter: LevelMeter) {
+    init(config: CaptureConfig, clock: any HostClock, meter: LevelMeter, feedback: (any DictationFeedback)?) {
+        self.feedback = feedback
         self.timeline = DictationTimeline(config: config)
         assembler.discontinuityTolerance = 0.002
         self.clock = clock
@@ -203,7 +300,7 @@ final class DictationProcessor: @unchecked Sendable {
     // MARK: On `queue`
 
     func releaseTail(at time: HostTime, baseSeconds: Double) -> ReleaseVoiceTrack.Decision {
-        timeline.releaseTail(at: time, baseSeconds: baseSeconds)
+        timeline.releaseTail(at: time, baseSeconds: baseSeconds, stopCueEnd: stopCueEnd)
     }
     var reachedMaximum: Bool { timeline.reachedMaximum }
 
@@ -224,7 +321,10 @@ final class DictationProcessor: @unchecked Sendable {
         timer = nil
         ring = nil
         assembler.reset()
+        if let job = timeline.activeJob { feedback?.retractStart(for: job) }
         timeline.reset()
+        coldStart = nil
+        meter.set(0)
     }
 
     func drain() {
@@ -234,7 +334,15 @@ final class DictationProcessor: @unchecked Sendable {
             for event in events {
                 switch event {
                 case .samples(let samples, let start, let startsSegment):
-                    meter.set(timeline.append(samples, start: start, startsSegment: startsSegment))
+                    cueWindows.removeAll { $0.upperBound <= start }
+                    var audible = samples
+                    for window in cueWindows {
+                        let lo = SampleClock.clampedIndex(of: window.lowerBound, origin: start, count: audible.count)
+                        let hi = SampleClock.clampedIndex(of: window.upperBound, origin: start, count: audible.count)
+                        if lo < hi { audible.replaceSubrange(lo..<hi, with: repeatElement(0, count: hi - lo)) }
+                    }
+                    meter.set(timeline.append(audible, start: start, startsSegment: startsSegment))
+                    playColdStartIfReady()
                 case .gap(let gap):
                     timeline.recordGap(gap)
                 }
@@ -245,9 +353,54 @@ final class DictationProcessor: @unchecked Sendable {
         }
     }
 
-    func begin(_ job: JobID, pressedAt: HostTime) {
+    func begin(_ job: JobID, pressedAt: HostTime, warm: Bool, provisional: Bool) {
+        coldStart = nil
         drain()
         timeline.begin(job, pressedAt: pressedAt)
+        intentional = !provisional
+        stopCueEnd = nil
+        if warm {
+            playCaptureCue(.start, job: job, provisional: provisional)
+        } else {
+            coldStart = (job, pressedAt.adding(seconds: provisional ? 0.300 : 0))
+            playColdStartIfReady()
+        }
+    }
+
+    func markIntentional(_ job: JobID) {
+        guard timeline.activeJob == job else { return }
+        intentional = true
+        playColdStartIfReady()
+    }
+
+    private func playColdStartIfReady() {
+        guard let pending = coldStart, let through = timeline.latestTime,
+              intentional || through >= pending.eligibleAt else { return }
+        coldStart = nil
+        playCaptureCue(.start, job: pending.job)
+    }
+
+    func beginRelease(_ job: JobID, at release: HostTime, playStop: Bool) -> Bool {
+        guard timeline.activeJob == job, let pressedAt = timeline.pressedAt else { return false }
+        coldStart = nil
+        drain()
+        let announce = timeline.latestTime != nil && (intentional || release.seconds(since: pressedAt) >= 0.300)
+        if announce && playStop {
+            playCaptureCue(.stop, job: job)
+        } else if !announce {
+            feedback?.retractStart(for: job)
+        }
+        return announce
+    }
+
+    private func playCaptureCue(_ cue: DictationCue, job: JobID, provisional: Bool = false) {
+        feedback?.playCaptureCue(cue, job: job, provisional: provisional) { [weak self] window in
+            guard let self else { return }
+            self.queue.async {
+                self.cueWindows.append(window)
+                if cue == .stop, self.timeline.activeJob == job { self.stopCueEnd = window.upperBound }
+            }
+        }
     }
 
     func setMuted(_ muted: Bool, at: HostTime, job: JobID) {
@@ -260,7 +413,9 @@ final class DictationProcessor: @unchecked Sendable {
     }
 
     func cancel(_ job: JobID) {
-        timeline.cancel(job)
+        if coldStart?.job == job { coldStart = nil }
+        feedback?.retractStart(for: job)
+        if timeline.cancel(job) { meter.set(0) }
     }
 
     func recordGap(_ gap: TimelineGap) {

@@ -137,11 +137,11 @@ public struct DictationTimeline: Sendable {
     }
 
     /// Capture tail status. The wait bound includes only audio, before delivery grace.
-    func releaseTail(at release: HostTime, baseSeconds: Double) -> ReleaseVoiceTrack.Decision {
+    func releaseTail(at release: HostTime, baseSeconds: Double, stopCueEnd: HostTime? = nil) -> ReleaseVoiceTrack.Decision {
         if reachedMaximum { return .through(0) }
         if baseSeconds <= 0 { return .through(0) }
         return voice.releaseTail(at: release, capturedThrough: latestTime ?? release, base: baseSeconds,
-                                 missingAudio: missingReleaseAudio)
+                                 missingAudio: missingReleaseAudio, stopCueEnd: stopCueEnd)
     }
 
     // MARK: Job lifecycle
@@ -274,7 +274,7 @@ public struct DictationTimeline: Sendable {
     }
 }
 
-/// Release-tail tracking from Hex’s src/dictation/release_tail.rs. BellaVox has no stop tone.
+/// Release-tail tracking from Hex’s src/dictation/release_tail.rs.
 struct ReleaseVoiceTrack: Sendable {
     enum Decision: Sendable, Equatable {
         case waiting(Double)
@@ -318,7 +318,8 @@ struct ReleaseVoiceTrack: Sendable {
         }
     }
 
-    func releaseTail(at release: HostTime, capturedThrough through: HostTime, base: Double, missingAudio: Bool) -> Decision {
+    func releaseTail(at release: HostTime, capturedThrough through: HostTime, base: Double, missingAudio: Bool,
+                     stopCueEnd: HostTime? = nil) -> Decision {
         guard let origin else { return .waiting(base) }
         let heard = first + flags.count
         let maximum = max(base, Self.maximumTail)
@@ -338,10 +339,23 @@ struct ReleaseVoiceTrack: Sendable {
         }
 
         guard through >= release.adding(seconds: base) else { return .waiting(base) }
-        guard talkingUntil(baseFrame) else { return .through(base) }
+        let decisionFrame: Int
+        if let stopCueEnd, stopCueEnd > release {
+            // The cue was masked in capture. A word crossing the mask must continue after it
+            // before the speech detector is allowed to extend the tail.
+            let firstAfterCue = frameIndex(stopCueEnd, origin: origin) + 1
+            decisionFrame = max(baseFrame, firstAfterCue + Self.speechFrames)
+            guard talkingUntil(releasedFrame) || talkingUntil(baseFrame),
+                  decisionFrame <= frameIndex(release.adding(seconds: maximum), origin: origin) else { return .through(base) }
+            guard heard >= decisionFrame else { return .waiting(maximum) }
+            guard talkingUntil(decisionFrame, since: firstAfterCue) else { return .through(base) }
+        } else {
+            decisionFrame = baseFrame
+            guard talkingUntil(decisionFrame) else { return .through(base) }
+        }
 
         var quiet = 0
-        for index in baseFrame..<heard {
+        for index in decisionFrame..<heard {
             quiet = isSpeech(index) ? 0 : quiet + 1
             if quiet == Self.quietFrames {
                 let end = SampleClock.time(ofIndex: (index + 1) * Self.frameSamples, origin: origin)
@@ -365,11 +379,12 @@ struct ReleaseVoiceTrack: Sendable {
         flags.indices.contains(index - first) && flags[index - first].quiet
     }
 
-    private func talkingUntil(_ end: Int) -> Bool {
-        guard end > first else { return false }
+    private func talkingUntil(_ end: Int, since start: Int = 0) -> Bool {
+        let lowerBound = max(first, start)
+        guard end > lowerBound else { return false }
         var speech = 0
         var gap = 0
-        for index in (first..<end).reversed() {
+        for index in (lowerBound..<end).reversed() {
             if isSpeech(index) {
                 speech += 1
                 gap = 0

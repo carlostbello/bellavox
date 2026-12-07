@@ -1,5 +1,7 @@
 import AVFAudio
 import AVFoundation
+import AudioToolbox
+import CoreAudio
 import Foundation
 import LVCore
 
@@ -8,14 +10,31 @@ import LVCore
 final class MicrophoneEngineHost {
     let engine = AVAudioEngine()
     private var tapInstalled = false
+    private(set) var device: MicrophoneDevice?
 
     deinit {
         stop()
     }
 
     /// Starts the engine and returns the ring the tap writes into.
-    func start(ringSeconds: Double = 4) throws -> StampedSampleRing {
+    func start(device: MicrophoneDevice?, ringSeconds: Double = 4) throws -> StampedSampleRing {
+        guard let device else { throw CaptureError.noInputDevice }
         let input = engine.inputNode
+        guard let audioUnit = input.audioUnit else { throw CaptureError.noInputDevice }
+        var currentID = AudioDeviceID(kAudioObjectUnknown)
+        var size = UInt32(MemoryLayout.size(ofValue: currentID))
+        let currentStatus = AudioUnitGetProperty(
+            audioUnit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0, &currentID, &size
+        )
+        if currentStatus != noErr || currentID != device.audioID {
+            var audioID = device.audioID
+            let status = AudioUnitSetProperty(
+                audioUnit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0,
+                &audioID, UInt32(MemoryLayout.size(ofValue: audioID))
+            )
+            guard status == noErr else { throw CaptureError.engineStartFailed(status: status) }
+        }
+        self.device = device
         let format = input.outputFormat(forBus: 0)
         guard format.sampleRate > 0, format.channelCount > 0 else { throw CaptureError.noInputDevice }
         let ring = StampedSampleRing.sized(sampleRate: format.sampleRate, channels: Int(format.channelCount), seconds: ringSeconds)
@@ -38,6 +57,8 @@ final class MicrophoneEngineHost {
         }
         engine.stop()
     }
+
+    static var microphoneAuthorized: Bool { AVCaptureDevice.authorizationStatus(for: .audio) == .authorized }
 
     /// Microphone authorization; prompts once when undetermined.
     static func ensureMicrophonePermission() async throws {

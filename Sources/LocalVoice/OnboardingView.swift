@@ -301,6 +301,7 @@ struct OnboardingView: View {
             .buttonStyle(.borderedProminent)
             .keyboardShortcut(.defaultAction)
         }
+        .onAppear { model.services.soundPlayer.play(.success, job: nil) }
     }
 
     private var checkmark: some View {

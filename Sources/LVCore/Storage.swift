@@ -46,6 +46,12 @@ public struct AppSettings: Sendable, Codable, Equatable {
     /// Show a reminder capsule shortly before an upcoming calendar meeting with a recognized call
     /// link, only when Calendar access is already granted (never prompts or auto-records).
     public var showCalendarReminders: Bool
+    public var soundEffects: Bool
+    public var soundTheme: DictationSoundSet
+    public var microphoneUID: String?
+    public var microphoneName: String?
+    public var avoidBluetoothMicrophone: Bool
+    public var releaseMicrophoneWhileIdle: Bool
 
     public var dictationStyle: DictationStyle {
         get { output.defaultStyle }
@@ -83,7 +89,13 @@ public struct AppSettings: Sendable, Codable, Equatable {
         meetingAudioRetentionDays: Int = 0,
         showCalendarReminders: Bool = true,
         screenVocabulary: Bool = true,
-        learnFromCorrections: Bool = true
+        learnFromCorrections: Bool = true,
+        soundEffects: Bool = true,
+        soundTheme: DictationSoundSet = .classic,
+        microphoneUID: String? = nil,
+        microphoneName: String? = nil,
+        avoidBluetoothMicrophone: Bool = true,
+        releaseMicrophoneWhileIdle: Bool = false
     ) {
         self.hotkey = hotkey
         self.appleIntelligenceCleanup = appleIntelligenceCleanup
@@ -109,6 +121,12 @@ public struct AppSettings: Sendable, Codable, Equatable {
         self.autoExportFolderPath = autoExportFolderPath
         self.meetingAudioRetentionDays = max(0, meetingAudioRetentionDays)
         self.showCalendarReminders = showCalendarReminders
+        self.soundEffects = soundEffects
+        self.soundTheme = soundTheme
+        self.microphoneUID = microphoneUID
+        self.microphoneName = microphoneName
+        self.avoidBluetoothMicrophone = avoidBluetoothMicrophone
+        self.releaseMicrophoneWhileIdle = releaseMicrophoneWhileIdle
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -120,6 +138,8 @@ public struct AppSettings: Sendable, Codable, Equatable {
         case accessibilityEnhancedMode, copyShortcut
         case liveRollingTranscription, autoExportMarkdown, autoExportFolderPath
         case meetingAudioRetentionDays, showCalendarReminders
+        case soundEffects, soundTheme, microphoneUID, microphoneName
+        case avoidBluetoothMicrophone, releaseMicrophoneWhileIdle
     }
 
     public func encode(to encoder: any Encoder) throws {
@@ -144,6 +164,12 @@ public struct AppSettings: Sendable, Codable, Equatable {
         try c.encodeIfPresent(autoExportFolderPath, forKey: .autoExportFolderPath)
         try c.encode(meetingAudioRetentionDays, forKey: .meetingAudioRetentionDays)
         try c.encode(showCalendarReminders, forKey: .showCalendarReminders)
+        try c.encode(soundEffects, forKey: .soundEffects)
+        try c.encode(soundTheme, forKey: .soundTheme)
+        try c.encodeIfPresent(microphoneUID, forKey: .microphoneUID)
+        try c.encodeIfPresent(microphoneName, forKey: .microphoneName)
+        try c.encode(avoidBluetoothMicrophone, forKey: .avoidBluetoothMicrophone)
+        try c.encode(releaseMicrophoneWhileIdle, forKey: .releaseMicrophoneWhileIdle)
     }
 
     /// Tolerant decoding: a key missing from an older settings file takes its default, so adding
@@ -187,6 +213,12 @@ public struct AppSettings: Sendable, Codable, Equatable {
         autoExportFolderPath = (try? c.decodeIfPresent(String.self, forKey: .autoExportFolderPath)) ?? nil
         meetingAudioRetentionDays = max(0, (try? c.decodeIfPresent(Int.self, forKey: .meetingAudioRetentionDays)) ?? 0)
         showCalendarReminders = (try? c.decodeIfPresent(Bool.self, forKey: .showCalendarReminders)) ?? d.showCalendarReminders
+        soundEffects = (try? c.decodeIfPresent(Bool.self, forKey: .soundEffects)) ?? d.soundEffects
+        soundTheme = (try? c.decodeIfPresent(DictationSoundSet.self, forKey: .soundTheme)) ?? d.soundTheme
+        microphoneUID = try? c.decodeIfPresent(String.self, forKey: .microphoneUID)
+        microphoneName = try? c.decodeIfPresent(String.self, forKey: .microphoneName)
+        avoidBluetoothMicrophone = (try? c.decodeIfPresent(Bool.self, forKey: .avoidBluetoothMicrophone)) ?? d.avoidBluetoothMicrophone
+        releaseMicrophoneWhileIdle = (try? c.decodeIfPresent(Bool.self, forKey: .releaseMicrophoneWhileIdle)) ?? d.releaseMicrophoneWhileIdle
     }
 }
 
