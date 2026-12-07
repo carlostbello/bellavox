@@ -299,6 +299,7 @@ public enum SpokenNumbers {
             return currencies[unit]
         }
         if let symbol {
+            if !text.contains("."), UInt128(text.replacingOccurrences(of: ",", with: "")) == nil { return nil }
             var end = index + 1
             var amount = text
             // "twenty dollars and fifty cents" -> "$20.50"
@@ -382,6 +383,11 @@ public enum SpokenNumbers {
             let calendarTail = ["was", "is", "will", "and", "to", "through"].contains(next)
             let standalone = i == 0 && next.isEmpty
             return (standalone || (yearContext && (next.isEmpty || calendarTail)) ? year : nil, end)
+        }
+        // Keep a repeated single-digit prefix before a bare "hundred" intact.
+        if i + 2 < p.count, p[i + 1].key == p[i].key, p[i + 2].key == "hundred",
+           case .unit? = cardinals[p[i].key], i + 3 == p.count || !p[i + 3].isWord {
+            return (nil, i + 3)
         }
         if let (digits, end) = parseDigitRun(p, at: i) {
             let knownIdentifier = ["call", "phone", "dial", "code", "pin", "extension", "number"].contains(previous)
