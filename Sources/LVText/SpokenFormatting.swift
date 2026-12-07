@@ -10,7 +10,9 @@ import Foundation
 /// ends a sentence or line is capitalized.
 public enum SpokenFormatting {
     public static func apply(_ text: String) -> String {
-        TextPieces.render(TextPieces.tidy(apply(TextPieces.tokenize(text))))
+        let input = TextPieces.tokenize(text)
+        let formatted = apply(input)
+        return formatted == input ? text : TextPieces.render(TextPieces.tidy(formatted))
     }
 
     // MARK: - Commands
@@ -109,7 +111,6 @@ public enum SpokenFormatting {
             Command("open quote", .pieces([.opening("\"")], endsSentence: false)),
             Command("close quote", closing("\"")),
             Command("end quote", closing("\"")),
-            Command("unquote", closing("\"")),
 
             Command("em dash", .pieces([.joining("—")], endsSentence: false)),
             Command("dash", .pieces([.spaced("-")], endsSentence: false), blockedAfter: ["dot", "cam", "dash"], blockedBefore: ["board", "cam"]),
@@ -150,7 +151,25 @@ public enum SpokenFormatting {
         var capitalizeNext = false
         var decapitalizeNext = false
         var i = 0
+        var pairedClose: (start: Int, end: Int)?
         while i < input.count {
+            if let close = pairedClose, i == close.start {
+                if out.last?.isComma == true { out.removeLast() }
+                let hasTerminal = out.last?.isTerminal == true
+                out.append(.closing("\""))
+                i = close.end
+                if hasTerminal, i < input.count, input[i].isTerminal { i += 1 }
+                pairedClose = nil
+                continue
+            }
+            if pairedClose == nil, input[i].isWord, input[i].key == "quote",
+               let close = pairedQuoteClose(input, after: i) {
+                out.append(.opening("\""))
+                pairedClose = close
+                i += 1
+                while i < close.start, [",", ".", ":"].contains(input[i].text) { i += 1 }
+                continue
+            }
             guard input[i].isWord, let (command, end) = match(input, at: i, out: out) else {
                 var piece = input[i]
                 if piece.isWord {
@@ -174,6 +193,11 @@ public enum SpokenFormatting {
 
             switch command.output {
             case .pieces(let pieces, let endsSentence):
+                if pieces == [.opening("\"")] {
+                    while next < input.count, [",", ".", ":"].contains(input[next].text) { next += 1 }
+                } else if pieces == [.closing("\"")], out.last?.isComma == true {
+                    out.removeLast()
+                }
                 if command.replacesLeftPunctuation {
                     while let last = out.last, isReplaceableMark(last) { out.removeLast() }
                 }
@@ -205,9 +229,38 @@ public enum SpokenFormatting {
         let previousWord: String? = out.last.flatMap { $0.isWord ? $0.key : nil }
         for command in commands {
             guard let end = TextPieces.matchWords(input, at: index, keys: command.words) else { continue }
-            if let prev = previousWord, determiners.contains(prev) || command.blockedAfter.contains(prev) { continue }
+            if let prev = previousWord, command.blockedAfter.contains(prev) { continue }
+            if let prev = previousWord, determiners.contains(prev), command.words.last != "quote" { continue }
             if end < input.count, input[end].isWord, command.blockedBefore.contains(input[end].key) { continue }
             return (command, end)
+        }
+        return nil
+    }
+
+    /// A standalone "quote" must close within twelve words on the same line.
+    private static func pairedQuoteClose(_ input: [Piece], after opening: Int) -> (start: Int, end: Int)? {
+        var words = 0
+        var lastWord: String?
+        var terminal = false
+        for index in input.indices.dropFirst(opening + 1) {
+            let piece = input[index]
+            if piece.isNewline { return nil }
+            if piece.isWord {
+                let key = piece.key
+                if key == "unquote" { return words > 0 ? (index, index + 1) : nil }
+                if let end = TextPieces.matchWords(input, at: index, keys: ["end", "quote"]) {
+                    return words > 0 && lastWord != "the" ? (index, end) : nil
+                }
+                if terminal || key == "quote" || words == 12 { return nil }
+                words += 1
+                lastWord = key
+            } else if piece.isTerminal {
+                // A recognizer period directly after the opening command is discarded.
+                if terminal { return nil }
+                terminal = words > 0
+            } else if terminal {
+                return nil
+            }
         }
         return nil
     }
