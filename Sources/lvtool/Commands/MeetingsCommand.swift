@@ -430,6 +430,7 @@ enum MeetingsCommand {
     static func segmentJSON(_ s: MeetingRecord.Segment) -> MCPValue {
         [
             "segment_id": .string(s.id),
+            "segment_ids": .array(s.segmentIDs.map(MCPValue.string)),
             "start_seconds": .double(rounded(s.start)),
             "end_seconds": .double(rounded(s.end)),
             "timestamp": .string(MCPServer.timestamp(s.start)),

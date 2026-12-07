@@ -7,6 +7,7 @@ enum DocumentFixtures {
     static let mic0 = SpeakerKey(source: .microphone, slot: 0)
     static let mic1 = SpeakerKey(source: .microphone, slot: 1)
     static let sys0 = SpeakerKey(source: .systemAudio, slot: 0)
+    static let sys1 = SpeakerKey(source: .systemAudio, slot: 1)
 
     static func segment(_ id: String, _ source: CaptureSourceID, _ attribution: Attribution, _ start: Double, _ end: Double, _ text: String) -> TranscriptSegment {
         TranscriptSegment(id: id, source: source, attribution: attribution, start: start, end: end, text: text, words: [])
@@ -16,7 +17,7 @@ enum DocumentFixtures {
         segment("microphone-0", .microphone, .speaker(mic0), 0, 1.5, "Good morning."),
         segment("systemAudio-2000", .systemAudio, .speaker(sys0), 2, 3.25, "Morning, can you hear me?"),
         segment("microphone-4000", .microphone, .speaker(mic1), 4, 5, "Yes we can."),
-        segment("systemAudio-6000", .systemAudio, .overlap([sys0, mic0]), 6, 6.5, "Great"),
+        segment("systemAudio-6000", .systemAudio, .speaker(sys1), 6, 6.5, "Great"),
         segment("microphone-7000", .microphone, .unknown(.microphone), 7, 7.5, "Hmm."),
     ]
 
@@ -32,35 +33,36 @@ enum DocumentFixtures {
 @Suite struct MeetingDocumentModelTests {
     @Test func defaultLabelsNumberedByFirstAppearanceWithBadges() {
         let rows = DocumentFixtures.model().rows
-        #expect(rows.map(\.speakerLabel) == ["Speaker 1", "Speaker 2", "Speaker 3", "Overlap: Speaker 2 & Speaker 1", "Unknown speaker"])
+        #expect(rows.map(\.speakerLabel) == ["You", "Speaker 1", "You", "Speaker 2", "You"])
         #expect(rows.map(\.sourceBadge) == ["Mic", "System", "Mic", "System", "Mic"])
-        #expect(rows[3].isOverlap && rows[4].isUnknown)
-        #expect(rows[3].speaker == nil)
+        #expect(!rows[0].isOverlap && rows[4].speaker == nil)
+        #expect(DocumentFixtures.model().speakers.map(\.key) == [DocumentFixtures.sys0, DocumentFixtures.sys1])
     }
 
     @Test func renameMergeReassignAndEditOverlay() {
         var model = DocumentFixtures.model()
-        model.apply(.renameSpeaker(DocumentFixtures.mic0, name: "  Alice "))
-        model.apply(.mergeSpeaker(DocumentFixtures.mic1, into: DocumentFixtures.mic0))
-        model.apply(.reassignSegment(segmentID: "systemAudio-2000", to: DocumentFixtures.mic0))
+        model.apply(.renameSpeaker(DocumentFixtures.sys0, name: "  Alice "))
+        model.apply(.mergeSpeaker(DocumentFixtures.sys1, into: DocumentFixtures.sys0))
+        model.apply(.reassignSegment(segmentID: "systemAudio-2000", to: DocumentFixtures.sys1))
+        model.apply(.reassignSegment(segmentID: "microphone-0", to: DocumentFixtures.sys1))
         model.apply(.editText(segmentID: "microphone-0", text: "Good morning, everyone."))
 
         let rows = model.rows
-        #expect(rows[0].speakerLabel == "Alice")
+        #expect(rows[0].speakerLabel == "You")
         #expect(rows[0].text == "Good morning, everyone.")
         #expect(rows[0].isTextEdited)
         #expect(rows[0].modelText == "Good morning.")
         #expect(rows[1].speakerLabel == "Alice")
         #expect(rows[1].isReassigned)
-        #expect(rows[2].speakerLabel == "Alice")
-        #expect(rows[2].speaker == DocumentFixtures.mic0)
-        #expect(model.edits.speakerNames[DocumentFixtures.mic0] == "Alice")
-        #expect(model.edits.speakerMerges[DocumentFixtures.mic1] == DocumentFixtures.mic0)
+        #expect(rows[3].speakerLabel == "Alice")
+        #expect(rows[3].speaker == DocumentFixtures.sys0)
+        #expect(model.edits.speakerNames[DocumentFixtures.sys0] == "Alice")
+        #expect(model.edits.speakerMerges[DocumentFixtures.sys1] == DocumentFixtures.sys0)
 
         let speakers = model.speakers
-        #expect(speakers.map(\.key) == [DocumentFixtures.mic0, DocumentFixtures.sys0])
-        #expect(speakers.first?.mergedFrom == [DocumentFixtures.mic1])
-        #expect(speakers.first?.segmentCount == 3)
+        #expect(speakers.map(\.key) == [DocumentFixtures.sys0])
+        #expect(speakers.first?.mergedFrom == [DocumentFixtures.sys1])
+        #expect(speakers.first?.segmentCount == 2)
     }
 
     @Test func revertingEditsRemovesOverrides() {
@@ -69,25 +71,25 @@ enum DocumentFixtures {
         model.apply(.editText(segmentID: "microphone-0", text: "Good morning."))
         #expect(model.edits.textOverrides.isEmpty)
 
-        model.apply(.reassignSegment(segmentID: "microphone-4000", to: DocumentFixtures.mic0))
-        model.apply(.reassignSegment(segmentID: "microphone-4000", to: DocumentFixtures.mic1))
+        model.apply(.reassignSegment(segmentID: "systemAudio-2000", to: DocumentFixtures.sys1))
+        model.apply(.reassignSegment(segmentID: "systemAudio-2000", to: DocumentFixtures.sys0))
         #expect(model.edits.segmentSpeaker.isEmpty)
 
         model.apply(.renameSpeaker(DocumentFixtures.sys0, name: "Bob"))
         model.apply(.renameSpeaker(DocumentFixtures.sys0, name: "   "))
         #expect(model.edits.speakerNames.isEmpty)
 
-        model.apply(.mergeSpeaker(DocumentFixtures.mic1, into: DocumentFixtures.mic0))
-        model.apply(.unmergeSpeaker(DocumentFixtures.mic1))
-        #expect(model.rows[2].speakerLabel == "Speaker 3")
+        model.apply(.mergeSpeaker(DocumentFixtures.sys1, into: DocumentFixtures.sys0))
+        model.apply(.unmergeSpeaker(DocumentFixtures.sys1))
+        #expect(model.rows[3].speakerLabel == "Speaker 2")
     }
 
     @Test func mergeCyclesAreHarmless() {
         var model = DocumentFixtures.model()
-        model.apply(.mergeSpeaker(DocumentFixtures.mic1, into: DocumentFixtures.mic0))
-        model.apply(.mergeSpeaker(DocumentFixtures.mic0, into: DocumentFixtures.mic1)) // canonical(mic1) == mic0: no-op
+        model.apply(.mergeSpeaker(DocumentFixtures.sys1, into: DocumentFixtures.sys0))
+        model.apply(.mergeSpeaker(DocumentFixtures.sys0, into: DocumentFixtures.sys1))
         #expect(model.edits.speakerMerges.count == 1)
-        #expect(model.canonical(DocumentFixtures.mic1) == DocumentFixtures.mic0)
+        #expect(model.canonical(DocumentFixtures.sys1) == DocumentFixtures.sys0)
     }
 
     @Test func unknownSegmentEditsAreIgnoredAndOrphansCounted() {
@@ -145,7 +147,6 @@ enum DocumentFixtures {
 @Suite struct TranscriptExporterTests {
     func editedModel() -> MeetingDocumentModel {
         var model = DocumentFixtures.model()
-        model.apply(.renameSpeaker(DocumentFixtures.mic0, name: "Alice"))
         model.apply(.editText(segmentID: "microphone-0", text: "Good morning, all."))
         return model
     }
@@ -153,14 +154,14 @@ enum DocumentFixtures {
     @Test func markdownAppliesEdits() {
         let md = TranscriptExporter.markdown(editedModel())
         #expect(md.hasPrefix("# Weekly sync\n"))
-        #expect(md.contains("**Alice** · Mic · 00:00:00\n\nGood morning, all."))
-        #expect(md.contains("**Speaker 2** · System · 00:00:02"))
+        #expect(md.contains("**You** · Mic · 00:00:00\n\nGood morning, all."))
+        #expect(md.contains("**Speaker 1** · System · 00:00:02"))
         #expect(md.contains("used every speaker slot"))
     }
 
     @Test func srtFormat() {
         let srt = TranscriptExporter.srt(editedModel())
-        #expect(srt.hasPrefix("1\n00:00:00,000 --> 00:00:01,500\nAlice: Good morning, all.\n\n2\n00:00:02,000 --> 00:00:03,250\nSpeaker 2: Morning, can you hear me?\n\n"))
+        #expect(srt.hasPrefix("1\n00:00:00,000 --> 00:00:01,500\nYou: Good morning, all.\n\n2\n00:00:02,000 --> 00:00:03,250\nSpeaker 1: Morning, can you hear me?\n\n"))
     }
 
     @Test func jsonRoundTrips() throws {
@@ -172,9 +173,9 @@ enum DocumentFixtures {
         #expect(doc.title == "Weekly sync")
         #expect(doc.segments.count == 5)
         #expect(doc.segments[0].text == "Good morning, all.")
-        #expect(doc.segments[0].speakerLabel == "Alice")
+        #expect(doc.segments[0].speakerLabel == "You")
         #expect(doc.segments[0].edited)
-        #expect(doc.segments[0].speaker == "microphone#0")
+        #expect(doc.segments[0].speaker == nil)
         #expect(doc.saturatedSources == ["systemAudio"])
         #expect(doc.asrModel == "parakeet@r1")
     }

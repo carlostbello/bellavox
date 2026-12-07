@@ -138,14 +138,24 @@ public struct MeetingTranscriptLine: Sendable, Equatable {
     public var start: Double
     public var end: Double
     public var text: String
-    public init(start: Double, end: Double, text: String) {
+    public var speakerLabel: String?
+    public var source: CaptureSourceID?
+    public var speaker: SpeakerKey?
+    public init(start: Double, end: Double, text: String, speakerLabel: String? = nil,
+                source: CaptureSourceID? = nil, speaker: SpeakerKey? = nil) {
         self.start = start
         self.end = end
         self.text = text
+        self.speakerLabel = speakerLabel
+        self.source = source
+        self.speaker = speaker
     }
 
     public init(_ segment: TranscriptSegment) {
-        self.init(start: segment.start, end: segment.end, text: segment.text)
+        let speaker: SpeakerKey?
+        if segment.source == .systemAudio, case .speaker(let key) = segment.attribution { speaker = key } else { speaker = nil }
+        self.init(start: segment.start, end: segment.end, text: segment.text,
+                  speakerLabel: segment.source == .microphone ? "You" : "Them", source: segment.source, speaker: speaker)
     }
 }
 
@@ -204,6 +214,82 @@ public enum MeetingExcerpt {
             keep -= 1
         }
         return String(capped[0].prefix(maxCharacters))
+    }
+
+    /// Hex src/meeting/notes.rs. Give each passage timestamps and speaker labels, and sample
+    /// the opening, middle and ending by size. Wrap long turns so their text can be sampled too.
+    public static func notes(_ turns: [MeetingTranscriptLine], maxCharacters: Int) -> String {
+        guard maxCharacters > 0 else { return "" }
+        var lines: [String] = []
+        for turn in turns {
+            let seconds = turn.start.isFinite ? Int(max(0, turn.start).rounded(.down)) : 0
+            let speaker = turn.speakerLabel.map { "\($0): " } ?? ""
+            let time = String(format: "%02d:%02d", seconds / 60, seconds % 60)
+            let prefix = "[\(time)] " + speaker
+            var line = prefix
+            for word in turn.text.split(whereSeparator: \.isWhitespace) {
+                if line != prefix && line.utf8.count + 1 + word.utf8.count > 600 {
+                    lines.append(line)
+                    line = prefix
+                }
+                if line != prefix { line += " " }
+                line += word
+            }
+            if line != prefix { lines.append(line) }
+        }
+        let length = max(0, lines.reduce(0) { $0 + $1.utf8.count + 1 } - 1)
+        if length <= maxCharacters { return lines.joined(separator: "\n") }
+
+        let marker = "[…]"
+        let gap = marker.utf8.count + 2
+        let windows = min(6, max(1, maxCharacters / 2_000))
+        let usable = max(0, maxCharacters - (windows + 1) * gap)
+        func takeForward(from start: Int, to end: Int, budget: Int) -> Int {
+            var stop = start
+            var used = 0
+            while stop < end && used + lines[stop].utf8.count < budget {
+                used += lines[stop].utf8.count + 1
+                stop += 1
+            }
+            return stop
+        }
+
+        let headEnd = takeForward(from: 0, to: lines.count, budget: usable * 3 / 10)
+        var tailStart = lines.count
+        var used = 0
+        while tailStart > headEnd && used + lines[tailStart - 1].utf8.count < usable / 5 {
+            tailStart -= 1
+            used += lines[tailStart].utf8.count + 1
+        }
+        var ranges = [0..<headEnd]
+        let middle = tailStart - headEnd
+        let windowBudget = (usable - usable * 3 / 10 - usable / 5) / windows
+        for index in 0..<windows {
+            let center = headEnd + (2 * index + 1) * middle / (2 * windows)
+            let start = max(center, ranges.last?.upperBound ?? 0)
+            let end = takeForward(from: start, to: tailStart, budget: windowBudget)
+            if end > start { ranges.append(start..<end) }
+        }
+        ranges.append(tailStart..<lines.count)
+
+        var parts: [String] = []
+        var previousEnd = 0
+        for range in ranges where !range.isEmpty {
+            if range.lowerBound > previousEnd { parts.append(marker) }
+            parts.append(lines[range].joined(separator: "\n"))
+            previousEnd = range.upperBound
+        }
+        if parts.isEmpty {
+            let bytes = lines.joined(separator: "\n").utf8
+            let includeMarker = maxCharacters > marker.utf8.count
+            var prefix = bytes.prefix(includeMarker ? maxCharacters - marker.utf8.count - 1 : maxCharacters)
+            while String(bytes: prefix, encoding: .utf8) == nil { prefix = prefix.dropLast() }
+            let opening = String(decoding: prefix, as: UTF8.self)
+            if !includeMarker { return opening }
+            parts.append(opening)
+        }
+        if previousEnd < lines.count { parts.append(marker) }
+        return parts.joined(separator: "\n")
     }
 
     /// Head and tail of `text` joined by an ellipsis when it exceeds `maxCharacters`.

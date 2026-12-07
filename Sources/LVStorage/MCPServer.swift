@@ -526,6 +526,7 @@ public struct MCPServer: Sendable {
     static func segmentJSON(_ s: MeetingRecord.Segment) -> MCPValue {
         [
             "segment_id": .string(s.id),
+            "segment_ids": .array(s.segmentIDs.map(MCPValue.string)),
             "start_seconds": .double(rounded(s.start)),
             "end_seconds": .double(rounded(s.end)),
             "timestamp": .string(timestamp(s.start)),
@@ -621,7 +622,7 @@ public struct MCPServer: Sendable {
         if m.segments.isEmpty {
             lines.append("_No transcript yet._")
         } else {
-            for s in m.segments.sorted(by: { $0.start < $1.start }) {
+            for s in MeetingRecord.Segment.turns(m.segments.sorted(by: { $0.start < $1.start })) {
                 lines.append("**[\(timestamp(s.start))] \(s.speaker):** \(s.text)")
                 lines.append("")
             }
@@ -919,7 +920,8 @@ extension MCPServer {
             if a.segment.start != b.segment.start { return a.segment.start < b.segment.start }
             return a.index < b.index
         }.map(\.segment)
-        return TranscriptSlice(segments: display, totalMatching: matching.count, hasMore: page.count < matching.count,
+        // Hex src/meeting/query.rs coalesces the selected page. The cursor keeps its original sentence position.
+        return TranscriptSlice(segments: MeetingRecord.Segment.turns(display), totalMatching: matching.count, hasMore: page.count < matching.count,
                                nextCursor: next.encode(), cursorReset: resetReason != nil, cursorResetReason: resetReason,
                                appliedStartSeconds: appliedStart)
     }

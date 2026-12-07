@@ -1,5 +1,6 @@
 import Foundation
 import LVCore
+import LVMeetings
 
 // Stemmed, fuzzy, BM25-ranked search over meetings (titles, notes, chapters, transcript
 // segments) and dictation history. Behavioral port of Hex's `src/meeting/query.rs` (MIT,
@@ -23,13 +24,33 @@ public struct MeetingRecord: Sendable, Equatable {
         /// Capture source raw value (`microphone` / `systemAudio`).
         public let source: String
         public let text: String
-        public init(id: String, start: Double, end: Double, speaker: String, source: String, text: String) {
+        public let speakerKey: SpeakerKey?
+        public let segmentIDs: [String]
+        public init(id: String, start: Double, end: Double, speaker: String, source: String, text: String, speakerKey: SpeakerKey? = nil) {
+            self.init(id: id, start: start, end: end, speaker: speaker, source: source, text: text, speakerKey: speakerKey, segmentIDs: [id])
+        }
+
+        private init(id: String, start: Double, end: Double, speaker: String, source: String, text: String,
+                     speakerKey: SpeakerKey?, segmentIDs: [String]) {
             self.id = id
             self.start = start
             self.end = end
             self.speaker = speaker
             self.source = source
             self.text = text
+            self.speakerKey = speakerKey
+            self.segmentIDs = segmentIDs
+        }
+
+        static func turns(_ segments: [Self], maxWords: Int? = nil) -> [Self] {
+            let entries = segments.map {
+                TranscriptTurn(id: $0.id, source: $0.source, speaker: $0.speakerKey, speakerLabel: $0.speaker,
+                               start: $0.start, end: $0.end, text: $0.text)
+            }
+            return TranscriptTurnBuilder.build(entries, maxWords: maxWords).map {
+                Self(id: $0.id, start: $0.start, end: $0.end, speaker: $0.speakerLabel, source: $0.source,
+                     text: $0.text, speakerKey: $0.speaker, segmentIDs: $0.segmentIDs)
+            }
         }
     }
 
@@ -101,6 +122,7 @@ public struct MeetingRecord: Sendable, Equatable {
         }
         for segment in segments {
             mix(segment.id)
+            if let speakerKey = segment.speakerKey { mix(speakerKey.description) }
             mix(String(Int64((segment.start * 1000).rounded())))
             mix(String(Int64((segment.end * 1000).rounded())))
             mix(segment.speaker)
@@ -332,7 +354,9 @@ public struct TranscriptSearchIndex: Sendable {
                 let text = [c.title, c.summary].compactMap { $0 }.joined(separator: "\n")
                 docs.append(SearchDocument(kind: .chapter, meetingID: m.id, meetingTitle: m.title, date: m.createdAt, start: c.startSeconds, end: c.endSeconds, text: text))
             }
-            for s in m.segments {
+            // Hex src/meeting/query.rs uses up to 60 words from adjacent sentences per search passage.
+            let sorted = m.segments.enumerated().sorted { ($0.element.start, $0.offset) < ($1.element.start, $1.offset) }.map(\.element)
+            for s in MeetingRecord.Segment.turns(sorted, maxWords: 60) {
                 docs.append(SearchDocument(kind: .segment, meetingID: m.id, meetingTitle: m.title, segmentID: s.id, date: m.createdAt,
                                            start: s.start, end: s.end, speaker: s.speaker, text: s.text))
             }

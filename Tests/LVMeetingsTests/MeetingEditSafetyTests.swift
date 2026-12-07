@@ -9,7 +9,7 @@ import Testing
         model.apply(.deleteSegment(segmentID: "systemAudio-2000"))
         model.apply(.editText(segmentID: "microphone-0", text: "Good morning, all."))
         let lines = model.visibleTranscriptLines
-        #expect(lines.map(\.text) == ["Good morning, all.", "Yes we can.", "Great", "Hmm."])
+        #expect(lines.map(\.text) == ["Good morning, all. Yes we can.", "Great", "Hmm."])
         #expect(!lines.contains { $0.text.contains("hear me") })
         #expect(lines.map(\.start) == lines.map(\.start).sorted())
     }
@@ -31,8 +31,8 @@ import Testing
         #expect(model.unsavedTextDrafts(drafts) == ["microphone-4000": "Yes, we can!"])
 
         model.apply(.renameSpeaker(DocumentFixtures.sys0, name: "Bob"))
-        let names = [DocumentFixtures.sys0: "Bob", DocumentFixtures.mic0: "Alice"]
-        #expect(model.unsavedNameDrafts(names) == [DocumentFixtures.mic0: "Alice"])
+        let names = [DocumentFixtures.sys0: "Bob", DocumentFixtures.sys1: "Alice"]
+        #expect(model.unsavedNameDrafts(names) == [DocumentFixtures.sys1: "Alice"])
     }
 
     @Test func onlyTextChangingOperationsInvalidateNotes() {
