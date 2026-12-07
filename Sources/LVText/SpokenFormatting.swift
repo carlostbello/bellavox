@@ -20,7 +20,7 @@ public enum SpokenFormatting {
     enum Output: Equatable {
         /// Pieces to emit. `endsSentence` capitalizes the next word.
         case pieces([Piece], endsSentence: Bool)
-        case lineBreaks(Int)
+        case lineBreaks(Int, preservesCase: Bool = false)
         case bullet
     }
 
@@ -208,9 +208,13 @@ public enum SpokenFormatting {
                     // The recognizer may have capitalized a word after a mark it guessed.
                     decapitalizeNext = !capitalizeNext
                 }
-            case .lineBreaks(let count):
+            case .lineBreaks(let count, let preservesCase):
+                let followsBreak = out.last?.isNewline == true
+                let followsClause = out.last.map { [",", ";"].contains($0.text) } == true
+                while let last = out.last, [",", ";"].contains(last.text) { out.removeLast() }
                 for _ in 0..<count { out.append(.newline) }
-                capitalizeNext = true
+                capitalizeNext = !preservesCase && !followsBreak && !followsClause
+                decapitalizeNext = false
             case .bullet:
                 // A bullet inside a sentence ends the line; the previous item keeps its text.
                 while let last = out.last, last.isComma { out.removeLast() }
@@ -229,7 +233,13 @@ public enum SpokenFormatting {
         for command in commands {
             guard let end = TextPieces.matchWords(input, at: index, keys: command.words) else { continue }
             if let prev = previousWord, command.blockedAfter.contains(prev) { continue }
-            if let prev = previousWord, determiners.contains(prev), command.words.last != "quote" { continue }
+            if let prev = previousWord, determiners.contains(prev) {
+                if case .lineBreaks = command.output, command.words.count > 1 {
+                    // Multiword break commands use their own follower checks.
+                } else if command.words.last != "quote" {
+                    continue
+                }
+            }
             if end < input.count, input[end].isWord, command.blockedBefore.contains(input[end].key) { continue }
             return (command, end)
         }
