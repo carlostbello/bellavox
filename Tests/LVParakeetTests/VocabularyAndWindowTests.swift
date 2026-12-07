@@ -212,6 +212,7 @@ import Testing
     @Test(arguments: [
         (["Check", "their"], ["Files", "over", "there"], "Check their files over there"),
         (["Ask", "someone"], ["Else", "about", "it"], "Ask someone else about it"),
+        (["Ask"], ["Some", "one", "else", "about", "it"], "Ask some one else about it"),
         (["We", "finish", "today."], ["Then", "we", "can", "go"], "We finish today. Then we can go"),
         (["We", "should", "do."], ["Onboarding", "audits"], "We should do onboarding audits"),
         (["This", "is", "very"], ["Very", "good"], "This is very very good"),
@@ -224,6 +225,14 @@ import Testing
             SeamWindow(ownStart: 10, ownEnd: 20, words: right, overlapsPrevious: false),
         ]
         #expect(ParakeetEngine.joinWords(windows).map(\.text).joined(separator: " ") == example.2)
+    }
+
+    @Test func joinKeepsProperNounsActiveTermsAndCapitalizedPronouns() {
+        let left = SeamWindow(ownStart: 0, ownEnd: 10, words: [word("Discuss", 2, 3)], overlapsPrevious: false)
+        for first in ["Friday", "GitHub", "Onboarding", "I’m"] {
+            let right = SeamWindow(ownStart: 10, ownEnd: 20, words: [word(first, 11, 12)], overlapsPrevious: false)
+            #expect(ParakeetEngine.joinWords([left, right], terms: ["Onboarding"]).map(\.text) == ["Discuss", first])
+        }
     }
 
     @Test func mergedOutputIsSortedByStart() {

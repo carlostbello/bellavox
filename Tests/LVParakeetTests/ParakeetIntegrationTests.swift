@@ -131,6 +131,51 @@ func wordErrorRate(reference: String, hypothesis: String) -> Double {
         #expect(result.words.allSatisfy { $0.start <= $0.end && $0.end <= duration + 0.08 })
     }
 
+    @Test(.enabled(if: IntegrationEnvironment.hasModelsAndFixtures), arguments: [
+        (seconds: 1.5, start: 0.30, reference: "He hoped there would be stew"),
+        (seconds: 3.0, start: 0.0, reference: "Stuff it into you his belly counselled him"),
+    ])
+    func shortFixtureMatchesTheSameSpeechWithRecordedRoomTone(
+        clip: (seconds: Double, start: Double, reference: String)
+    ) throws {
+        let engine = try IntegrationEnvironment.loadedEngine()
+        let fixture = try WAVReader.read(IntegrationEnvironment.fixture("librispeech-1089-134686-0000.wav"))
+        let sampleRate = CanonicalAudio.sampleRate
+        let start = Int(clip.start * sampleRate)
+        let count = Int(clip.seconds * sampleRate)
+        // The 3 s clip is the complete next utterance (0001), which starts
+        // immediately after 0000 in the provisioned concatenation.
+        let speech: [Float]
+        if clip.seconds == 3.0 {
+            let concatenated = try WAVReader.read(IntegrationEnvironment.fixture("long-70s.wav"))
+            let next = fixture.count + start
+            speech = Array(concatenated[next..<(next + count)])
+        } else {
+            speech = Array(fixture[start..<(start + count)])
+        }
+        // Use recorded silence before the narrator starts, not generated zeroes.
+        // The preprocessor sees 15 s of real input only in the comparison condition.
+        let roomTone = Array(fixture.prefix(Int(0.25 * sampleRate)))
+        let hasRecordedRoomTone = roomTone.contains { $0 != 0 }
+        try #require(hasRecordedRoomTone)
+        var padded = speech
+        let modelWindow = Int(15 * sampleRate)
+        while padded.count < modelWindow {
+            padded.append(contentsOf: roomTone.prefix(modelWindow - padded.count))
+        }
+
+        func decode(_ samples: [Float]) throws -> String {
+            try engine.transcribe(AudioSpan(samples: samples, start: HostTime(nanos: 0)), options: ASROptions()) { false }.text
+        }
+        let shortText = try decode(speech)
+        let paddedText = try decode(padded)
+        let shortWER = wordErrorRate(reference: clip.reference, hypothesis: shortText)
+        let paddedWER = wordErrorRate(reference: clip.reference, hypothesis: paddedText)
+        print("Parakeet padding, \(clip.seconds)s: short=\(shortText.debugDescription) WER=\(shortWER), room tone=\(paddedText.debugDescription) WER=\(paddedWER)")
+        #expect(shortWER == 0)
+        #expect(paddedWER == 0)
+    }
+
     @Test(.enabled(if: IntegrationEnvironment.hasModelsAndFixtures))
     func longFixtureHasMonotonicTimestamps() throws {
         let url = try IntegrationEnvironment.fixture("long-70s.wav")
