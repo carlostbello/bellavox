@@ -9,7 +9,8 @@
 #                     the designated requirement every build and silently drop TCC grants.
 #   --skip-build      reuse the existing build products.
 #
-# Environment: LV_VERSION (default 0.1.0), LV_BUILD (default: git commit count).
+# Environment: LV_SIGNING_IDENTITY (optional keychain identity),
+# LV_VERSION (default 0.1.0), LV_BUILD (default: git commit count).
 #
 # Output bundle (exactly): Contents/{Info.plist, MacOS/{BellaVox, lvtool},
 #   Resources/{ModelManifest.json, ThirdPartyNotices.md, AppIcon.icns, Artwork/}, _CodeSignature/}.
@@ -47,8 +48,10 @@ if [ -z "$IDENTITY" ]; then
     if [ "$ADHOC" -eq 1 ]; then
         IDENTITY="-"
         echo "warning: ad-hoc signing; TCC grants will not survive a rebuild" >&2
+    elif [ -n "${LV_SIGNING_IDENTITY:-}" ]; then
+        IDENTITY="$LV_SIGNING_IDENTITY"
     else
-        echo "error: no signing identity given. Pass an identity (e.g. \"Local Voice Verification\") or --adhoc." >&2
+        echo "error: pass a signing identity, set LV_SIGNING_IDENTITY, or pass --adhoc." >&2
         exit 64
     fi
 fi
