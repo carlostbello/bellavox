@@ -150,6 +150,7 @@ public enum SpokenFormatting {
         var capitalizeNext = false
         var decapitalizeNext = false
         var i = 0
+        var previousCommandEnd: Int?
         var pairedClose: (start: Int, end: Int)?
         while i < input.count {
             if let close = pairedClose, i == close.start {
@@ -197,10 +198,19 @@ public enum SpokenFormatting {
                 } else if pieces == [.closing("\"")], out.last?.isComma == true {
                     out.removeLast()
                 }
-                if command.replacesLeftPunctuation {
-                    while let last = out.last, isReplaceableMark(last) { out.removeLast() }
+                if pieces == [.closing(",")], previousCommandEnd == i,
+                   let last = out.last, last.text.allSatisfy({ $0 == "," }) {
+                    out[out.count - 1].text += ","
+                } else {
+                    if command.replacesLeftPunctuation {
+                        while let last = out.last, isReplaceableMark(last) { out.removeLast() }
+                    }
+                    if pieces == [.joining("@")], !hasSpokenDomain(input, after: end) {
+                        out.append(.opening("@"))
+                    } else {
+                        out.append(contentsOf: pieces)
+                    }
                 }
-                out.append(contentsOf: pieces)
                 if endsSentence {
                     capitalizeNext = true
                     decapitalizeNext = false
@@ -222,6 +232,7 @@ public enum SpokenFormatting {
                 out.append(.bullet)
                 capitalizeNext = true
             }
+            previousCommandEnd = next
             i = next
         }
         return out
@@ -234,9 +245,15 @@ public enum SpokenFormatting {
             guard let end = TextPieces.matchWords(input, at: index, keys: command.words) else { continue }
             if let prev = previousWord, command.blockedAfter.contains(prev) { continue }
             if let prev = previousWord, determiners.contains(prev) {
-                if case .lineBreaks = command.output, command.words.count > 1 {
-                    // Multiword break commands use their own follower checks.
-                } else if command.words.last != "quote" {
+                switch command.output {
+                case .lineBreaks where command.words.count > 1:
+                    break
+                case .pieces(let pieces, _) where pieces == [.joining("_")] || command.words.last == "quote":
+                    break
+                case .pieces(let pieces, _) where pieces == [.closing(",")]
+                    && TextPieces.matchWords(input, at: end, keys: command.words) != nil:
+                    break
+                default:
                     continue
                 }
             }
@@ -244,6 +261,14 @@ public enum SpokenFormatting {
             return (command, end)
         }
         return nil
+    }
+
+    private static func hasSpokenDomain(_ input: [Piece], after index: Int) -> Bool {
+        guard index < input.count, input[index].isWord else { return false }
+        if input[index].text.contains(".") { return true }
+        return ["com", "org", "net"].contains { suffix in
+            TextPieces.matchWords(input, at: index + 1, keys: ["dot", suffix]) != nil
+        }
     }
 
     /// A standalone "quote" must close within twelve words on the same line.
