@@ -174,6 +174,7 @@ public struct EchoSegment: Sendable, Equatable, Hashable {
     }
 }
 
+/// Signal rules from Hex src/meeting/echo.rs.
 public enum EchoBleedClassifier {
     public struct Parameters: Sendable, Equatable {
         public var frameSeconds: Double = 0.020
@@ -181,8 +182,8 @@ public enum EchoBleedClassifier {
         /// Chunks closer than this to their expected continuation are laid out contiguously.
         public var reanchorToleranceSeconds: Double = 0.040
         /// Lag search range in frames; positive means the microphone lags the system track.
-        public var minLagFrames: Int = -15
-        public var maxLagFrames: Int = 30
+        public var minLagFrames: Int = -60
+        public var maxLagFrames: Int = 60
         /// Lag/coupling estimation window (60 s) and the spacing of window centres.
         public var blockFrames: Int = 3_000
         public var blockCenterSpacingFrames: Int = 500
@@ -196,8 +197,10 @@ public enum EchoBleedClassifier {
         public var contextSeconds: Double = 5
         /// Percentile of `mic_dB - sys_dB` on active system frames used as the bleed gain.
         public var bleedGainPercentile: Double = 0.35
+        public var minGainFrames: Int = 10
         /// Percentile of microphone frames used as the noise floor.
         public var noiseFloorPercentile: Double = 0.10
+        public var maxNoiseFloorDB: Float = -50
         /// Reverberation model: tail length in frames and decay per frame.
         public var reverbTailFrames: Int = 8
         public var reverbDecayDBPerFrame: Float = 1.5
@@ -281,8 +284,7 @@ public enum EchoBleedClassifier {
         return best
     }
 
-    /// Reverberant system envelope: each frame is the max of the recent frames, each decayed by
-    /// `decayDBPerFrame` per frame of age, over `tailFrames` frames.
+    /// Reverberant system envelope with a decayed tail and one frame of lookahead.
     public static func reverberantEnvelope(_ sys: [Float], tailFrames: Int, decayDBPerFrame: Float, floor: Float) -> [Float] {
         guard !sys.isEmpty else { return [] }
         let tail = max(0, tailFrames)
@@ -294,7 +296,8 @@ public enum EchoBleedClassifier {
                 value = max(value, sys[t - k] - Float(k) * decayDBPerFrame)
                 k += 1
             }
-            out[t] = max(floor, value)
+            let next = t + 1 < sys.count ? sys[t + 1] - decayDBPerFrame : floor
+            out[t] = max(floor, value, next)
         }
         return out
     }
@@ -388,37 +391,37 @@ public struct EchoBleedAnalysis: Sendable {
             lag = EchoBleedClassifier.estimateLag(microphone: mic, system: sys, window: ctxLower..<ctxUpper, parameters: p)
         }
 
-        // Noise floor: low percentile of non-floor microphone frames in the context.
-        let micContext = mic[ctxLower..<ctxUpper].filter { $0 > p.floorDB }
-        let noiseFloor = EchoBleedClassifier.percentile(micContext, p.noiseFloorPercentile) ?? p.floorDB
+        // Hex #3448 caps the floor so a persistently loud mic cannot mask local speech.
+        let noiseFloor = min(EchoBleedClassifier.percentile(Array(mic[ctxLower..<ctxUpper]), p.noiseFloorPercentile) ?? p.floorDB,
+                             p.maxNoiseFloorDB)
         let activeThreshold = noiseFloor + p.noiseMarginDB
-
-        // Bleed gain from active system frames in the context.
-        var differences: [Float] = []
-        differences.reserveCapacity(ctxUpper - ctxLower)
-        for t in ctxLower..<ctxUpper {
-            let s = t - lag.lagFrames
-            guard s >= 0, s < count, sys[s] > p.activeSystemDB else { continue }
-            differences.append(mic[t] - sys[s])
+        let activeFrames = (first..<last).count { mic[$0] >= activeThreshold }
+        func remote(_ frame: Int) -> Float {
+            let source = frame - lag.lagFrames
+            return source >= 0 && source < count ? systemEnvelope[source] : p.floorDB
         }
 
-        var activeFrames = 0
-        for t in first..<last where mic[t] > activeThreshold { activeFrames += 1 }
+        func spanGain(_ span: Range<Int>, minFrames: Int) -> Float? {
+            let loud = span.map { system[safe: $0 - lag.lagFrames] }.filter { $0 > p.activeSystemDB }
+            guard loud.count >= minFrames, let median = EchoBleedClassifier.percentile(loud, 0.5) else { return nil }
+            let differences = span.filter { system[safe: $0 - lag.lagFrames] >= median }.map { mic[$0] - remote($0) }
+            return EchoBleedClassifier.percentile(differences, p.bleedGainPercentile)
+        }
 
-        guard differences.count >= p.minActiveSystemFrames else {
+        // Use the quieter reference gain of the two sides. Prefer the sides to the sentence
+        // itself, so double-talk in that sentence does not inflate its own bleed estimate.
+        let gains = [spanGain(ctxLower..<first, minFrames: p.minGainFrames),
+                     spanGain(last..<ctxUpper, minFrames: p.minGainFrames)].compactMap { $0 }
+        guard let gain = gains.min() ?? spanGain(ctxLower..<ctxUpper, minFrames: 1) else {
             return decision(.localSpeech, .noSystemActivity, lag: lag, gain: p.floorDB, floor: noiseFloor, active: activeFrames, local: activeFrames)
         }
-        let gain = EchoBleedClassifier.percentile(differences, p.bleedGainPercentile) ?? p.floorDB
         guard lag.coupling >= p.minCoupling else {
             return decision(.localSpeech, .lowCoupling, lag: lag, gain: gain, floor: noiseFloor, active: activeFrames, local: activeFrames)
         }
 
         var localFrames = 0
-        for t in first..<last where mic[t] > activeThreshold {
-            let s = t - lag.lagFrames
-            let envelope = (s >= 0 && s < count) ? systemEnvelope[s] : p.floorDB
-            let predicted = envelope + gain
-            if mic[t] > predicted + p.localMarginDB { localFrames += 1 }
+        for t in first..<last where mic[t] >= activeThreshold {
+            if mic[t] > max(noiseFloor, remote(t) + gain) + p.localMarginDB { localFrames += 1 }
         }
 
         if localFrames >= p.minLocalFrames {
