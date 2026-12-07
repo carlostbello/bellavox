@@ -151,7 +151,7 @@ struct OnboardingView: View {
                 setupRow("Speech model", icon: "waveform", detail: "Transcribe offline with Parakeet.") {
                     if speechReady {
                         checkmark
-                    } else if model.loadingModels.contains(.asr) {
+                    } else if !model.modelStatesAreSimulated && model.loadingModels.contains(.asr) {
                         ProgressView().controlSize(.small).accessibilityLabel("Loading speech model")
                     }
                 }
@@ -193,7 +193,12 @@ struct OnboardingView: View {
         }) {
             VStack(alignment: .leading, spacing: 5) {
                 HStack {
-                    Text("\(AppModel.componentName(kind)) · \(state.label)").font(.callout)
+                    let name = AppModel.componentName(kind)
+                    if case .downloading(let progress) = state {
+                        Text("Downloading \(name) · \(progress.overallPercent)% overall").font(.callout)
+                    } else {
+                        Text("\(name) · \(state.label)").font(.callout)
+                    }
                     Spacer()
                     if model.modelPreparation.requested.contains(kind) || model.modelStatesAreSimulated {
                         Button("Cancel") { model.modelPreparation.cancel() }.controlSize(.small)
@@ -373,11 +378,11 @@ struct SpeechModelSettings: View {
                 Button("Download") { model.downloadModels([kind]) }.disabled(!model.canModifyModels)
             case .error:
                 Button("Retry") { model.downloadModels([kind]) }.disabled(!model.canModifyModels)
-            case .queued, .downloading:
+            case .downloading:
                 Button("Cancel") { model.modelPreparation.cancel() }
             case .verifying where model.modelPreparation.requested.contains(kind) || model.modelStatesAreSimulated:
                 Button("Cancel") { model.modelPreparation.cancel() }
-            case .installed, .verifying, .working: EmptyView()
+            case .installed, .verifying, .working, .queued: EmptyView()
             }
             if model.canDelete(kind) || (model.modelStatesAreSimulated && state == .installed(model.modelSize(kind))) {
                 Button("Delete…") { model.confirmDeleteModel(kind) }.disabled(!model.canRemoveModel)

@@ -2333,7 +2333,7 @@ final class AppModel {
             // A missing diarizer no longer fails finalize (words are published unattributed), so
             // a model error here is about the speech model first.
             if asrStatus != .ready {
-                return "Speech model not provisioned. The recording is kept; import the speech model and finalize again."
+                return "The recording is saved. Download Parakeet in Speech Models, then finalize again."
             }
             return "Finalize failed: \(Self.describe(modelError))."
         }

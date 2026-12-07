@@ -256,7 +256,7 @@ final class StatusItemController: NSObject, NSMenuDelegate {
 
     private var modelDownloadPercent: Int? {
         guard let progress = model.modelPreparation.progress, progress.overallTotal > 0 else { return nil }
-        return Int(Double(progress.overallBytes) / Double(progress.overallTotal) * 100)
+        return progress.overallPercent
     }
 
     private func observeModels() {
@@ -304,7 +304,8 @@ final class StatusItemController: NSObject, NSMenuDelegate {
                 rows.retry.isHidden = true
                 rows.status.toolTip = nil
             }
-            rows.cancel.isHidden = !model.modelPreparation.requested.contains(kind)
+            let active = model.modelPreparation.progress?.kind ?? model.modelPreparation.requested.first
+            rows.cancel.isHidden = kind != active || !model.modelPreparation.requested.contains(kind)
             rows.delete.isHidden = !model.canDelete(kind)
             rows.delete.isEnabled = model.canRemoveModel
         }

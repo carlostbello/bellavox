@@ -28,6 +28,7 @@ public struct ModelDownloader: Sendable {
 
         public var fraction: Double { total > 0 ? Double(bytes) / Double(total) : 0 }
         public var percent: Int { Int(fraction * 100) }
+        public var overallPercent: Int { overallTotal > 0 ? Int(Double(overallBytes) / Double(overallTotal) * 100) : 0 }
     }
 
     private let store: ModelAssetStore
