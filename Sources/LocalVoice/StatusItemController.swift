@@ -37,6 +37,11 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         for (index, row) in StatusMenu.order.enumerated() {
             let item = row.isDivider ? NSMenuItem.separator() : NSMenuItem(title: "", action: #selector(select(_:)), keyEquivalent: "")
             if !row.isDivider { item.target = self }
+            switch row {
+            case .settings: item.keyEquivalent = ","
+            case .quit: item.keyEquivalent = "q"
+            default: break
+            }
             item.tag = index
             menu.addItem(item)
             items[row] = item
