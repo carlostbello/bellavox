@@ -64,7 +64,7 @@ public struct AppSettings: Sendable, Codable, Equatable {
         retainDictationAudio: Bool = false,
         historyRetentionDays: Int = 30,
         meetingRetentionDays: Int = 90,
-        pasteSettleMilliseconds: Int = 180,
+        pasteSettleMilliseconds: Int = 500,
         restoreClipboard: Bool = true,
         output: DictationOutputSettings = DictationOutputSettings(),
         dictationStyle: DictationStyle? = nil,

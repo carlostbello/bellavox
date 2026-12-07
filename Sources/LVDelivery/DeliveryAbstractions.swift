@@ -1,5 +1,6 @@
 import Foundation
 import LVCore
+import Synchronization
 
 /// Tag stamped into `eventSourceUserData` of synthesized events. MUST equal
 /// `LVInput.SyntheticEventTag.value` (duplicated because neither module depends on the other;
@@ -35,6 +36,14 @@ public struct PasteboardSnapshot: Sendable, Equatable {
     public static let unrestorable = PasteboardSnapshot(items: [], canRestore: false, byteCount: 0)
 }
 
+/// A read receipt for a lazily supplied pasteboard item.
+public final class PasteboardReadReceipt: Sendable {
+    private let read = Atomic(false)
+    public var wasRead: Bool { read.load(ordering: .acquiring) }
+    public init() {}
+    public func markRead() { read.store(true, ordering: .releasing) }
+}
+
 /// Pasteboard operations used by guarded delivery. Main-actor: AppKit pasteboard access.
 public protocol PasteboardAccess: Sendable {
     @MainActor var changeCount: Int { get }
@@ -43,6 +52,9 @@ public protocol PasteboardAccess: Sendable {
     /// `prepareForNewContents(with: .currentHostOnly)` then one item with the string plus the
     /// transient and auto-generated markers. Returns the resulting change count.
     @MainActor func writeTransient(_ text: String) -> Int
+    /// Offers text lazily so restore can wait for a reader. Nil when promises are unavailable.
+    @MainActor func offerPromisedTransient(_ text: String) -> PasteboardReadReceipt?
+    @MainActor func canServePromise() -> Bool
     /// Explicit user copy: plain string, no transient markers. Returns the change count.
     @MainActor func writePlain(_ text: String) -> Int
     /// Restores a snapshot (current host only). Returns the resulting change count.
@@ -52,6 +64,9 @@ public protocol PasteboardAccess: Sendable {
 }
 
 extension PasteboardAccess {
+    @MainActor public func offerPromisedTransient(_ text: String) -> PasteboardReadReceipt? { nil }
+    @MainActor public func canServePromise() -> Bool { true }
+
     /// Fakes without a readable string accept every write.
     @MainActor public func holdsPlain(_ text: String) -> Bool { true }
 }
@@ -98,6 +113,12 @@ public protocol FocusInspector: Sendable {
     @MainActor func focusedElement(pid: Int32) -> FocusedElementQuery
     /// `AXIsProcessTrusted()`.
     @MainActor func isAccessibilityTrusted() -> Bool
+    /// Changes when user input breaks a continuation. Nil when tracking is unavailable.
+    @MainActor func continuationRevision() -> UInt64?
+}
+
+extension FocusInspector {
+    @MainActor public func continuationRevision() -> UInt64? { nil }
 }
 
 /// Synthesizes the paste keystroke. There is deliberately NO API to post Return/Enter or any

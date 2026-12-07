@@ -8,6 +8,7 @@ import LVCore
 public actor PasteboardDelivery: TextDelivering {
     private var paster: GuardedPaster
     private var busy = false
+    private var continuation: PasteContinuation?
     private var waiters: [CheckedContinuation<Void, Never>] = []
 
     public init(settings: AppSettings) {
@@ -39,7 +40,8 @@ public actor PasteboardDelivery: TextDelivering {
         await acquire()
         defer { release() }
         let paster = self.paster
-        let outcome = await paster.deliver(text, to: target, isCurrent: isCurrent)
+        let (outcome, next) = await paster.deliver(text, to: target, after: continuation, isCurrent: isCurrent)
+        if outcome == .pasted { continuation = next }
         LVLog.delivery.info("delivery job=\(job.description, privacy: .public) outcome=\(Self.describe(outcome), privacy: .public)")
         return outcome
     }
@@ -48,6 +50,7 @@ public actor PasteboardDelivery: TextDelivering {
     public func copyForRecovery(_ text: String) async -> Bool {
         await acquire()
         defer { release() }
+        continuation = nil
         let pasteboard = paster.pasteboard
         _ = await pasteboard.writePlain(text)
         let ok = await pasteboard.holdsPlain(text)
@@ -65,6 +68,7 @@ public actor PasteboardDelivery: TextDelivering {
         guard front.pid != ProcessInfo.processInfo.processIdentifier else { return .held(.focusChanged) }
         let target = DeliveryTarget(pid: front.pid, bundleID: front.bundleID, launchDate: front.launchDate)
         let outcome = await paster.deliver(text, to: target, isCurrent: { true })
+        if outcome == .pasted { continuation = nil }
         LVLog.delivery.info("paste last outcome=\(Self.describe(outcome), privacy: .public)")
         return outcome
     }
