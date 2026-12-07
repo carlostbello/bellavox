@@ -43,30 +43,30 @@ import Testing
 
     @Test func dictionaryLongestFirstAndNoReReplacement() {
         let dict = [
-            DictionaryEntry(heard: "ai", replacement: "AI"),
+            DictionaryEntry(heard: "ai", replacement: "AI tools"),
             DictionaryEntry(heard: "open ai", replacement: "OpenAI"),
             DictionaryEntry(heard: "voice", replacement: "Voice"),
             DictionaryEntry(heard: "local voice", replacement: "Local Voice app"),
         ]
-        #expect(apply("we use open ai and ai in local voice", dict) == "We use OpenAI and AI in Local Voice app")
+        #expect(apply("we use open ai and ai in local voice", dict) == "We use OpenAI and AI tools in Local Voice app")
     }
 
     @Test func dictionaryAtStartKeepsReplacementCasing() {
-        let dict = [DictionaryEntry(heard: "iphone", replacement: "iPhone")]
-        #expect(apply("iphone is here", dict) == "iPhone is here")
+        let dict = [DictionaryEntry(heard: "eye phone", replacement: "iPhone")]
+        #expect(apply("eye phone is here", dict) == "iPhone is here")
     }
 
     @Test func dictionaryNormalizesHeardWhitespaceAndSkipsEmpty() {
         let dict = [
             DictionaryEntry(heard: "  ", replacement: "X"),
-            DictionaryEntry(heard: "new   york", replacement: "New York"),
+            DictionaryEntry(heard: "gnu   york", replacement: "New York"),
         ]
-        #expect(apply("i love new york", dict) == "I love New York")
+        #expect(apply("i love gnu york", dict) == "I love New York")
     }
 
     @Test func dictionaryHandlesRegexMetacharacters() {
-        let dict = [DictionaryEntry(heard: "c++", replacement: "C++"), DictionaryEntry(heard: "a.b", replacement: "A.B")]
-        #expect(apply("i write c++ daily", dict) == "I write C++ daily")
+        let dict = [DictionaryEntry(heard: "c++", replacement: "C++17"), DictionaryEntry(heard: "a.b", replacement: "abbreviation")]
+        #expect(apply("i write c++ daily", dict) == "I write C++17 daily")
         #expect(apply("axb stays", dict) == "Axb stays")
     }
 

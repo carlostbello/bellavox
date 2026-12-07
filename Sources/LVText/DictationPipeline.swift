@@ -1,20 +1,8 @@
 import Foundation
 import LVCore
 
-/// The full dictation output pipeline. Pure and total, like `DeterministicRules`.
-///
-/// `apply` (before optional cleanup):
-/// 1. collapse whitespace;
-/// 2. trim a trailing stop phrase;
-/// 3. substitute the clipboard phrase (protected from every later stage);
-/// 4. vocabulary and per-app replacements (protected; `.verbatim` only when enabled);
-/// 5. style stages:
-///    - `.polished`: fillers, spoken formatting, numbers, sentence capitalization, terminal period;
-///    - `.casual`: hesitations only, spoken formatting, numbers, no forced capitals or final period;
-///    - `.notes`: polished, then one bullet per sentence without trailing periods;
-///    - `.verbatim`: nothing.
-///
-/// `finalize` (after optional cleanup) appends the active rule's signature line.
+/// Dictation corrections and style shaping before optional cleanup. The default path follows
+/// Hex’s src/dictation/processor.rs and retains the recognizer’s opening case and final punctuation.
 public struct DictationPipeline: TextRuleApplying {
     public var numberOptions: SpokenNumbers.Options
 
@@ -24,7 +12,7 @@ public struct DictationPipeline: TextRuleApplying {
 
     public func apply(_ raw: String, context: RuleContext) -> String {
         let resolved = OutputRules.resolve(context)
-        var text = DeterministicRules.collapseWhitespace(raw)
+        var text = Self.normalizeWhitespace(raw)
         guard !text.isEmpty else { return "" }
 
         text = OutputTransforms.trimStopPhrase(text, phrase: resolved.stopPhrase)
@@ -38,27 +26,29 @@ public struct DictationPipeline: TextRuleApplying {
         guard !text.isEmpty else { return "" }
         if resolved.style == .verbatim { return spans.restore(text) }
 
-        var pieces = TextPieces.tokenize(text)
-        switch resolved.style {
-        case .verbatim:
-            break
-        case .casual:
-            if resolved.removeFillerWords { pieces = FillerWords.remove(pieces, mode: .hesitationsOnly) }
-            pieces = shared(pieces, resolved)
+        if resolved.removeFillerWords { text = FillerWords.remove(from: text) }
+        if resolved.spokenFormatting || resolved.spokenNumbers || resolved.style == .notes {
+            var pieces = TextPieces.tokenize(text)
+            if resolved.spokenFormatting { pieces = SpokenFormatting.apply(pieces) }
+            if resolved.spokenNumbers { pieces = SpokenNumbers.normalize(pieces, options: numberOptions) }
             pieces = TextPieces.tidy(pieces)
-            if let last = pieces.last, last.kind == .punct, last.text == "." { pieces.removeLast() }
-        case .polished, .notes:
-            if resolved.removeFillerWords { pieces = FillerWords.remove(pieces, mode: .full) }
-            pieces = shared(pieces, resolved)
-            pieces = Self.capitalizeSentences(pieces)
-            pieces = TextPieces.tidy(pieces)
-            if resolved.style == .notes {
-                pieces = Self.notes(pieces)
-            } else {
-                pieces = Self.terminate(pieces, spans: spans)
-            }
+            if resolved.style == .notes { pieces = Self.notes(pieces) }
+            text = TextPieces.render(pieces)
         }
-        return spans.restore(TextPieces.render(pieces))
+        if resolved.style == .casual {
+            text = DeterministicRules.dropTrailingPeriod(text)
+        }
+        if !SpokenNumbers.isNumbersOnly(text) {
+            text = EnglishCasing.apply(text, protectedTerms: resolved.replacements.map(\.replacement))
+        }
+        return spans.restore(text.trimmingCharacters(in: .whitespacesAndNewlines))
+    }
+
+    private static func normalizeWhitespace(_ text: String) -> String {
+        text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
+            .map { DeterministicRules.collapseWhitespace(String($0)) }
+            .joined(separator: "\n")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     public func finalize(_ text: String, context: RuleContext) -> String {
@@ -72,13 +62,6 @@ public struct DictationPipeline: TextRuleApplying {
 
     // MARK: - Stages
 
-    private func shared(_ pieces: [Piece], _ resolved: ResolvedOutput) -> [Piece] {
-        var pieces = pieces
-        if resolved.spokenFormatting { pieces = SpokenFormatting.apply(pieces) }
-        if resolved.spokenNumbers { pieces = SpokenNumbers.normalize(pieces, options: numberOptions) }
-        return pieces
-    }
-
     /// Replaces vocabulary matches with protected placeholders; an empty replacement deletes.
     static func protectReplacements(_ text: String, entries: [DictionaryEntry], spans: inout ProtectedSpans) -> String {
         let matches = DeterministicRules.dictionaryMatches(text, entries: entries)
@@ -87,32 +70,11 @@ public struct DictationPipeline: TextRuleApplying {
         var cursor = text.startIndex
         for match in matches {
             out.append(contentsOf: text[cursor..<match.range.lowerBound])
-            if !match.replacement.isEmpty { out += spans.token(for: match.replacement, kind: .vocabulary) }
+            if !match.replacement.isEmpty { out += spans.token(for: match.replacement) }
             cursor = match.range.upperBound
         }
         out.append(contentsOf: text[cursor...])
-        return DeterministicRules.collapseWhitespace(out)
-    }
-
-    static let firstPersonForms: Set<String> = ["i", "i'm", "i've", "i'll", "i'd"]
-
-    /// Capitalizes every sentence start and the pronoun "I".
-    static func capitalizeSentences(_ pieces: [Piece]) -> [Piece] {
-        var out = pieces
-        for index in out.indices where out[index].isWord {
-            if TextPieces.isSentenceStart(out, at: index) || firstPersonForms.contains(out[index].key) {
-                out[index].text = TextPieces.capitalized(out[index].text)
-            }
-        }
-        return out
-    }
-
-    /// Ends the text with a period when it ends in a letter or digit (never after clipboard text).
-    static func terminate(_ pieces: [Piece], spans: ProtectedSpans) -> [Piece] {
-        guard let last = pieces.last, last.isWord else { return pieces }
-        let (ch, kind) = spans.lastCharacter(of: last.text)
-        guard kind != .clipboard, let ch, ch.isLetter || ch.isNumber else { return pieces }
-        return pieces + [.closing(".")]
+        return normalizeWhitespace(out)
     }
 
     /// One bullet per sentence or line; trailing periods dropped, `?` and `!` kept.

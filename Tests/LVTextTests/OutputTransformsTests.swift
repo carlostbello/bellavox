@@ -49,11 +49,10 @@ import Testing
 
     @Test func protectedSpansRoundTrip() {
         var spans = ProtectedSpans()
-        let a = spans.token(for: "Alpha", kind: .vocabulary)
-        let b = spans.token(for: "line\nbreak", kind: .clipboard)
+        let a = spans.token(for: "Alpha")
+        let b = spans.token(for: "line\nbreak")
         #expect(a.count == 1 && b.count == 1 && a != b)
         #expect(spans.restore("x \(a) y \(b)") == "x Alpha y line\nbreak")
         #expect(!Character(a).isLetter && !Character(a).isWhitespace && !Character(a).isPunctuation)
-        #expect(spans.lastCharacter(of: b).1 == .clipboard)
     }
 }
