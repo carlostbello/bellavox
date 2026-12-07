@@ -123,6 +123,23 @@ public actor InferenceScheduler: InferenceScheduling {
         }
     }
 
+    /// Prepare one installed model and report its exact load result to setup and settings.
+    public func prewarmModel(_ kind: ModelKind, reloading: Bool = false) async throws {
+        try await worker.submit(job: JobID(), priority: .dictation, kind: kind) { host, _ in
+            if reloading { host.unload(kind) }
+            try host.prewarmModel(kind)
+        }
+        if kind == .diarizer { scheduleDiarizerIdleUnload() }
+    }
+
+    /// Hold the worker across unload and removal, so a queued job cannot reload in between.
+    public func removeModel(_ kind: ModelKind, deleting: @escaping @Sendable () throws -> Void) async throws {
+        try await worker.submit(job: JobID(), priority: .meeting, kind: kind) { host, _ in
+            host.unload(kind)
+            try deleting()
+        }
+    }
+
     public nonisolated func statusUpdates() -> AsyncStream<SchedulerStatus> {
         worker.status.subscribe()
     }

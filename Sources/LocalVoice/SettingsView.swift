@@ -329,7 +329,7 @@ struct SettingsSearchView: View {
         Result(title: "Per-app rules", pane: .output, sheet: .appRules, keywords: "signature output"),
         Result(title: "Meeting Settings", pane: .meetings, sheet: .meetingSettings, keywords: "calendar export retention recording"),
         Result(title: "History", pane: .history, keywords: "dictation retention"),
-        Result(title: "Speech Models", pane: .models, keywords: "parakeet sortformer import"),
+        Result(title: "Speech Models", pane: .models, keywords: "parakeet sortformer download import delete"),
     ]
 
     var body: some View {

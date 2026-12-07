@@ -293,6 +293,27 @@ final class SlowDiarizer: Diarizer, @unchecked Sendable {
         await scheduler.shutdown()
     }
 
+    @Test func deletesOnlyAfterUnloadingAndPrewarmsAfterReinstall() async throws {
+        let engine = GatedASR(log: EventLog(), gate: Gate(blocking: -1))
+        let available = Atomic(true)
+        let factory = FakeEngineFactory(asr: {
+            guard available.load(ordering: .acquiring) else { throw ModelError.notProvisioned(component: "asr") }
+            return engine
+        })
+        let scheduler = InferenceScheduler(factory: factory)
+        try await scheduler.prewarmModel(.asr)
+        #expect(scheduler.currentStatus == .ready)
+        try await scheduler.removeModel(.asr) {
+            #expect(!engine.isLoaded)
+            available.store(false, ordering: .releasing)
+        }
+        await #expect(throws: ModelError.notProvisioned(component: "asr")) { try await scheduler.prewarmModel(.asr) }
+        available.store(true, ordering: .releasing)
+        try await scheduler.prewarmModel(.asr)
+        #expect(scheduler.currentStatus == .ready)
+        await scheduler.shutdown()
+    }
+
     @Test func diarizeRunsAtMeetingPriorityAndReportsProgress() async throws {
         let scheduler = InferenceScheduler(factory: FakeEngineFactory())
         let progress = Counter()

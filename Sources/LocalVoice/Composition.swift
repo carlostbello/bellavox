@@ -42,7 +42,7 @@ final class AppServices {
     let settingsStore: any SettingsStoring
     let historyStore: any HistoryStoring
     let meetingStore: any MeetingStoring
-    let scheduler: any InferenceScheduling
+    let scheduler: InferenceScheduler
     let recorder: any DictationRecording
     let meetingCapture: any MeetingCapturing
     let hotkeys: any HotkeyMonitoring
@@ -88,7 +88,7 @@ final class AppServices {
         self.historyStore = historyStore
         self.meetingStore = meetingStore
 
-        // Model assets: the signed bundle carries the manifest; weights are provisioned outside.
+        // Model assets: the signed bundle carries the manifest; the local store manages separately installed weights.
         var manifest: ModelManifest?
         var assets: ModelAssetStore?
         if let manifestURL = ModelAssetStore.bundledManifestURL() {
@@ -189,19 +189,13 @@ final class AppServices {
         manifest?.approvalStatus == ModelAssetStore.candidateStatus
     }
 
-    /// Loads the ASR engines ahead of the first dictation so it does not pay the cold Core ML
-    /// loads. Failures surface on the next real request.
-    func prewarmASR() async {
-        await scheduler.prewarm([.asr])
-    }
-
     /// Pushes settings to services that hold a settings snapshot.
     func applySettings(_ settings: AppSettings) async {
         await pasteboardDelivery.update(settings: settings)
         hotkeys.update(settings.hotkey)
     }
 
-    /// Explicit, user-initiated import of a local model folder (no downloads). Copies to staging,
+    /// Explicit, user-initiated import of a local model folder. Copies to staging,
     /// verifies sizes and SHA-256, then publishes atomically (LVModelAssets). Runs off the main
     /// actor because hashing ~700 MB takes a while.
     nonisolated static func importModel(from folder: URL, kind: ModelKind, store: ModelAssetStore) async throws {

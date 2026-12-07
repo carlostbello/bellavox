@@ -8,6 +8,7 @@ import LVCore
 import LVDictation
 import LVInput
 import LVMeetings
+import LVModelAssets
 import LVOverlay
 import LVStorage
 import LVText
@@ -23,12 +24,43 @@ struct FinalizeUIState: Equatable {
 }
 
 /// What the app knows about a model's on-disk integrity. `quickStatus` only checks presence and
-/// sizes; `.verified` means every file's SHA-256 matched the manifest in this session.
+/// sizes. A verified model passed SHA-256 verification or matched its on-disk receipt.
 enum ModelVerificationState: Equatable {
     case unverified
     case verifying
     case verified
     case failed(ModelError)
+}
+
+enum SpeechModelState: Equatable {
+    case missing
+    case installed(String)
+    case queued
+    case downloading(ModelDownloader.Progress)
+    case verifying
+    case working(String)
+    case error(String)
+
+    var label: String {
+        switch self {
+        case .missing: "Available to download"
+        case .installed(let size): "Installed · \(size)"
+        case .queued: "Waiting to download…"
+        case .downloading(let progress): "Downloading \(progress.percent)%"
+        case .verifying: "Verifying…"
+        case .working(let label): label
+        case .error: "Error"
+        }
+    }
+}
+
+private extension ModelError {
+    var descriptionForModelUI: String {
+        switch self {
+        case .unavailable(_, let reason), .loadFailed(_, let reason), .contractViolation(_, let reason): reason
+        default: AppModel.describe(self)
+        }
+    }
 }
 
 /// One meeting matched by the Meetings search field: best-ranked snippet first.
@@ -127,6 +159,15 @@ final class AppModel {
     var intelligencePending: Set<MeetingID> = []
     /// SHA-256 verification state per model, shown in the setup assistant.
     var modelVerification: [ModelKind: ModelVerificationState] = [:]
+    let modelPreparation = ModelPreparation()
+    private(set) var loadingModels: Set<ModelKind> = []
+    private(set) var removingModels: Set<ModelKind> = []
+    var modelLoadErrors: [ModelKind: String] = [:]
+    var speechModelLoaded = false
+    private var attemptedSetupDownload = false
+    #if DEBUG
+    var modelStatesForQA: [ModelKind: SpeechModelState]?
+    #endif
     /// Result line of the setup assistant's "Test System Audio" button.
     var systemAudioTestMessage: String?
     var testingSystemAudio = false
@@ -318,9 +359,8 @@ final class AppModel {
     /// Loads the speech model in the background once it is verified, so the first dictation
     /// does not pay the cold Core ML loads.
     func prewarmIfReady() {
-        guard asrStatus == .ready else { return }
-        let services = self.services
-        Task { await services.prewarmASR() }
+        guard asrStatus == .ready, !speechModelLoaded, !removingModels.contains(.asr) else { return }
+        Task { try? await loadInstalledModel(.asr) }
     }
 
     // MARK: - Meeting clock and source health
@@ -414,6 +454,8 @@ final class AppModel {
         // A model that is no longer present (or changed size) loses its verified state.
         for kind in ModelKind.allCases where status(of: kind) != .ready {
             modelVerification[kind] = nil
+            modelLoadErrors[kind] = nil
+            if kind == .asr { speechModelLoaded = false }
         }
     }
 
@@ -424,7 +466,7 @@ final class AppModel {
     /// Full size + SHA-256 verification of every present model, off the main actor (hashing
     /// ~700 MB takes a while). Models already verified this session are skipped unless `force`.
     func verifyModels(force: Bool = false) {
-        guard let assets = services.assets else { return }
+        guard let assets = services.assetStore else { return }
         refreshModelStatus()
         for kind in ModelKind.allCases where status(of: kind) == .ready && !importing.contains(kind) {
             switch modelVerification[kind] {
@@ -436,7 +478,7 @@ final class AppModel {
             Task {
                 let result: ModelVerificationState = await Task.detached(priority: .utility) {
                     do {
-                        _ = try assets.verify(kind)
+                        _ = try assets.verify(kind, useReceipt: !force)
                         return .verified
                     } catch let error as ModelError {
                         return .failed(error)
@@ -769,44 +811,148 @@ final class AppModel {
 
     // MARK: - Models
 
-    func importModel(_ kind: ModelKind) {
-        guard let store = services.assetStore else {
-            importMessage = "The bundled model manifest is missing or invalid, so models cannot be imported."
-            return
-        }
-        // Never swap model files under a running job (Neon review #9). The scheduler builds a
-        // fresh, re-verified engine on its next load after a failed or replaced pack.
-        guard !dictationState.isBusy, !isDictating, !meetingState.isRecording, finalizeTasks.isEmpty else {
-            importMessage = "Finish dictation, meeting recording and finalizing before importing a model."
-            return
-        }
-        let panel = NSOpenPanel()
-        panel.canChooseDirectories = true
-        panel.canChooseFiles = false
-        panel.allowsMultipleSelection = false
-        panel.prompt = "Import"
-        panel.message = "Choose the folder that contains the \(Self.modelName(kind)) files listed in the manifest."
-        guard panel.runModal() == .OK, let folder = panel.url else { return }
+    var canRemoveModel: Bool {
+        !dictationState.isBusy && !togglingDictation && !meetingState.isRecording && !meetingLifecycleBusy
+            && finalizeTasks.isEmpty && importing.isEmpty && removingModels.isEmpty && !modelPreparation.isBusy
+    }
 
-        importing.insert(kind)
-        modelVerification[kind] = nil
-        importMessage = "Importing and verifying \(Self.modelName(kind))…"
-        Task {
-            do {
-                try await AppServices.importModel(from: folder, kind: kind, store: store)
-                self.importMessage = "\(Self.modelName(kind)) imported and verified."
-                self.modelVerification[kind] = .verified
-                if kind == .asr {
-                    self.refreshModelStatus()
-                    self.prewarmIfReady()
-                }
-            } catch let error as ModelError {
-                self.importMessage = "Import failed: \(Self.describe(error))"
-            } catch {
-                self.importMessage = "Import failed."
+    var canModifyModels: Bool { importing.isEmpty && removingModels.isEmpty }
+
+    func startSetupDownload() {
+        #if DEBUG
+        if ProcessInfo.processInfo.environment["LV_UI_QA"] != nil { return }
+        #endif
+        guard !settings.onboardingCompleted, !attemptedSetupDownload, !modelPreparation.isBusy else { return }
+        refreshModelStatus()
+        guard let store = services.assetStore, (try? store.checkApproval()) != nil else { return }
+        let missing = ModelKind.allCases.filter { status(of: $0) != .ready }
+        guard !missing.isEmpty else { return }
+        attemptedSetupDownload = true
+        downloadModels(missing)
+    }
+
+    func downloadSetupModels() {
+        let kinds = ModelKind.allCases.filter {
+            switch modelState($0) {
+            case .missing, .error: true
+            default: false
             }
-            self.importing.remove(kind)
-            self.refreshModelStatus()
+        }
+        downloadModels(kinds)
+    }
+
+    func downloadModels(_ kinds: [ModelKind]) {
+        guard canModifyModels, !kinds.isEmpty, kinds != modelPreparation.requested,
+              let store = services.assetStore else { return }
+        for kind in kinds { modelLoadErrors[kind] = nil }
+        importMessage = nil
+        let downloader = ModelDownloader(store: store)
+        modelPreparation.start(kinds) { [weak self] requested, progress in
+            guard let self else { return }
+            try await downloader.download(requested, progress: progress) { component in
+                // If cancellation reached us after publication, still load the installed copy.
+                try await Task { @MainActor in
+                    self.refreshModelStatus()
+                    try await self.loadInstalledModel(component.component.kind, reloading: true)
+                }.value
+            }
+        }
+    }
+
+    private func loadInstalledModel(_ kind: ModelKind, reloading: Bool = false) async throws {
+        guard status(of: kind) == .ready else {
+            let failure = ModelError.unavailable(component: kind.rawValue, reason: "The installed model is unavailable in the active model folder.")
+            modelLoadErrors[kind] = failure.descriptionForModelUI
+            throw failure
+        }
+        if !loadingModels.insert(kind).inserted { return }
+        defer { loadingModels.remove(kind) }
+        do {
+            try await services.scheduler.prewarmModel(kind, reloading: reloading)
+            modelVerification[kind] = .verified
+            modelLoadErrors[kind] = nil
+            if kind == .asr { speechModelLoaded = true }
+        } catch {
+            if kind == .asr { speechModelLoaded = false }
+            if let modelError = error as? ModelError {
+                modelLoadErrors[kind] = modelError.descriptionForModelUI
+                modelVerification[kind] = .failed(modelError)
+            } else {
+                modelLoadErrors[kind] = "The model could not be loaded. Try again."
+            }
+            throw error
+        }
+    }
+
+    func canDelete(_ kind: ModelKind) -> Bool {
+        guard let store = services.assetStore, let root = store.importRoot,
+              let component = store.manifest.component(kind), let installed = store.locate(component) else { return false }
+        return installed.deletingLastPathComponent().standardizedFileURL.path == root.standardizedFileURL.path
+    }
+
+    func confirmDeleteModel(_ kind: ModelKind) {
+        guard canRemoveModel, canDelete(kind) else { return }
+        let alert = NSAlert()
+        alert.messageText = "Delete \(Self.componentName(kind))?"
+        alert.informativeText = "This frees \(modelSize(kind)) of disk space. You can download the model again."
+        alert.addButton(withTitle: "Delete").hasDestructiveAction = true
+        let cancel = alert.addButton(withTitle: "Cancel")
+        cancel.keyEquivalent = "\u{1b}"
+        guard alert.runModal() == .alertFirstButtonReturn, canRemoveModel, canDelete(kind),
+              let store = services.assetStore else { return }
+        removingModels.insert(kind)
+        Task {
+            defer { removingModels.remove(kind) }
+            do {
+                try await services.scheduler.removeModel(kind) { try ModelDownloader.remove(kind, from: store) }
+                modelPreparation.clearError(kind)
+                modelVerification[kind] = nil
+                modelLoadErrors[kind] = nil
+                if kind == .asr { speechModelLoaded = false }
+            } catch {
+                importMessage = ModelDownloader.message(for: error)
+                if kind == .asr { speechModelLoaded = false }
+            }
+            refreshModelStatus()
+        }
+    }
+
+    static func componentName(_ kind: ModelKind) -> String { kind == .asr ? "Parakeet" : "Sortformer" }
+
+    static func byteCount(_ bytes: Int64) -> String {
+        ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+    }
+
+    func modelSize(_ kind: ModelKind) -> String {
+        Self.byteCount(services.assetStore?.manifest.component(kind)?.files.reduce(0) { $0 + $1.bytes } ?? 0)
+    }
+
+    var modelStatesAreSimulated: Bool {
+        #if DEBUG
+        return modelStatesForQA != nil
+        #else
+        return false
+        #endif
+    }
+
+    func modelState(_ kind: ModelKind) -> SpeechModelState {
+        #if DEBUG
+        if let status = modelStatesForQA?[kind] { return status }
+        #endif
+        if removingModels.contains(kind) { return .working("Deleting…") }
+        if importing.contains(kind) { return .working("Importing…") }
+        if loadingModels.contains(kind) { return .working("Loading…") }
+        if let progress = modelPreparation.progress, progress.kind == kind {
+            return progress.stage == .downloading ? .downloading(progress) : .verifying
+        }
+        if let message = modelLoadErrors[kind] ?? modelPreparation.errors[kind] { return .error(message) }
+        if modelPreparation.requested.contains(kind), status(of: kind) != .ready { return .queued }
+        if modelVerification[kind] == .verifying { return .verifying }
+        if case .failed(let error) = modelVerification[kind] { return .error(error.descriptionForModelUI) }
+        switch status(of: kind) {
+        case .ready: return .installed(modelSize(kind))
+        case .notProvisioned: return .missing
+        case .invalid(let error): return .error(error.descriptionForModelUI)
         }
     }
 
@@ -818,7 +964,7 @@ final class AppModel {
             importMessage = "The bundled model manifest is missing or invalid, so models cannot be imported."
             return
         }
-        guard !dictationState.isBusy, !isDictating, !meetingState.isRecording, finalizeTasks.isEmpty else {
+        guard canRemoveModel else {
             importMessage = "Finish dictation, meeting recording and finalizing before importing a model."
             return
         }
@@ -852,7 +998,10 @@ final class AppModel {
             }
             self.importMessage = results.joined(separator: "\n")
             self.refreshModelStatus()
-            self.prewarmIfReady()
+            for kind in kinds where self.modelVerification[kind] == .verified {
+                self.modelPreparation.clearError(kind)
+                try? await self.loadInstalledModel(kind, reloading: true)
+            }
         }
     }
 
@@ -863,7 +1012,7 @@ final class AppModel {
         }
     }
 
-    static func describe(_ error: ModelError) -> String {
+    nonisolated static func describe(_ error: ModelError) -> String {
         switch error {
         case .notProvisioned: return "model not provisioned"
         case .missingFile(_, let path): return "missing file \(path)"
