@@ -3,6 +3,7 @@ import LVCore
 import LVMeetings
 import SwiftUI
 
+// Hex src/rune_ui/meetings.rs and list_detail.rs.
 struct MeetingsView: View {
     let model: AppModel
     @ViewState private var headers: [MeetingHeader] = []
@@ -21,34 +22,56 @@ struct MeetingsView: View {
         return searchMatches.compactMap { byID[$0.meetingID] }
     }
 
-    private func snippet(for id: MeetingID) -> String? {
-        guard let match = searchMatches?.first(where: { $0.meetingID == id }), !match.snippet.isEmpty else { return nil }
-        return match.snippet
-    }
-
     var body: some View {
-        // HSplitView rather than NavigationSplitView: hosted in a plain NSWindow the latter
-        // ignored its column width and squeezed the sidebar to ~145 pt, truncating titles.
-        HSplitView {
-            VStack(spacing: 0) {
-                searchField
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 8)
-                Divider()
-                sidebarList
+        VStack(spacing: 0) {
+            PaneHeader("Meetings") {
+                Button("Import Audio/Video…") { model.importMeetingAudio() }
+                if model.importingMeetingFiles > 0 { ProgressView().controlSize(.small) }
+                Button {
+                    model.windows.navigation.sheet = .meetingSettings
+                } label: {
+                    Image(systemName: "gearshape")
+                }
+                .accessibilityLabel("Meeting Settings")
+                .help("Meeting Settings")
             }
-            .frame(minWidth: 220, idealWidth: 260, maxWidth: 300, maxHeight: .infinity)
-            detail
-                .frame(minWidth: 500, maxWidth: .infinity, maxHeight: .infinity)
+            if let pendingDelete {
+                InlineDeletePrompt(title: "Delete “\(pendingDelete.title)”?", cancel: { self.pendingDelete = nil }) {
+                    delete(pendingDelete)
+                }
+            }
+            if let message = model.lastMeetingMessage, selection == nil {
+                Banner(symbol: "info.circle", text: message).padding(10)
+            }
+            if headers.isEmpty {
+                ContentUnavailableView("No meetings yet", systemImage: "person.2", description: Text("Record a meeting or import an audio or video file."))
+            } else {
+                HStack(spacing: 0) {
+                    VStack(spacing: 8) {
+                        HistorySearchField(prompt: "Search meetings", query: $searchText)
+                            .padding(.horizontal, 12)
+                        sidebarList
+                    }
+                    .padding(.top, 12)
+                    .frame(width: 254)
+                    Divider()
+                    detail.frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+            }
         }
         .task(id: model.meetingsRevision) {
-            headers = await model.listMeetings()
-            if let requested = model.meetingsSelectionRequest, headers.contains(where: { $0.id == requested }) {
+            let updated = await model.listMeetings()
+            guard !Task.isCancelled else { return }
+            headers = updated
+            // AppKit applies the list update before the next turn selects one of its new rows.
+            await Task.yield()
+            guard !Task.isCancelled else { return }
+            if let requested = model.meetingsSelectionRequest, updated.contains(where: { $0.id == requested }) {
                 selection = requested
                 model.meetingsSelectionRequest = nil
+            } else if !updated.contains(where: { $0.id == selection }) {
+                selection = updated.first?.id
             }
-            if let current = selection, !headers.contains(where: { $0.id == current }) { selection = nil }
-            if selection == nil { selection = headers.first?.id }
             await runSearch()
         }
         .task(id: searchText) {
@@ -63,12 +86,6 @@ struct MeetingsView: View {
             selection = requested
             model.meetingsSelectionRequest = nil
         }
-        .alert("Delete \u{201C}\(pendingDelete?.title ?? "meeting")\u{201D}?", isPresented: deleteAlertShown, presenting: pendingDelete) { header in
-            Button("Delete", role: .destructive) { delete(header) }
-            Button("Cancel", role: .cancel) { pendingDelete = nil }
-        } message: { _ in
-            Text("The recording, transcript, edits and notes are removed from this Mac. This cannot be undone.")
-        }
         .alert("Rename Meeting", isPresented: renameAlertShown, presenting: renaming) { header in
             TextField("Title", text: $renameDraft)
             Button("Rename") { commitRename(header) }
@@ -78,51 +95,59 @@ struct MeetingsView: View {
     }
 
     private var sidebarList: some View {
-        List(visibleHeaders, id: \.id, selection: $selection) { header in
-            VStack(alignment: .leading, spacing: 2) {
-                Text(header.title).lineLimit(1)
-                HStack(spacing: 6) {
-                    Text(header.createdAt.formatted(date: .abbreviated, time: .shortened))
-                    if model.isRecordingMeeting(header.id) {
-                        Text("· recording").foregroundStyle(.red)
-                    } else if header.endedAt == nil {
-                        Text("· interrupted")
-                            .help("BellaVox quit while this meeting was recording. The audio captured until then is kept; Finalize transcribes it.")
+        let calendar = Calendar.current
+        let groups = Dictionary(grouping: visibleHeaders) { calendar.startOfDay(for: $0.createdAt) }
+        return List(selection: $selection) {
+            ForEach(groups.keys.sorted(by: >), id: \.self) { day in
+                Section {
+                    ForEach(groups[day] ?? [], id: \.id) { header in
+                        meetingRow(header).tag(header.id)
                     }
-                    if model.finalizeStates[header.id]?.running == true { Text("· finalizing") }
+                } header: {
+                    Text(calendar.isDateInToday(day) ? "Today" : calendar.isDateInYesterday(day) ? "Yesterday" : day.formatted(date: .abbreviated, time: .omitted))
                 }
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                if let snippet = snippet(for: header.id) {
-                    Text(snippet).font(.caption).foregroundStyle(.secondary).lineLimit(2)
-                }
-            }
-            .contextMenu {
-                Button("Rename…") { beginRename(header) }
-                    .disabled(!model.canModifyMeeting(header.id))
-                Button("Delete…", role: .destructive) { pendingDelete = header }
-                    .disabled(!canDelete(header.id))
             }
         }
+        .listStyle(.plain)
         .onDeleteCommand {
             if let selection, let header = headers.first(where: { $0.id == selection }), canDelete(selection) {
                 pendingDelete = header
             }
         }
         .overlay {
-            if headers.isEmpty {
-                Text("No meetings yet. Start one from the menu bar, or import a recording.")
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-                    .padding()
-            } else if searchMatches?.isEmpty == true {
-                Text("No meetings match \u{201C}\(searchText)\u{201D}.")
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-                    .padding()
+            if visibleHeaders.isEmpty {
+                ContentUnavailableView("No matches", systemImage: "magnifyingglass", description: Text("Try a different search."))
             }
         }
-        .safeAreaInset(edge: .bottom) { importBar }
+    }
+
+    private func meetingRow(_ header: MeetingHeader) -> some View {
+        let status: (icon: String, label: String)?
+        if model.isRecordingMeeting(header.id) {
+            status = ("record.circle", "Recording")
+        } else if model.finalizeStates[header.id]?.running == true {
+            status = ("waveform", "Transcribing")
+        } else if header.endedAt == nil {
+            status = ("exclamationmark.circle", "Interrupted")
+        } else {
+            status = nil
+        }
+        let canCopy = header.endedAt != nil || model.draftTranscripts.contains(header.id) || model.readyTranscripts.contains(header.id)
+        let snippet = searchMatches?.first { $0.meetingID == header.id }?.snippet
+        return CompactHistoryRow(title: header.title, date: header.createdAt,
+                                 symbol: status?.icon, subtitle: status?.label, canCopy: canCopy) {
+            Task { _ = await model.copyMeetingTranscript(header.id) }
+        }
+        .accessibilityHint(status?.label ?? "")
+        .help(snippet.flatMap { $0.isEmpty ? nil : $0 } ?? header.title)
+        .contextMenu {
+            Button("Copy Transcript") { Task { _ = await model.copyMeetingTranscript(header.id) } }
+                .disabled(!canCopy)
+            Button("Rename…") { beginRename(header) }
+                .disabled(!model.canModifyMeeting(header.id))
+            Button("Delete…", role: .destructive) { pendingDelete = header }
+                .disabled(!canDelete(header.id))
+        }
     }
 
     @ViewBuilder private var detail: some View {
@@ -135,29 +160,8 @@ struct MeetingsView: View {
             )
             .id(selection)
         } else {
-            Text("Select a meeting").foregroundStyle(.secondary)
+            ContentUnavailableView("Select a meeting", systemImage: "text.document", description: Text("Choose a row to see its transcript."))
         }
-    }
-
-    private var searchField: some View {
-        HStack(spacing: 6) {
-            Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-            TextField("Search meetings", text: $searchText)
-                .textFieldStyle(.plain)
-            if !searchText.isEmpty {
-                Button { searchText = "" } label: { Image(systemName: "xmark.circle.fill") }
-                    .buttonStyle(.borderless)
-                    .foregroundStyle(.secondary)
-                    .accessibilityLabel("Clear search")
-            }
-        }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 5)
-        .background(RoundedRectangle(cornerRadius: 7).fill(Color.secondary.opacity(0.1)))
-    }
-
-    private var deleteAlertShown: Binding<Bool> {
-        Binding(get: { pendingDelete != nil }, set: { if !$0 { pendingDelete = nil } })
     }
 
     private var renameAlertShown: Binding<Bool> {
@@ -205,31 +209,7 @@ struct MeetingsView: View {
         }
     }
 
-    /// "Import Audio/Video…": decodes a local file into a new meeting, then finalizes it.
-    private var importBar: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Divider()
-            HStack(spacing: 8) {
-                Button {
-                    model.importMeetingAudio()
-                } label: {
-                    Label("Import Audio/Video…", systemImage: "square.and.arrow.down")
-                }
-                .help("Transcribe a recording (WAV, AIFF, CAF, FLAC, MP3, AAC, M4A, MP4, MOV) on this Mac. The file is copied as a meeting track; nothing is uploaded.")
-                if model.importingMeetingFiles > 0 {
-                    ProgressView().controlSize(.small)
-                }
-            }
-            .padding(.horizontal, 10)
-            if let message = model.lastMeetingMessage {
-                Text(message).font(.caption).foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .padding(.horizontal, 10)
-            }
-        }
-        .padding(.bottom, 8)
-        .background(.bar)
-    }
+
 }
 
 /// Runs async work one item at a time, in enqueue order, on the main actor. The editor routes
@@ -412,39 +392,54 @@ struct MeetingEditorView: View {
     // MARK: Banners
 
     @ViewBuilder private var banners: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            if model.diarizerStatus != .ready {
-                Banner(symbol: "person.2.slash", text: "Speaker labels unavailable: diarizer not provisioned. Transcripts are produced without speaker labels; import the speaker model in Setup, then finalize again to add them.")
-            }
-            if let error = finalizeState?.errorMessage {
-                Banner(symbol: "exclamationmark.triangle", text: error)
-            }
-            if let document, document.isLiveDraft {
-                Banner(symbol: "waveform", text: liveDraftText(document))
-                if let error = document.rollingError {
-                    Banner(symbol: "exclamationmark.triangle", text: error)
+        let notices = meetingNotices
+        if let first = notices.first {
+            HStack(spacing: 8) {
+                Banner(symbol: first.symbol, text: first.text)
+                if let document, document.deletedSegmentCount > 0 {
+                    Button("Restore All") { apply(.restoreAllSegments) }.fixedSize()
+                }
+                if notices.count > 1 {
+                    Menu {
+                        ForEach(Array(notices.dropFirst().enumerated()), id: \.offset) { _, notice in
+                            Text(notice.text)
+                        }
+                    } label: { Image(systemName: "ellipsis.circle") }
+                    .menuStyle(.borderlessButton)
+                    .fixedSize()
+                    .accessibilityLabel("More meeting notices")
                 }
             }
-            if let document, !document.saturatedSources.isEmpty {
-                let names = document.saturatedSources.map(MeetingDocumentModel.sourceBadge).joined(separator: " and ")
-                Banner(symbol: "person.3", text: "The \(names) track used all 4 speaker slots. More people may have spoken than can be separated, so some may share a label.")
-            }
-            if let document, document.deletedSegmentCount > 0 {
-                HStack {
-                    Banner(symbol: "trash", text: "\(document.deletedSegmentCount) deleted segment(s) are hidden from the transcript and exports.")
-                    Button("Restore All") { apply(.restoreAllSegments) }
-                        .fixedSize()
-                }
-            }
-            if let document, document.orphanedEditCount > 0 {
-                Banner(symbol: "pencil.slash", text: "\(document.orphanedEditCount) earlier edit(s) refer to segments that changed after reprocessing; they are kept but not shown.")
-            }
-            if let message {
-                Banner(symbol: "info.circle", text: message)
-            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 6)
+    }
+
+    private var meetingNotices: [(symbol: String, text: String)] {
+        var notices: [(String, String)] = []
+        if let message { notices.append(("info.circle", message)) }
+        if let error = finalizeState?.errorMessage ?? document?.rollingError {
+            notices.append(("exclamationmark.triangle", error))
+        }
+        if isCurrentlyRecording, let warning = model.captureHealthWarning {
+            notices.append(("exclamationmark.triangle", warning))
+        }
+        if let message = model.lastMeetingMessage { notices.append(("info.circle", message)) }
+        if let document, document.isLiveDraft { notices.append(("waveform", liveDraftText(document))) }
+        if let document, document.deletedSegmentCount > 0 {
+            notices.append(("trash", "\(document.deletedSegmentCount) deleted segments are hidden from transcripts and exports."))
+        }
+        if let document, document.orphanedEditCount > 0 {
+            notices.append(("pencil.slash", "\(document.orphanedEditCount) earlier edits refer to segments that changed after reprocessing."))
+        }
+        if let document, !document.saturatedSources.isEmpty {
+            let names = document.saturatedSources.map(MeetingDocumentModel.sourceBadge).joined(separator: " and ")
+            notices.append(("person.3", "The \(names) track used all four speaker slots. Some speakers may share a label."))
+        }
+        if model.diarizerStatus != .ready {
+            notices.append(("person.2.slash", "Import Sortformer in Speech Models for speaker labels."))
+        }
+        return notices
     }
 
     /// Generated notes and chapters, read from the meeting header (the same fields search and

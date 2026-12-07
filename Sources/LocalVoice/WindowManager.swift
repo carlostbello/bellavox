@@ -1,11 +1,35 @@
 import AppKit
+import Observation
 import SwiftUI
 
-/// Owns the app's regular windows. The app is an accessory (menu bar) app; it becomes a regular,
-/// active app only while one of these windows is open, and returns to accessory when the last
-/// one closes. The HUD panel is not managed here and never activates the app.
+// Hex src/macos_rune/activation.rs and src/rune_ui/sidebar.rs.
 @MainActor
 final class WindowManager: NSObject, NSWindowDelegate {
+    let navigation = DesktopNavigation()
+    static let mainID = "main"
+    private static let dockKey = "ShowDockIcon"
+
+    var showDockIcon: Bool {
+        get { UserDefaults.standard.object(forKey: Self.dockKey) as? Bool ?? true }
+        set {
+            UserDefaults.standard.set(newValue, forKey: Self.dockKey)
+            applyActivationPolicy()
+        }
+    }
+
+    func applyActivationPolicy(excluding closingWindow: NSWindow? = nil) {
+        let hasOpenWindow = windows.values.contains { window in
+            window !== closingWindow && (window.isVisible || window.isMiniaturized)
+        }
+        setRegular(showDockIcon || !statusItemAvailable || hasOpenWindow)
+    }
+
+    private func setRegular(_ regular: Bool) {
+        let policy: NSApplication.ActivationPolicy = regular ? .regular : .accessory
+        if NSApp.activationPolicy() != policy { NSApp.setActivationPolicy(policy) }
+    }
+
+    var statusItemAvailable = true
     private var windows: [String: NSWindow] = [:]
     /// Minimum content size per window, enforced in `windowWillResize(_:to:)` because the hosting
     /// controller resets `contentMinSize` when it attaches.
@@ -17,7 +41,7 @@ final class WindowManager: NSObject, NSWindowDelegate {
     /// not forwarded to the window (`sizingOptions = []`): otherwise long content (a meeting's
     /// notes, chapters or banners) raises the window's minimum height until it can no longer be
     /// shrunk. Every view shown here must scroll or reflow within `minSize`.
-    func show<Content: View>(id: String, title: String, size: NSSize, minSize: NSSize, @ViewBuilder content: () -> Content) {
+    func show<Content: View>(id: String, title: String, size: NSSize, minSize: NSSize, headerless: Bool = false, autosave: Bool = false, @ViewBuilder content: () -> Content) {
         if let existing = windows[id] {
             present(existing)
             return
@@ -28,12 +52,23 @@ final class WindowManager: NSObject, NSWindowDelegate {
         window.minimumContentSize = minSize
         window.title = title
         window.styleMask = [.titled, .closable, .miniaturizable, .resizable]
+        window.titleVisibility = .hidden
+        window.titlebarAppearsTransparent = true
+        window.styleMask.insert(.fullSizeContentView)
+        if headerless { window.styleMask.subtract([.miniaturizable, .resizable]) }
+        window.isMovableByWindowBackground = true
         window.isMovable = true
         window.contentMinSize = minSize
         window.setContentSize(Self.fitting(size, minSize: minSize))
         window.isReleasedWhenClosed = false
         window.delegate = self
         window.center()
+        #if DEBUG
+        let isolatedQA = ProcessInfo.processInfo.environment["LV_UI_QA"] != nil
+        #else
+        let isolatedQA = false
+        #endif
+        if autosave && !isolatedQA { window.setFrameAutosaveName("BellaVox Desktop") }
         windows[id] = window
         minimumSizes[ObjectIdentifier(window)] = minSize
         present(window)
@@ -65,27 +100,24 @@ final class WindowManager: NSObject, NSWindowDelegate {
     #endif
 
     func isOpen(id: String) -> Bool {
-        windows[id] != nil
+        windows[id]?.isVisible == true || windows[id]?.isMiniaturized == true
     }
 
-    /// Closes a managed window (the delegate then forgets it and restores accessory mode).
     func close(id: String) {
         windows[id]?.close()
     }
 
     func windowWillClose(_ notification: Notification) {
         guard let window = notification.object as? NSWindow else { return }
-        if let key = windows.first(where: { $0.value === window })?.key {
-            windows[key] = nil
+        if window === windows[Self.mainID] {
+            navigation.sheetAfterDismissal = nil
+            navigation.sheet = nil
         }
-        minimumSizes[ObjectIdentifier(window)] = nil
-        if windows.isEmpty {
-            NSApp.setActivationPolicy(.accessory)
-        }
+        applyActivationPolicy(excluding: window)
     }
 
     private func present(_ window: NSWindow) {
-        NSApp.setActivationPolicy(.regular)
+        setRegular(true)
         if window.isMiniaturized { window.deminiaturize(nil) }
         NSApp.activate()
         window.makeKeyAndOrderFront(nil)
@@ -98,6 +130,10 @@ final class WindowManager: NSObject, NSWindowDelegate {
 /// hosting controller rewrites `contentMinSize` as it lays out; clamping here keeps the minimum
 /// that tiling, zoom and edge drags honour (`windowWillResize` clamps edge drags as well).
 final class ManagedWindow: NSWindow {
+    override func cancelOperation(_ sender: Any?) {
+        performClose(sender)
+    }
+
     var minimumContentSize: NSSize = .zero {
         didSet { contentMinSize = super.contentMinSize }
     }
@@ -110,5 +146,158 @@ final class ManagedWindow: NSWindow {
                 height: max(newValue.height, minimumContentSize.height)
             )
         }
+    }
+}
+
+// Hex src/rune_ui/sidebar.rs and src/rune_ui/find_popover/catalog.rs.
+enum DesktopPane: String, CaseIterable, Identifiable {
+    case general = "General"
+    case output = "Output"
+    case meetings = "Meetings"
+    case history = "History"
+    case models = "Speech Models"
+
+    var id: Self { self }
+
+    var icon: String {
+        switch self {
+        case .general: "gearshape"
+        case .output: "text.alignleft"
+        case .meetings: "person.2"
+        case .history: "clock"
+        case .models: "waveform"
+        }
+    }
+}
+
+enum DesktopSheet: String, Identifiable {
+    case search, vocabulary, addTerm, appRules, meetingSettings
+    var id: Self { self }
+}
+
+@MainActor
+@Observable
+final class DesktopNavigation {
+    var pane = DesktopPane.history
+    var sheet: DesktopSheet?
+    var settingsAnchor: String?
+    var sheetAfterDismissal: DesktopSheet?
+
+    func select(_ pane: DesktopPane, anchor: String? = nil) {
+        self.pane = pane
+        settingsAnchor = anchor
+    }
+}
+
+struct DesktopView: View {
+    let model: AppModel
+    var navigation: DesktopNavigation { model.windows.navigation }
+
+    var body: some View {
+        @Bindable var navigation = navigation
+        HStack(spacing: 0) {
+            sidebar
+                .frame(width: 220)
+            Divider()
+            VStack(spacing: 0) {
+                switch navigation.pane {
+                case .history: HistoryView(model: model)
+                case .meetings: MeetingsView(model: model)
+                default:
+                    SettingsView(model: model, pane: navigation.pane)
+                        .id(navigation.pane)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .sheet(item: $navigation.sheet, onDismiss: {
+            if let next = navigation.sheetAfterDismissal {
+                navigation.sheetAfterDismissal = nil
+                navigation.sheet = next
+            }
+        }) { sheet in
+            switch sheet {
+            case .search: SettingsSearchView(navigation: navigation)
+            case .vocabulary, .addTerm: VocabularySheet(model: model, addTerm: sheet == .addTerm)
+            case .appRules: AppRulesSheet(model: model)
+            case .meetingSettings: MeetingSettingsSheet(model: model)
+            }
+        }
+        .onChange(of: model.settings) { _, _ in model.persistSettings() }
+        .onChange(of: model.dictionary) { _, _ in model.persistDictionary() }
+    }
+
+    private var sidebar: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 8) {
+                Image(nsImage: Brand.mark)
+                Text(Brand.name).font(.headline)
+                Spacer()
+                Button {
+                    navigation.sheet = .search
+                } label: {
+                    Image(systemName: "magnifyingglass")
+                        .frame(width: 24, height: 24)
+                }
+                .buttonStyle(.borderless)
+                .help("Find a setting (⌘K)")
+                .accessibilityLabel("Find a setting")
+            }
+            .padding(.horizontal, 8)
+            .padding(.bottom, 8)
+            ForEach(DesktopPane.allCases) { pane in
+                SidebarButton(pane: pane, selected: navigation.pane == pane) {
+                    navigation.select(pane)
+                }
+                .frame(height: 29)
+                .background(navigation.pane == pane ? Color.primary.opacity(0.075) : .clear,
+                            in: RoundedRectangle(cornerRadius: 6))
+            }
+            Spacer()
+            Text(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? Brand.name)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .padding(8)
+        }
+        .padding(.top, 16)
+        .padding(.horizontal, 10)
+        .padding(.bottom, 8)
+        .frame(maxHeight: .infinity)
+        .background(.regularMaterial)
+    }
+}
+
+private struct SidebarButton: NSViewRepresentable {
+    let pane: DesktopPane
+    let selected: Bool
+    let select: () -> Void
+
+    func makeNSView(context: Context) -> NavigationButton {
+        let button = NavigationButton()
+        button.setButtonType(.momentaryChange)
+        button.bezelStyle = .rounded
+        button.isBordered = false
+        button.alignment = .left
+        button.imagePosition = .imageLeading
+        button.target = button
+        button.action = #selector(NavigationButton.choose)
+        return button
+    }
+
+    func updateNSView(_ button: NavigationButton, context: Context) {
+        button.attributedTitle = NSAttributedString(string: "  " + pane.rawValue, attributes: [
+            .font: NSFont.systemFont(ofSize: 13, weight: selected ? .semibold : .regular),
+        ])
+        button.setAccessibilityLabel(pane.rawValue)
+        button.setAccessibilityValue(selected ? "Selected" : "")
+        button.image = NSImage(systemSymbolName: pane.icon, accessibilityDescription: nil)?.withSymbolConfiguration(.init(pointSize: 13, weight: .medium))
+        button.select = select
+    }
+
+    final class NavigationButton: NSButton {
+        var select: (() -> Void)?
+        @objc func choose() { select?() }
+
+        override func mouseDown(with event: NSEvent) { choose() }
     }
 }

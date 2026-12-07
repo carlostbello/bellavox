@@ -1,401 +1,192 @@
 import AppKit
-import Foundation
 import LVCapture
 import LVCore
+import LVAppUI
 import SwiftUI
 
+// Hex src/rune_ui/general/page.rs, output.rs and list_detail.rs.
 struct SettingsView: View {
     @Bindable var model: AppModel
-    @ViewState private var confirmPurge = false
-    /// Audio retention being chosen with the stepper; a shorter window is applied only after
-    /// confirmation, anything else immediately.
-    @ViewState private var audioRetentionDraft: Int?
-    @ViewState private var confirmAudioRetention = false
+    let pane: DesktopPane
+    @ViewState private var dockVisible = true
 
     var body: some View {
-        Form {
-            Section {
-                BrandHeader(iconSize: 48, wordmarkHeight: 25)
-            }
-
-            Section {
-                LabeledContent {
-                    Button("Run Setup Assistant…") { model.openOnboarding() }
-                } label: {
-                    Text("Setup assistant")
-                    Text("Permissions, speech models and defaults.")
-                }
-            }
-
-            Section {
-                Toggle(isOn: $model.settings.accessibilityEnhancedMode) {
-                    Text("Enhanced mode")
-                    Text("Global hotkey, Esc / Space control, ⌥⇧V and automatic paste. Needs Accessibility, which may need an administrator.")
-                }
-                LabeledContent("Dictation output") {
-                    Text(model.enhancedModeActive ? "Pasted automatically" : "Copied — press ⌘V to paste")
-                        .foregroundStyle(.secondary)
-                }
-                if model.settings.accessibilityEnhancedMode && model.accessibilityPermission != .granted {
-                    Text(
-                        model.copyShortcutActive
-                            ? "Accessibility is not allowed for this copy of BellaVox, so dictation stays in copy mode (\(model.settings.copyShortcut.displayString) or the menu bar, then ⌘V)."
-                            : "Accessibility is not allowed for this copy of BellaVox, so dictation keeps copying. Start and stop it from the menu bar."
-                    )
-                    .font(.caption)
-                    .foregroundStyle(.orange)
-                    HStack {
-                        Button("Request Accessibility") { model.promptAccessibility() }
-                        Button("Open System Settings") { model.openSystemSettings(.accessibility) }
-                    }
-                } else if !model.settings.accessibilityEnhancedMode {
-                    Text(
-                        model.copyShortcutActive
-                            ? "Press \(model.settings.copyShortcut.displayString) anywhere (or use the menu bar) to start and stop dictation, then press ⌘V to paste. No Accessibility permission is needed."
-                            : "Start, stop and cancel dictation, and copy earlier results, from the menu bar. No Accessibility permission is needed."
-                    )
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                }
-            } header: {
-                Text("Dictation")
-            }
-
-            Section("Shortcut (copy mode)") {
-                Toggle(isOn: $model.settings.copyShortcut.isEnabled) {
-                    Text("Use global shortcut")
-                    Text("Press once to start dictation; press again to stop and copy, then paste with ⌘V. Uses macOS hotkey registration (no Accessibility or admin approval).")
-                }
-                LabeledContent("Shortcut") {
-                    CopyShortcutControls(model: model)
-                }
-                LabeledContent("Status") {
-                    CopyShortcutStatusBadge(status: model.copyShortcutStatus, configured: model.settings.copyShortcut)
-                }
-                if let detail = Self.copyShortcutDetail(status: model.copyShortcutStatus, configured: model.settings.copyShortcut, enhancedTrigger: Self.triggerName(model.settings.hotkey.trigger)) {
-                    HStack(alignment: .firstTextBaseline, spacing: 8) {
-                        Text(detail)
-                            .font(.caption)
-                            .foregroundStyle(model.copyShortcutStatus.hasWarning ? .orange : .secondary)
-                        if model.copyShortcutStatus.canRetry {
-                            Button("Retry") { model.retryCopyShortcutRegistration() }
-                                .controlSize(.small)
+        VStack(spacing: 0) {
+            PaneHeader(pane.rawValue)
+            ScrollViewReader { proxy in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 22) {
+                        switch pane {
+                        case .general: general
+                        case .output: output
+                        case .models: SpeechModelSettings(model: model)
+                        default: EmptyView()
                         }
                     }
+                    .padding(20)
+                    .frame(maxWidth: 780)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                if let validation = model.copyShortcutValidationMessage {
-                    Text(validation)
-                        .font(.caption)
-                        .foregroundStyle(.orange)
+                .onChange(of: model.windows.navigation.settingsAnchor, initial: true) { _, anchor in
+                    if let anchor { proxy.scrollTo(anchor, anchor: .top) }
                 }
             }
+        }
+        .onAppear { dockVisible = model.windows.showDockIcon }
+        .onDisappear { if pane == .general { model.cancelRecordingCopyShortcut() } }
+    }
 
-            Section("Hotkey (enhanced mode)") {
-                Picker("Trigger key", selection: $model.settings.hotkey.trigger) {
-                    ForEach(HotkeyConfiguration.Trigger.allCases, id: \.self) { trigger in
-                        Text(Self.triggerName(trigger)).tag(trigger)
+    private var general: some View {
+        Group {
+            SettingsGroup(title: "Permissions") {
+                SettingsRow("Accessibility", detail: model.enhancedModeActive ? "Automatic paste and push-to-talk are enabled." : "Allow automatic paste and push-to-talk.") {
+                    if model.accessibilityPermission == .granted {
+                        Label("Allowed", systemImage: "checkmark.circle").foregroundStyle(.secondary)
+                    } else {
+                        Button("Allow Accessibility…") { model.promptAccessibility() }
                     }
                 }
-                LabeledContent("Hold to talk after") {
+                .id("Accessibility")
+                SettingsRow("Microphone", detail: "Capture your voice for dictation and meetings.") {
+                    if model.microphonePermission == .granted {
+                        Label("Allowed", systemImage: "checkmark.circle").foregroundStyle(.secondary)
+                    } else if model.microphonePermission == .denied {
+                        Button("Open Settings…") { model.openSystemSettings(.microphone) }
+                    } else {
+                        Button("Allow Microphone…") { Task { await model.requestMicrophone() } }
+                    }
+                }
+                .id("Microphone")
+            }
+            SettingsGroup(title: "Shortcuts") {
+                SettingsRow("Copy-mode shortcut", detail: "Tap to start or stop dictation.") {
+                    rowToggle("Copy-mode shortcut", $model.settings.copyShortcut.isEnabled)
+                }
+                .id("Copy-mode shortcut")
+                if model.settings.copyShortcut.isEnabled {
+                    SettingsRow("Key combination", detail: copyStatusDescription) {
+                        CopyShortcutControls(model: model)
+                    }
+                    if let validation = model.copyShortcutValidationMessage {
+                        Text(validation).font(.caption).foregroundStyle(.orange)
+                    } else if model.copyShortcutStatus.canRetry {
+                        Button("Retry Shortcut") { model.retryCopyShortcutRegistration() }
+                    }
+                }
+                SettingsRow("Push-to-talk key", detail: "Hold to speak and release to transcribe.") {
+                    Picker("Push-to-talk key", selection: $model.settings.hotkey.trigger) {
+                        ForEach(HotkeyConfiguration.Trigger.allCases, id: \.self) { trigger in
+                            Text(MenuShortcuts.triggerName(trigger)).tag(trigger)
+                        }
+                    }
+                    .labelsHidden()
+                    .fixedSize()
+                }
+                .id("Push-to-talk key")
+                SettingsRow("Hold threshold") {
                     HStack {
                         Slider(value: $model.settings.hotkey.holdThresholdSeconds, in: 0.15...0.6, step: 0.05)
+                            .accessibilityLabel("Hold threshold")
+                            .frame(width: 100)
                         Text("\(Int((model.settings.hotkey.holdThresholdSeconds * 1000).rounded())) ms")
                             .monospacedDigit()
-                            .frame(width: 60, alignment: .trailing)
                     }
                 }
-                Toggle("Quick tap starts hands-free mode", isOn: $model.settings.hotkey.tapTogglesHandsFree)
-                Toggle("Hold Space to mute while hands-free", isOn: $model.settings.hotkey.holdSpaceToMute)
-                Toggle("Esc cancels dictation", isOn: $model.settings.hotkey.escapeCancels)
-                Toggle("Confirm before discarding long dictations", isOn: $model.settings.hotkey.confirmLongCancel)
-                    .disabled(!model.settings.hotkey.escapeCancels)
-                    .help("Dictations longer than \(Int(HotkeyConfiguration.longDictationSeconds)) s need a second Esc within \(Int(HotkeyConfiguration.cancelConfirmWindowSeconds)) s.")
-                Toggle("⌥⇧V opens the Paste Last picker", isOn: $model.settings.hotkey.pasteLastPickerShortcut)
+                SettingsRow("Tap for hands-free dictation") {
+                    rowToggle("Tap for hands-free dictation", $model.settings.hotkey.tapTogglesHandsFree)
+                }
+                SettingsRow("Hold Space to mute while hands-free") {
+                    rowToggle("Hold Space to mute while hands-free", $model.settings.hotkey.holdSpaceToMute)
+                }
+                SettingsRow("Esc cancels dictation") {
+                    rowToggle("Esc cancels dictation", $model.settings.hotkey.escapeCancels)
+                }
+                SettingsRow("Confirm before discarding long dictations") {
+                    rowToggle("Confirm before discarding long dictations", $model.settings.hotkey.confirmLongCancel)
+                        .disabled(!model.settings.hotkey.escapeCancels)
+                }
+                SettingsRow("Paste Last shortcut", detail: "Tap ⌥⇧V to paste. Hold it to browse.") {
+                    rowToggle("Paste Last shortcut", $model.settings.hotkey.pasteLastPickerShortcut)
+                }
+                .id("Paste Last shortcut")
             }
-            .disabled(!model.settings.accessibilityEnhancedMode)
-
-            Section("Dictation style") {
-                Picker("Style", selection: $model.settings.dictationStyle) {
-                    ForEach(DictationStyle.allCases, id: \.self) { style in
-                        Text(Self.styleName(style)).tag(style)
-                    }
+            SettingsGroup(title: "Interface") {
+                SettingsRow("Show Dock icon") { rowToggle("Show Dock icon", $dockVisible) }
+                    .onChange(of: dockVisible) { _, visible in model.windows.showDockIcon = visible }
+                    .id("Show Dock icon")
+                SettingsRow("Hide overlays from screen sharing") {
+                    rowToggle("Hide overlays from screen sharing", $model.settings.hideOverlaysFromScreenSharing)
+                        .disabled(model.demoMode)
                 }
-                .pickerStyle(.segmented)
-                Text(Self.styleDescription(model.settings.dictationStyle))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                Toggle("Remove filler words (um, uh, erm)", isOn: $model.settings.removeFillerWords)
-                    .disabled(model.settings.dictationStyle == .verbatim)
-                Toggle("Spoken formatting (\u{201C}new line\u{201D}, \u{201C}new paragraph\u{201D})", isOn: $model.settings.spokenFormatting)
-                    .disabled(model.settings.dictationStyle == .verbatim)
+                SettingsRow("Demo Mode", detail: "Show overlays in screen shares until you quit.") {
+                    rowToggle("Demo Mode", Binding(get: { model.demoMode }, set: { model.setDemoMode($0) }))
+                }
+                .id("Demo Mode")
+                SettingsRow("Setup Assistant") {
+                    Button("Open Setup…") { model.openOnboarding() }
+                }
+                .id("Setup Assistant")
             }
+        }
+    }
 
-            Section("Cleanup") {
-                Toggle("Clean up with Apple Intelligence (on device)", isOn: $model.settings.appleIntelligenceCleanup)
-                Text("Also writes a meeting title and short summary after each meeting is finalized.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                Text(cleanupStatus)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                if model.settings.appleIntelligenceCleanup && model.settings.dictationStyle != .polished {
-                    Text("Cleanup runs only with the Polished style.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-            }
-
-            Section("Overlays and meetings") {
-                Toggle("Demo Mode", isOn: Binding(
-                    get: { model.demoMode },
-                    set: { model.setDemoMode($0) }
-                ))
-                Text("Allows the dictation indicator, meeting capsule, and history picker to appear in screen sharing. Resets when you quit BellaVox.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                Toggle("Request to hide overlays from screen shares", isOn: $model.settings.hideOverlaysFromScreenSharing)
-                    .disabled(model.demoMode)
-                Text("Some screen-sharing apps ignore this setting. Meetings and Settings windows are shareable either way.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                Toggle("Offer to record when a call starts", isOn: $model.settings.offerToRecordCalls)
-                Text("Shows a \u{201C}Call detected\u{201D} capsule when an app such as Zoom, Teams or FaceTime starts using the microphone. Nothing records until you click Start Recording.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                Text("Calendar: \(calendarStatus)")
-                CalendarAccessControls(model: model)
-                Text("With calendar access, meetings are named after the current event and list its attendees. Calendar data stays on this Mac.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                Toggle(isOn: $model.settings.showCalendarReminders) {
-                    Text("Calendar meeting reminders")
-                    Text(model.calendarAccess == .granted
-                         ? "Shows a capsule shortly before a calendar meeting with a call link starts, with Join & Record, Record and Dismiss. Nothing records until you click."
-                         : "Works only after you allow Calendar access above; BellaVox never asks for it on its own. Nothing records until you click.")
-                }
-                Toggle(isOn: $model.settings.liveRollingTranscription) {
-                    Text("Live rolling transcription")
-                    Text("Transcribes meetings on this Mac while they record, so the Meetings window, Copy Transcript and AI agents (MCP or lvtool) can read a provisional draft before you stop. The final transcript with speaker labels still replaces it after Stop. Turn off to transcribe only after the meeting ends.")
-                }
-                Toggle(isOn: $model.settings.autoExportMarkdown) {
-                    Text("Automatically export Markdown")
-                    Text("After each meeting is finalized (and after notes or edits change), BellaVox writes or updates one Markdown file per meeting in the folder below. Off by default.")
-                }
-                LabeledContent {
-                    Button("Choose Folder\u{2026}") { model.chooseAutoExportFolder() }
-                } label: {
-                    Text("Export folder")
-                    Text(autoExportFolderDisplay)
-                        .truncationMode(.middle)
-                        .lineLimit(1)
-                        .help(model.settings.autoExportFolderPath ?? "")
-                }
-                if model.settings.autoExportMarkdown && (model.settings.autoExportFolderPath ?? "").isEmpty {
-                    Text("Choose a folder to start exporting.")
-                        .font(.caption)
-                        .foregroundStyle(.orange)
-                }
-                Text("Exported files are ordinary files outside BellaVox: retention never deletes them, so they survive after a meeting expires or is deleted here. Remove them yourself if you no longer need them.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-
-            Section("Pasting") {
-                Toggle("Restore the previous clipboard after pasting", isOn: $model.settings.restoreClipboard)
-            }
-
-            Section("Privacy and retention") {
-                Stepper(Self.retentionLabel("Keep dictation history", days: model.settings.historyRetentionDays), value: $model.settings.historyRetentionDays, in: 0...365)
-                Stepper(Self.retentionLabel("Keep meetings", days: model.settings.meetingRetentionDays), value: $model.settings.meetingRetentionDays, in: 0...3650)
-                Text("Step down to 0 to keep forever. Dictation audio is never stored; only the text is kept.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                Stepper(Self.audioRetentionLabel(days: audioRetentionValue), value: audioRetentionBinding, in: 0...3650)
-                if let pending = audioRetentionDraft, pending != model.settings.meetingAudioRetentionDays {
-                    HStack {
-                        Text("Shorter than now: audio older than \(pending) day\(pending == 1 ? "" : "s") will be deleted.")
-                            .font(.caption)
-                            .foregroundStyle(.orange)
-                        Spacer()
-                        Button("Cancel") { audioRetentionDraft = nil }
-                            .controlSize(.small)
-                        Button("Apply\u{2026}") { confirmAudioRetention = true }
-                            .controlSize(.small)
-                    }
-                }
-                Text("Meeting audio can expire sooner than its transcript. After that, segments can't be played back and the meeting can't be reprocessed; transcripts, edits, notes and chapters stay. 0 keeps audio as long as the meeting.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-
-            Section("Vocabulary") {
-                Text("Teach BellaVox names and terms. \u{201C}Spell as\u{201D} is the exact spelling to use. Add \u{201C}Misheard as\u{201D} when the model hears it as something else; leave it empty to only fix spelling and capitalization. Matching ignores case and whole words only.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                Grid(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 6) {
-                    GridRow {
-                        Text("Spell as").font(.caption.weight(.semibold))
-                        Text("Misheard as (optional)").font(.caption.weight(.semibold))
-                        Color.clear.frame(width: 16, height: 1)
-                    }
-                    .foregroundStyle(.secondary)
-                    ForEach($model.dictionary) { $entry in
-                        GridRow {
-                            TextField("Spell as", text: $entry.replacement, prompt: Text("e.g. Kubernetes"))
-                                .labelsHidden()
-                            TextField("Misheard as (optional)", text: $entry.heard, prompt: Text("e.g. cooper netties"))
-                                .labelsHidden()
-                            Button {
-                                model.dictionary.removeAll { $0.id == entry.id }
-                            } label: {
-                                Image(systemName: "minus.circle")
-                            }
-                            .buttonStyle(.borderless)
-                            .accessibilityLabel("Remove entry")
+    private var output: some View {
+        Group {
+            SettingsGroup(title: "Dictation") {
+                SettingsRow("Style", detail: Self.styleDescription(model.settings.dictationStyle)) {
+                    Picker("Style", selection: $model.settings.dictationStyle) {
+                        ForEach(DictationStyle.allCases, id: \.self) { style in
+                            Text(Self.styleName(style)).tag(style)
                         }
                     }
+                    .labelsHidden()
+                    .fixedSize()
                 }
-                HStack {
-                    Button("Add Word") {
-                        model.dictionary.append(DictionaryEntry(heard: "", replacement: ""))
-                    }
-                    Spacer()
-                    Button("Import CSV…") { model.importVocabularyCSV() }
-                    Button("Export CSV…") { model.exportVocabularyCSV() }
-                        .disabled(model.dictionary.isEmpty)
+                .id("Style")
+                SettingsRow("Remove filler words", detail: "Remove hesitations such as “um” and “uh.”") {
+                    rowToggle("Remove filler words", $model.settings.removeFillerWords)
+                        .disabled(model.settings.dictationStyle == .verbatim)
                 }
-                if let message = model.vocabularyMessage {
-                    Text(message).font(.caption).foregroundStyle(.secondary)
+                SettingsRow("Spoken formatting", detail: "Apply phrases such as “new line.”") {
+                    rowToggle("Spoken formatting", $model.settings.spokenFormatting)
+                        .disabled(model.settings.dictationStyle == .verbatim)
+                }
+                SettingsRow("Apple Intelligence cleanup", detail: cleanupDescription) {
+                    rowToggle("Apple Intelligence cleanup", $model.settings.appleIntelligenceCleanup)
+                }
+                .id("Apple Intelligence cleanup")
+                SettingsRow("Restore clipboard after pasting") {
+                    rowToggle("Restore clipboard after pasting", $model.settings.restoreClipboard)
                 }
             }
-
-            Section("Per-app rules") {
-                Text("Override the dictation style for one app, add a signature line, or skip Apple Intelligence cleanup there. Most specific matching rule wins; when two rules match equally, the one higher in the list wins.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                ForEach($model.settings.output.appRules) { $rule in
-                    AppRuleEditor(rule: $rule) {
-                        model.settings.output.appRules.removeAll { $0.id == rule.id }
-                    }
+            SettingsGroup(title: "Customization") {
+                SettingsRow("Vocabulary", detail: "Set spellings for names and terms.") {
+                    Button("Manage…") { model.openVocabulary() }
                 }
-                Menu("Add Rule") {
-                    Button("Custom Rule") {
-                        model.settings.output.appRules.append(AppOutputRule(name: "New rule"))
-                    }
-                    let apps = Self.runningApps()
-                    if !apps.isEmpty {
-                        Divider()
-                        ForEach(apps, id: \.bundleID) { app in
-                            Button(app.name) {
-                                model.settings.output.appRules.append(AppOutputRule(name: app.name, bundleIdentifier: app.bundleID))
-                            }
-                        }
-                    }
-                }
-                .fixedSize()
-            }
-
-            Section("History") {
-                LabeledContent("\(model.history.count) dictation(s) stored") {
-                    HStack {
-                        Button("Open History…") { model.openHistory() }
-                        Button("Delete All…", role: .destructive) { confirmPurge = true }
-                            .disabled(model.history.isEmpty)
-                    }
+                SettingsRow("Per-app rules", detail: "Set output style and signatures by app.") {
+                    Button("Manage…") { model.windows.navigation.sheet = .appRules }
                 }
             }
         }
-        .formStyle(.grouped)
-        .onChange(of: model.settings) { _, _ in model.persistSettings() }
-        .onChange(of: model.dictionary) { _, _ in model.persistDictionary() }
-        .onDisappear { model.cancelRecordingCopyShortcut() }
-        .alert("Delete older meeting audio?", isPresented: $confirmAudioRetention) {
-            Button("Delete Older Audio", role: .destructive) {
-                if let pending = audioRetentionDraft { model.updateAudioRetentionDays(pending) }
-                audioRetentionDraft = nil
-            }
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            Text("Meeting audio older than \(audioRetentionDraft ?? 0) day\(audioRetentionDraft == 1 ? "" : "s") will be deleted from this Mac, now and from then on. Expired audio can't be replayed or reprocessed. Transcripts, edits, notes and chapters are kept. This cannot be undone.")
-        }
-        .confirmationDialog("Delete all dictation history?", isPresented: $confirmPurge) {
-            Button("Delete All", role: .destructive) { Task { await model.deleteAllHistory() } }
-        } message: {
-            Text("This cannot be undone.")
-        }
     }
 
-    /// The audio retention shown by the stepper: a pending (unconfirmed) shorter value, or the
-    /// saved one.
-    private var audioRetentionValue: Int {
-        audioRetentionDraft ?? model.settings.meetingAudioRetentionDays
-    }
-
-    /// Lengthening or disabling applies at once; shortening the effective window is held until
-    /// the user confirms it.
-    private var audioRetentionBinding: Binding<Int> {
-        Binding(
-            get: { audioRetentionValue },
-            set: { newValue in
-                let saved = model.settings.meetingAudioRetentionDays
-                if Self.shortensAudioRetention(from: saved, to: newValue, meetingDays: model.settings.meetingRetentionDays) {
-                    audioRetentionDraft = newValue
-                } else {
-                    audioRetentionDraft = nil
-                    model.updateAudioRetentionDays(newValue)
-                }
-            }
-        )
-    }
-
-    /// Days audio is actually kept (nil = forever): the audio window capped by meeting retention.
-    static func effectiveAudioDays(_ audioDays: Int, meetingDays: Int) -> Int? {
-        let meeting = meetingDays > 0 ? meetingDays : nil
-        guard audioDays > 0 else { return meeting }
-        return min(audioDays, meeting ?? audioDays)
-    }
-
-    /// True when `new` keeps audio for less time than `old` (e.g. 0 with meetings kept forever → 30).
-    static func shortensAudioRetention(from old: Int, to new: Int, meetingDays: Int) -> Bool {
-        guard let newDays = effectiveAudioDays(new, meetingDays: meetingDays) else { return false }
-        guard let oldDays = effectiveAudioDays(old, meetingDays: meetingDays) else { return true }
-        return newDays < oldDays
-    }
-
-    /// "Keep meeting audio: Same as meetings" for 0, otherwise "Keep meeting audio for 30 days".
-    static func audioRetentionLabel(days: Int) -> String {
-        days <= 0 ? "Keep meeting audio: Same as meetings" : "Keep meeting audio for \(days) day\(days == 1 ? "" : "s")"
-    }
-
-    private var autoExportFolderDisplay: String {
-        guard let path = model.settings.autoExportFolderPath, !path.isEmpty else { return "No folder chosen" }
-        return (path as NSString).abbreviatingWithTildeInPath
-    }
-
-    /// "Keep meetings: Forever" for 0, otherwise "Keep meetings for 90 days".
-    static func retentionLabel(_ prefix: String, days: Int) -> String {
-        days <= 0 ? "\(prefix): Forever" : "\(prefix) for \(days) day\(days == 1 ? "" : "s")"
-    }
-
-    private var calendarStatus: String {
-        if model.requestingCalendarAccess { return "waiting for macOS…" }
-        switch model.calendarAccess {
-        case .granted: return "allowed (read access is on)"
-        case .notDetermined: return model.calendarAccessRequestUnresolved ? "not granted" : "not set up"
-        case .writeOnly: return "add-only access (full access needed)"
-        case .denied: return "not allowed"
-        }
-    }
-
-    private var cleanupStatus: String {
+    private var cleanupDescription: String {
         switch model.cleanupAvailability {
-        case .available: return "Available. If cleanup is slow, fails or changes your words, the original text is pasted."
-        case .disabledByUser: return "Off. Dictation uses the built-in text rules only."
-        case .unavailable(let reason): return "Unavailable on this Mac (\(reason)). Dictation still works without it."
+        case .available: "Polish dictation and generate meeting notes on this Mac."
+        case .disabledByUser: "Use on-device rewriting for the Polished style."
+        case .unavailable(let reason): "Unavailable on this Mac (\(reason))."
         }
     }
 
-    /// Regular (Dock) apps currently running, for quick per-app rules. BellaVox itself excluded.
+    private var copyStatusDescription: String? {
+        if model.recordingCopyShortcut { return "Press a Control or Command combination, or Esc to cancel." }
+        switch model.copyShortcutStatus {
+        case .pausedForEnhancedMode: return "Resumes if Accessibility access is removed."
+        case .conflict: return "This combination is already in use."
+        case .unavailable: return "macOS could not register this combination."
+        default: return nil
+        }
+    }
     static func runningApps() -> [(name: String, bundleID: String)] {
         let own = Bundle.main.bundleIdentifier
         var seen = Set<String>()
@@ -426,38 +217,361 @@ struct SettingsView: View {
         }
     }
 
-    static func triggerName(_ trigger: HotkeyConfiguration.Trigger) -> String {
-        switch trigger {
-        case .rightOption: return "Right Option"
-        case .rightCommand: return "Right Command"
-        case .function: return "Fn"
-        case .leftControlOption: return "Left Control + Option"
-        }
+}
+
+struct PaneHeader<Actions: View>: View {
+    let title: String
+    @ViewBuilder var actions: Actions
+
+    init(_ title: String, @ViewBuilder actions: () -> Actions) {
+        self.title = title
+        self.actions = actions()
     }
 
-    static func copyShortcutDetail(
-        status: CopyShortcutStatus,
-        configured: CopyShortcutConfiguration,
-        enhancedTrigger: String
-    ) -> String? {
-        switch status {
-        case .enabled:
-            return nil
-        case .disabled:
-            return "Menu bar Start/Stop Dictation remains available."
-        case .pausedForEnhancedMode:
-            return "Enhanced Mode is active (\(enhancedTrigger)), so \(configured.displayString) is paused to avoid duplicate triggers. It resumes automatically if Enhanced Mode is turned off or Accessibility is revoked."
-        case .recording:
-            return "Press a key combination that includes Control (⌃) or Command (⌘), or press Esc to cancel."
-        case .conflict(let shortcut, .systemShortcut):
-            return "\(shortcut.displayString) conflicts with an enabled macOS system shortcut (left unchanged). Choose another shortcut or use Start/Stop Dictation in the menu bar."
-        case .conflict(let shortcut, .alreadyInUse):
-            return "\(shortcut.displayString) is already registered by another app or macOS. Choose another shortcut, close the other app and click Retry, or use the menu bar."
-        case .unavailable(let shortcut, .invalidShortcut(let issue)):
-            return "\(shortcut.displayString): \(issue.userMessage) Menu bar dictation remains available."
-        case .unavailable(let shortcut, .registrationFailed(let code)):
-            return "\(shortcut.displayString) could not be registered with macOS (OSStatus \(code)). Choose another shortcut or use Start/Stop Dictation in the menu bar."
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                Text(title).font(.title3.weight(.semibold)).accessibilityAddTraits(.isHeader)
+                Spacer(minLength: 8)
+                actions
+            }
+            .controlSize(.small)
+            .padding(.horizontal, 20)
+            .frame(height: 46)
+            Divider()
         }
+    }
+}
+
+extension PaneHeader where Actions == EmptyView {
+    init(_ title: String) { self.init(title) { EmptyView() } }
+}
+
+struct SettingsGroup<Content: View>: View {
+    var title: String
+    @ViewBuilder var content: Content
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Text(title)
+                .font(.headline)
+                .padding(.bottom, 7)
+                .accessibilityAddTraits(.isHeader)
+            Divider()
+            content
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+struct SettingsRow<Control: View>: View {
+    let title: String
+    let detail: String?
+    let control: Control
+
+    init(_ title: String, detail: String? = nil, @ViewBuilder control: () -> Control) {
+        self.title = title
+        self.detail = detail
+        self.control = control()
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 14) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title)
+                    if let detail {
+                        Text(detail).font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+                Spacer(minLength: 6)
+                control
+                    .controlSize(.small)
+            }
+            .padding(.vertical, 7)
+            .frame(minHeight: 34)
+            Divider()
+        }
+    }
+}
+
+private func rowToggle(_ title: String, _ binding: Binding<Bool>) -> some View {
+    Toggle(title, isOn: binding).labelsHidden().toggleStyle(.switch)
+}
+
+struct SettingsSearchView: View {
+    let navigation: DesktopNavigation
+    @Environment(\.dismiss) private var dismiss
+    @FocusState private var focused: Bool
+    @ViewState private var query = ""
+
+    private struct Result: Identifiable {
+        let title: String
+        let pane: DesktopPane
+        var anchor: String?
+        var sheet: DesktopSheet?
+        var keywords = ""
+        var id: String { title }
+    }
+
+    private let catalog: [Result] = [
+        Result(title: "Accessibility", pane: .general, anchor: "Accessibility", keywords: "permissions auto paste"),
+        Result(title: "Microphone", pane: .general, anchor: "Microphone", keywords: "permission capture"),
+        Result(title: "Copy-mode shortcut", pane: .general, anchor: "Copy-mode shortcut", keywords: "hotkey keybind"),
+        Result(title: "Push-to-talk key", pane: .general, anchor: "Push-to-talk key"),
+        Result(title: "Paste Last shortcut", pane: .general, anchor: "Paste Last shortcut", keywords: "picker browse clipboard"),
+        Result(title: "Show Dock icon", pane: .general, anchor: "Show Dock icon"),
+        Result(title: "Demo Mode", pane: .general, anchor: "Demo Mode", keywords: "privacy screen sharing overlays"),
+        Result(title: "Setup Assistant", pane: .general, anchor: "Setup Assistant", keywords: "onboarding"),
+        Result(title: "Dictation style", pane: .output, anchor: "Style", keywords: "spoken formatting fillers"),
+        Result(title: "Apple Intelligence cleanup", pane: .output, anchor: "Apple Intelligence cleanup"),
+        Result(title: "Vocabulary", pane: .output, sheet: .vocabulary, keywords: "terms dictionary spelling"),
+        Result(title: "Per-app rules", pane: .output, sheet: .appRules, keywords: "signature output"),
+        Result(title: "Meeting Settings", pane: .meetings, sheet: .meetingSettings, keywords: "calendar export retention recording"),
+        Result(title: "History", pane: .history, keywords: "dictation retention"),
+        Result(title: "Speech Models", pane: .models, keywords: "parakeet sortformer import"),
+    ]
+
+    var body: some View {
+        let results = catalog.filter { entry in
+            query.split(whereSeparator: \.isWhitespace).allSatisfy {
+                "\(entry.title) \(entry.pane.rawValue) \(entry.keywords)".localizedCaseInsensitiveContains(String($0))
+            }
+        }
+        VStack(spacing: 10) {
+            TextField("Find a setting…", text: $query)
+                .focused($focused)
+                .onSubmit { if let first = results.first { choose(first) } }
+            if results.isEmpty {
+                ContentUnavailableView("No matching settings", systemImage: "magnifyingglass")
+            } else {
+                ScrollView {
+                    VStack(spacing: 2) {
+                        ForEach(results) { result in
+                            Button { choose(result) } label: {
+                                HStack {
+                                    Text(result.title)
+                                    Spacer()
+                                    Text(result.pane.rawValue).foregroundStyle(.secondary)
+                                }
+                                .padding(6)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+            }
+        }
+        .padding(16)
+        .frame(width: 440, height: 330)
+        .onAppear { focused = true }
+        .onExitCommand { dismiss() }
+    }
+
+    private func choose(_ result: Result) {
+        navigation.select(result.pane, anchor: result.anchor)
+        navigation.sheet = nil
+        navigation.sheetAfterDismissal = result.sheet
+    }
+}
+
+struct VocabularySheet: View {
+    @Bindable var model: AppModel
+    let addTerm: Bool
+    @Environment(\.dismiss) private var dismiss
+    @FocusState private var focusedTerm: UUID?
+
+    var body: some View {
+        VStack(spacing: 0) {
+            PaneHeader("Vocabulary") { Button("Done") { dismiss() }.keyboardShortcut(.defaultAction) }
+            ScrollViewReader { proxy in
+                ScrollView {
+                    Grid(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 8) {
+                        GridRow {
+                            Text("Spell as")
+                            Text("Misheard as (optional)")
+                            Color.clear.frame(width: 20, height: 1)
+                        }
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        ForEach($model.dictionary) { $entry in
+                            GridRow {
+                                TextField("Spell as", text: $entry.replacement)
+                                    .focused($focusedTerm, equals: entry.id)
+                                TextField("Misheard as", text: $entry.heard)
+                                Button {
+                                    model.dictionary.removeAll { $0.id == entry.id }
+                                } label: {
+                                    Image(systemName: "minus.circle")
+                                }
+                                .buttonStyle(.borderless)
+                                .accessibilityLabel("Remove term")
+                            }
+                            .id(entry.id)
+                        }
+                    }
+                    .padding(16)
+                }
+                .onChange(of: focusedTerm) { _, id in if let id { proxy.scrollTo(id) } }
+            }
+            Divider()
+            HStack {
+                Button("Add Term") { append() }
+                Spacer()
+                Button("Import CSV…") { model.importVocabularyCSV() }
+                Button("Export CSV…") { model.exportVocabularyCSV() }.disabled(model.dictionary.isEmpty)
+            }
+            .padding(14)
+            if let message = model.vocabularyMessage {
+                Text(message).font(.caption).foregroundStyle(.secondary).padding(.bottom, 10)
+            }
+        }
+        .frame(width: 570, height: 370)
+        .onAppear { if addTerm { append() } }
+        .onExitCommand { dismiss() }
+    }
+
+    private func append() {
+        let entry = DictionaryEntry(heard: "", replacement: "")
+        model.dictionary.append(entry)
+        focusedTerm = entry.id
+    }
+}
+
+struct AppRulesSheet: View {
+    @Bindable var model: AppModel
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        VStack(spacing: 0) {
+            PaneHeader("Per-app rules") { Button("Done") { dismiss() }.keyboardShortcut(.defaultAction) }
+            if model.settings.output.appRules.isEmpty {
+                ContentUnavailableView("No app rules", systemImage: "app.badge", description: Text("Add a rule to customize dictation for an app."))
+            } else {
+                ScrollView {
+                    VStack(spacing: 8) {
+                        ForEach($model.settings.output.appRules) { $rule in
+                            AppRuleEditor(rule: $rule) {
+                                model.settings.output.appRules.removeAll { $0.id == rule.id }
+                            }
+                            Divider()
+                        }
+                    }
+                    .padding(16)
+                }
+            }
+            HStack {
+                Menu("Add Rule") {
+                    Button("Custom Rule") {
+                        model.settings.output.appRules.append(AppOutputRule(name: "New rule"))
+                    }
+                    ForEach(SettingsView.runningApps(), id: \.bundleID) { app in
+                        Button(app.name) {
+                            model.settings.output.appRules.append(AppOutputRule(name: app.name, bundleIdentifier: app.bundleID))
+                        }
+                    }
+                }
+                .fixedSize()
+                Spacer()
+            }
+            .padding(14)
+        }
+        .frame(width: 580, height: 420)
+        .onExitCommand { dismiss() }
+    }
+}
+
+struct MeetingSettingsSheet: View {
+    @Bindable var model: AppModel
+    @Environment(\.dismiss) private var dismiss
+    @ViewState private var pendingAudioDays: Int?
+
+    var body: some View {
+        VStack(spacing: 0) {
+            PaneHeader("Meeting Settings") { Button("Done") { dismiss() }.keyboardShortcut(.defaultAction) }
+            ScrollView {
+                VStack(alignment: .leading, spacing: 18) {
+                    SettingsGroup(title: "Recording") {
+                        SettingsRow("Offer to record calls", detail: "Show a recording offer when a call starts.") {
+                            rowToggle("Offer to record calls", $model.settings.offerToRecordCalls)
+                        }
+                        SettingsRow("Live transcription", detail: "Generate a draft transcript during recording.") {
+                            rowToggle("Live transcription", $model.settings.liveRollingTranscription)
+                        }
+                        SettingsRow("Calendar access", detail: "Use meeting titles, attendees and call links.") {
+                            if model.calendarAccess == .granted {
+                                Label("Allowed", systemImage: "checkmark.circle").foregroundStyle(.secondary)
+                            } else {
+                                CalendarAccessControls(model: model)
+                            }
+                        }
+                        SettingsRow("Calendar reminders", detail: "Offer to join or record before a meeting starts.") {
+                            rowToggle("Calendar reminders", $model.settings.showCalendarReminders)
+                                .disabled(model.calendarAccess != .granted)
+                        }
+                    }
+                    SettingsGroup(title: "Audio") {
+                        SettingsRow("System audio", detail: model.systemAudioTestMessage ?? "Check if macOS is sending system audio.") {
+                            Button(model.testingSystemAudio ? "Testing…" : "Test System Audio") {
+                                model.testSystemAudio()
+                            }
+                            .disabled(model.testingSystemAudio)
+                            Button("Privacy Settings…") { model.openSystemSettings(.screenAndAudioCapture) }
+                        }
+                    }
+                    SettingsGroup(title: "Storage") {
+                        SettingsRow("Export Markdown", detail: "Save finalized transcripts to a local folder.") {
+                            rowToggle("Export Markdown", $model.settings.autoExportMarkdown)
+                        }
+                        SettingsRow("Export folder", detail: model.settings.autoExportFolderPath ?? "No folder chosen") {
+                            Button("Choose…") { model.chooseAutoExportFolder() }
+                        }
+                        SettingsRow("Meetings") {
+                            RetentionMenu(days: model.settings.meetingRetentionDays) { model.settings.meetingRetentionDays = $0 }
+                        }
+                        SettingsRow("Meeting audio", detail: "Expired audio can’t be played or reprocessed.") {
+                            RetentionMenu(days: model.settings.meetingAudioRetentionDays, foreverLabel: "Same as meetings") { days in
+                                if RetentionChoices.shortensAudio(from: model.settings.meetingAudioRetentionDays, to: days, meetingDays: model.settings.meetingRetentionDays) {
+                                    pendingAudioDays = days
+                                } else {
+                                    model.updateAudioRetentionDays(days)
+                                }
+                            }
+                        }
+                        if let days = pendingAudioDays {
+                            InlineDeletePrompt(title: "Delete meeting audio older than \(days) days?", confirmTitle: "Delete Older Audio") {
+                                pendingAudioDays = nil
+                            } confirm: {
+                                model.updateAudioRetentionDays(days)
+                                pendingAudioDays = nil
+                            }
+                        }
+                    }
+                }
+                .padding(16)
+            }
+        }
+        .frame(width: 595, height: 470)
+        .onExitCommand {
+            if pendingAudioDays != nil { pendingAudioDays = nil } else { dismiss() }
+        }
+    }
+}
+
+struct RetentionMenu: View {
+    let days: Int
+    var foreverLabel = "Kept forever"
+    let choose: (Int) -> Void
+
+    var body: some View {
+        Picker("Retention", selection: Binding(get: { days }, set: { choose($0) })) {
+            ForEach(RetentionChoices.days(including: days), id: \.self) { option in
+                Text(option == 0 ? foreverLabel : RetentionChoices.label(option)).tag(option)
+            }
+        }
+        .labelsHidden()
+        .fixedSize()
     }
 }
 
