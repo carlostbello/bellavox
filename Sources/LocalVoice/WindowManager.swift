@@ -68,7 +68,11 @@ final class WindowManager: NSObject, NSWindowDelegate {
         #else
         let isolatedQA = false
         #endif
-        if autosave && !isolatedQA { window.setFrameAutosaveName("BellaVox Desktop") }
+        if autosave && !isolatedQA {
+            let frameName = "BellaVox Desktop"
+            window.setFrameUsingName(frameName)
+            window.setFrameAutosaveName(frameName)
+        }
         windows[id] = window
         minimumSizes[ObjectIdentifier(window)] = minSize
         present(window)
