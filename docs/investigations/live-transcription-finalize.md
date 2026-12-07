@@ -134,3 +134,64 @@ LV_REPRO=1 LV_MODELS_DIR="$HOME/Library/Application Support/LocalVoice/Models" \
 LV_REPRO_OUT=/tmp/repro LV_REPRO_TRIALS="off:1722:200:idle:1,on:1722:8:inflight:1" \
 swift test --filter LiveFinalizeReproTests   # + LV_REPRO_AUDIO=<dir with mic.s16/system.s16>
 ```
+
+## B2 pause-aware live and offline pipeline
+
+A three-minute replay used the same two recorded CAF files for the `f1a92d0` baseline and
+the new pipeline. macOS `say` rendered Samantha on the mic and Daniel and Karen on the
+system track. The script includes pauses, simultaneous mic and system speech, and a fast
+monologue whose longer breaths are shortened to exercise the hard-cut fallback. The
+capture harness mixes the system track into the mic at 12% with a 40 ms delay. Both arms
+used Parakeet and Sortformer, fed audio at 8× pace, and stopped immediately after the last
+capture batch.
+
+B2 reused both complete drafts. The finalizer changed system speaker labels while
+preserving each segment's text, ID, bounds and word timings. The B2 live-off arm decoded
+34 chunks, published with the same word error rates, and took 14.2 seconds to finalize.
+
+| Measure | Track | Baseline | B2 |
+| --- | --- | ---: | ---: |
+| Live and final text and boundaries equal | Mic | No | Yes |
+| Live and final text and boundaries equal | System | No | Yes |
+| Live word error rate | Mic | 6.29% | 1.26% |
+| Final word error rate | Mic | 10.69% | 1.26% |
+| Live word error rate | System | 1.67% | 1.25% |
+| Final word error rate | System | 1.67% | 1.25% |
+| Estimated mid-word chunk ends | Mic | 2 / 23 | 0 / 19 |
+| Estimated mid-word chunk ends | System | 3 / 15 | 2 / 14 |
+| ASR calls during finalize | Both | 14 | 0 |
+| Finalize wall time | Both | 11.1 s | 5.3 s |
+
+Word error rate uses each track's TTS script. The seam count estimates where an audible
+ASR chunk ends inside a word. Both arms use the baseline offline word alignment, with
+the cut at least 40 ms inside an estimated word and at least −55 dBFS in 10 ms of clean
+TTS on both sides of the cut. The acoustic check rejects word timings that extend into
+silence. The remaining two estimated B2 cuts were hard cuts on the system track, and
+both transcripts contain the whole word after stitching. During the monologue, the
+system track decoded 45.14–59.14 s and 57.14–73.14 s with the expected two-second overlap.
+The baseline's window boundaries vary slightly with the rolling poll timing.
+
+The 28m42s synthetic recording was finalized from CAF with no live draft. The
+production offline finalizer made 192 real Parakeet calls in 27.5 seconds, with no
+decoder-limit failures, and published the derived transcript. Unit tests exercise
+decoder retries, draft recovery and Slack floor-switch timing. The Slack Accessibility
+adapter was built and tested at its capture and chunking boundaries. A live Slack
+huddle was outside this replay.
+
+Reproduce on macOS with the three named voices and the provisioned models. Use the
+same generated fixture for both builds. To measure a pre-B2 revision, copy the test
+harness and `WordErrorRate.swift` into that checkout and omit the read of
+`draft.completeBySource`, which B2 adds. Save the baseline JSON on its own run, then
+use it as the fixed seam reference for the B2 run.
+
+```sh
+swift Scripts/make-pause-meeting.swift /tmp/pause-audio
+export LV_REPRO=1 LV_REPRO_AUDIO=/tmp/pause-audio
+export LV_MODELS_DIR="$HOME/Library/Application Support/LocalVoice/Models"
+export LV_REPRO_TRIALS=on:180:8:immediate:0,off:180:8:immediate:0
+export LV_REPRO_EXPECT_REUSE=1
+export LV_REPRO_SEAM_REFERENCE=/tmp/pause-before/00-on-180s-x8.0-immediate-s0.json
+export LV_REPRO_OUT=/tmp/pause-after
+swift test --filter LiveFinalizeReproTests \
+  -Xswiftc -plugin-path -Xswiftc /Library/Developer/CommandLineTools/usr/lib/swift/host/plugins/testing
+```
