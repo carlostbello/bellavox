@@ -14,9 +14,9 @@ public struct TimeRange: Sendable, Equatable, Hashable {
 
 /// Builds transcript segments from attributed words of one track. Pure.
 ///
-/// A new segment starts when the attribution changes, when the pause between words exceeds
+/// A new segment starts when the pause between words exceeds
 /// `maxPauseSeconds`, when a capture gap lies between two words, after a sentence end, or when a
-/// segment would exceed `maxSegmentSeconds`.
+/// segment would exceed `maxSegmentSeconds`. One speaker is chosen per segment by word duration.
 ///
 /// Segment ids are stable: `"\(source.rawValue)-\(Int(start * 1000))"`, so reprocessing with the
 /// same output re-anchors user edits. A colliding id (two segments starting in the same
@@ -53,13 +53,18 @@ public enum SegmentBuilder {
         var segments: [TranscriptSegment] = []
         var usedIDs = Set<String>()
         var current: [TimedWord] = []
-        var currentAttribution: Attribution?
+        var speakerDurations: [SpeakerKey: Double] = [:]
+        var speakerOrder: [SpeakerKey] = []
 
         func flush() {
-            guard let first = current.first, let last = current.last, let attribution = currentAttribution else {
-                current.removeAll()
-                currentAttribution = nil
-                return
+            guard let first = current.first, let last = current.last else { return }
+            let attribution: Attribution
+            if source == .microphone {
+                attribution = DiarizationAlignment.microphone
+            } else if let speaker = speakerOrder.max(by: { speakerDurations[$0, default: 0] < speakerDurations[$1, default: 0] }) {
+                attribution = .speaker(speaker)
+            } else {
+                attribution = .unknown(source)
             }
             var id = segmentID(source: source, start: first.start)
             if usedIDs.contains(id) {
@@ -71,20 +76,23 @@ public enum SegmentBuilder {
             let text = current.map(\.text).joined(separator: " ")
             segments.append(TranscriptSegment(id: id, source: source, attribution: attribution, start: first.start, end: max(first.start, last.end), text: text, words: current))
             current.removeAll()
-            currentAttribution = nil
+            speakerDurations.removeAll(keepingCapacity: true)
+            speakerOrder.removeAll(keepingCapacity: true)
         }
 
         for (index, word) in words.enumerated() {
-            let attribution = attrs[index]
-            if let last = current.last, let first = current.first, let active = currentAttribution {
+            if let last = current.last, let first = current.first {
                 let pause = word.start - last.end
                 let crossesGap = gaps.contains { $0.start < word.start && $0.end > last.end }
                 let tooLong = word.end - first.start > options.maxSegmentSeconds
-                if attribution != active || pause > options.maxPauseSeconds || crossesGap || endsSentence(last.text) || tooLong {
+                if pause > options.maxPauseSeconds || crossesGap || endsSentence(last.text) || tooLong {
                     flush()
                 }
             }
-            if current.isEmpty { currentAttribution = attribution }
+            if source == .systemAudio, case .speaker(let key) = attrs[index], key.source == source {
+                if speakerDurations[key] == nil { speakerOrder.append(key) }
+                speakerDurations[key, default: 0] += word.end - word.start
+            }
             current.append(word)
         }
         flush()
