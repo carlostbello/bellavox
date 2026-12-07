@@ -148,7 +148,7 @@ public actor DictationCoordinator {
             await cancel(at: at, discard: discard)
         case .mute(let muted, let at):
             await mute(muted, at: at)
-        case .cancelArmed, .openPasteLastPicker:
+        case .cancelArmed, .pasteLastShortcut:
             // UI signals carried on the intent stream; the app layer reacts to them.
             break
         }

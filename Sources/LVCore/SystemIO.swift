@@ -42,6 +42,12 @@ public enum DictationMode: String, Sendable, Codable, Equatable {
 }
 
 /// High-level intents produced by the hotkey state machine (LVInput) for the dictation coordinator.
+public enum PasteLastShortcutEvent: Sendable, Equatable {
+    case pressed(at: HostTime)
+    case released(held: Bool)
+    case cancelled
+}
+
 public enum DictationIntent: Sendable, Equatable {
     /// Trigger pressed in idle: start capturing now (target identity is captured at this moment).
     case start(at: HostTime)
@@ -56,9 +62,8 @@ public enum DictationIntent: Sendable, Equatable {
     /// First Esc during a long dictation when confirmation is on: nothing is cancelled yet; a
     /// second Esc within `HotkeyConfiguration.cancelConfirmWindowSeconds` cancels. UI hint only.
     case cancelArmed(at: HostTime)
-    /// The global Paste Last picker shortcut (Option-Shift-V) was pressed. UI signal only; the
-    /// dictation coordinator ignores it.
-    case openPasteLastPicker
+    /// Option-Shift-V gesture edges owned by the picker, outside the dictation coordinator.
+    case pasteLastShortcut(PasteLastShortcutEvent)
 }
 
 public struct HotkeyConfiguration: Sendable, Codable, Equatable {
@@ -77,7 +82,7 @@ public struct HotkeyConfiguration: Sendable, Codable, Equatable {
     public var escapeCancels: Bool
     /// Require a second Esc to discard a dictation longer than `longDictationSeconds`.
     public var confirmLongCancel: Bool
-    /// Recognize Option-Shift-V system-wide to open the Paste Last picker.
+    /// Recognize Option-Shift-V system-wide to paste on tap or browse on hold.
     public var pasteLastPickerShortcut: Bool
     public init(trigger: Trigger = .rightOption, holdThresholdSeconds: Double = 0.25, tapTogglesHandsFree: Bool = true, holdSpaceToMute: Bool = true, escapeCancels: Bool = true, confirmLongCancel: Bool = true, pasteLastPickerShortcut: Bool = true) {
         self.trigger = trigger

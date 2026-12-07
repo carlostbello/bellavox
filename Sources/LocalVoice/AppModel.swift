@@ -210,6 +210,7 @@ final class AppModel {
             onEnhancedStopped: { [weak self] in
                 self?.intentTask?.cancel()
                 self?.intentTask = nil
+                self?.pasteLastPicker?.resetShortcut()
             }
         )
         services.copyHotkeys.setTriggerHandler { [weak self] in
@@ -487,9 +488,8 @@ final class AppModel {
         await services.coordinator.toggleManual()
     }
 
-    func pasteLast() async {
-        // Let the menu close so focus is back on the user's app before the safety gates run.
-        try? await Task.sleep(for: .milliseconds(200))
+    func pasteLast(fromMenu: Bool = true) async {
+        if fromMenu { try? await Task.sleep(for: .milliseconds(200)) }
         await services.coordinator.pasteLast()
     }
 
@@ -525,8 +525,8 @@ final class AppModel {
                 switch intent {
                 case .cancelArmed:
                     await self?.hud?.showHint("Press Esc again to discard")
-                case .openPasteLastPicker:
-                    await self?.openPasteLastPicker()
+                case .pasteLastShortcut(let event):
+                    await self?.pasteLastPicker?.handleShortcut(event)
                 default:
                     break
                 }
