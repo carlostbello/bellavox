@@ -630,6 +630,8 @@ struct MeetingEditorView: View {
     @ViewBuilder
     private func transcriptTurn(_ turn: TranscriptTurn, first: MeetingRow, sentences: [MeetingRow], document: MeetingDocumentModel) -> some View {
         let live = document.isLiveDraft || isCurrentlyRecording
+        // A one-sentence finalized turn edits in place: its controls share the turn header.
+        let inlineEditor = !isCurrentlyRecording && !live && sentences.count == 1
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 8) {
                 Text(turn.speakerLabel).font(.callout.weight(.semibold))
@@ -637,17 +639,17 @@ struct MeetingEditorView: View {
                 Text(TranscriptExporter.clock(turn.start))
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(.secondary)
-                Spacer()
-            }
-            if isCurrentlyRecording {
-                transcriptTurnText(turn)
-            } else if sentences.count == 1 {
-                if live {
-                    transcriptTurnText(turn)
-                    playButton(first, document: document)
+                if inlineEditor {
+                    rowControls(first, document: document, showTime: false)
                 } else {
-                    editableRow(first, document: document, showTime: false)
+                    if live, !isCurrentlyRecording, sentences.count == 1 { playButton(first, document: document) }
+                    Spacer()
                 }
+            }
+            if inlineEditor {
+                rowEditor(first, document: document)
+            } else if isCurrentlyRecording || sentences.count == 1 {
+                transcriptTurnText(turn)
             } else {
                 DisclosureGroup {
                     ForEach(sentences) { row in
@@ -699,38 +701,46 @@ struct MeetingEditorView: View {
 
     private func editableRow(_ row: MeetingRow, document: MeetingDocumentModel, showTime: Bool) -> some View {
         VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 8) {
-                if row.source == .systemAudio { speakerMenu(row, document: document) }
-                if showTime {
-                    Text(TranscriptExporter.clock(row.start))
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                }
-                playButton(row, document: document)
-                if row.isTextEdited {
-                    Text("edited").font(.caption2).foregroundStyle(.secondary)
-                }
-                Spacer()
-                Button {
-                    deleteSegment(row)
-                } label: {
-                    Image(systemName: "trash")
-                }
-                .buttonStyle(.borderless)
-                .foregroundStyle(.secondary)
-                .help("Delete this segment from the transcript. The recording is not changed; Restore All brings it back.")
-                .accessibilityLabel("Delete segment")
-            }
-            TextField("Text", text: draftBinding(row), axis: .vertical)
-                .textFieldStyle(.plain)
-                .focused($focusedRow, equals: row.id)
-                .onSubmit { commitText(row.id) }
+            HStack(spacing: 8) { rowControls(row, document: document, showTime: showTime) }
+            rowEditor(row, document: document)
         }
         .padding(.vertical, 4)
-        .contextMenu {
-            Button("Copy Text") { Task { await model.copy(text: drafts[row.id] ?? row.text) } }
-            Button("Delete Segment", role: .destructive) { deleteSegment(row) }
+    }
+
+    /// Speaker, time, playback, edited marker and delete for one segment (ends with a Spacer).
+    @ViewBuilder
+    private func rowControls(_ row: MeetingRow, document: MeetingDocumentModel, showTime: Bool) -> some View {
+        if row.source == .systemAudio { speakerMenu(row, document: document) }
+        if showTime {
+            Text(TranscriptExporter.clock(row.start))
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(.secondary)
         }
+        playButton(row, document: document)
+        if row.isTextEdited {
+            Text("edited").font(.caption2).foregroundStyle(.secondary)
+        }
+        Spacer()
+        Button {
+            deleteSegment(row)
+        } label: {
+            Image(systemName: "trash")
+        }
+        .buttonStyle(.borderless)
+        .foregroundStyle(.secondary)
+        .help("Delete this segment from the transcript. The recording is not changed; Restore All brings it back.")
+        .accessibilityLabel("Delete segment")
+    }
+
+    private func rowEditor(_ row: MeetingRow, document: MeetingDocumentModel) -> some View {
+        TextField("Text", text: draftBinding(row), axis: .vertical)
+            .textFieldStyle(.plain)
+            .focused($focusedRow, equals: row.id)
+            .onSubmit { commitText(row.id) }
+            .contextMenu {
+                Button("Copy Text") { Task { await model.copy(text: drafts[row.id] ?? row.text) } }
+                Button("Delete Segment", role: .destructive) { deleteSegment(row) }
+            }
     }
 
     private func speakerMenu(_ row: MeetingRow, document: MeetingDocumentModel) -> some View {
