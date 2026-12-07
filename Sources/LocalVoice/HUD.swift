@@ -1,22 +1,15 @@
 import AppKit
 import LVCore
 import LVDictation
+import LVOverlay
 import Observation
 import SwiftUI
-
-/// Non-activating status pill (neon.md §2): never becomes key or main, never activates the app,
-/// joins all Spaces and full-screen apps, and lets clicks pass through except while the
-/// recovery buttons are shown.
-final class HUDPanel: NSPanel {
-    override var canBecomeKey: Bool { false }
-    override var canBecomeMain: Bool { false }
-}
 
 @MainActor
 @Observable
 final class HUDViewModel {
     var state: DictationState = .idle
-    var level: Float = 0
+    var doneAt = Date.distantPast
     /// Short instruction shown instead of the title (e.g. the long-dictation cancel confirmation).
     var hint: String?
     /// Enhanced (Accessibility) mode: hotkey + automatic paste. Otherwise copy mode: no Paste
@@ -42,6 +35,7 @@ enum HUDText {
         case .transcribing: return "Transcribing…"
         case .cleaning: return "Cleaning up…"
         case .delivering: return enhanced ? "Pasting…" : "Copying…"
+        case .delivered: return "Pasted"
         case .copied: return "Copied — press ⌘V to paste"
         case .held(.copyFailed): return "Couldn't copy · use Copy Last in the menu"
         case .held(let reason):
@@ -75,9 +69,9 @@ enum HUDText {
         switch state {
         case .recording(_, true): return "mic.slash.fill"
         case .recording: return "mic.fill"
-        case .transcribing, .cleaning, .delivering: return "waveform"
+        case .transcribing, .cleaning, .delivering: return "ellipsis"
         case .held: return "doc.on.clipboard"
-        case .copied: return "checkmark.circle.fill"
+        case .copied, .delivered: return "checkmark.circle.fill"
         case .noSpeech: return "speaker.slash"
         case .failed, .modelMissing: return "exclamationmark.triangle.fill"
         case .idle: return "waveform"
@@ -86,200 +80,277 @@ enum HUDText {
 }
 
 @MainActor
-private final class HUDMoveRelay {
-    var moved: () -> Void = {}
-}
-
-@MainActor
 final class HUDController {
-    private var panel: HUDPanel
-    private let hosting: NSHostingView<HUDView>
-    private let viewModel: HUDViewModel
-    private let level: @Sendable () -> Float
-    private var levelTask: Task<Void, Never>?
+    private var panel: OverlayPanel
+    private let viewModel = HUDViewModel()
+    private let presence = OverlayPresence()
+    private let displayLink = OverlayDisplayLink()
+    private var rehome = HUDRehome()
     private var hintTask: Task<Void, Never>?
-    /// Where the user dropped the HUD (it can only be dragged while it shows its buttons and so
-    /// already takes clicks); nil keeps the default bottom-centre placement.
+    private var terminalTask: Task<Void, Never>?
     private var userOrigin: NSPoint?
-    /// Lets the view (built before `self` is available) report a drag back to the controller.
-    private let relay = HUDMoveRelay()
-
-    init(level: @escaping @Sendable () -> Float, model: AppModel) {
-        self.level = level
-        let viewModel = HUDViewModel()
-        self.viewModel = viewModel
-        // AppModel owns this controller for the whole app session; strong captures are fine.
-        let view = HUDView(
-            viewModel: viewModel,
-            pasteLast: { Task { await model.pasteLast() } },
-            copyLast: { Task { await model.copyLast() } },
-            dismiss: { Task { await model.dismissHUD() } },
-            moved: { [relay] in relay.moved() }
-        )
-        hosting = NSHostingView(rootView: view)
-        panel = Self.makePanel()
-        panel.sharingType = model.hideOverlaysFromCapture ? .none : .readOnly
-        panel.contentView = hosting
-        relay.moved = { [weak self] in
-            guard let self else { return }
-            self.userOrigin = self.panel.frame.origin
-        }
-    }
-
-    private static func makePanel() -> HUDPanel {
-        let panel = HUDPanel(
-            contentRect: NSRect(x: 0, y: 0, width: 320, height: 48),
-            styleMask: [.borderless, .nonactivatingPanel],
-            backing: .buffered,
-            defer: true
-        )
-        panel.isFloatingPanel = true
-        panel.level = .statusBar
-        panel.hidesOnDeactivate = false
-        panel.isOpaque = false
-        panel.backgroundColor = .clear
-        panel.hasShadow = true
-        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
-        panel.ignoresMouseEvents = true
-        panel.isReleasedWhenClosed = false
-        return panel
-    }
+    private var hitSize: CGSize = .zero
+    private var lastScreenOrigin: CGPoint?
+    private var lastActivationPolicy = NSApp.activationPolicy()
 
     #if DEBUG
     var panelForQA: NSWindow { panel }
+    var levelForQA: Float?
     #endif
+
+    init(level: @escaping @Sendable () -> Float, model: AppModel) {
+        panel = Self.makePanel()
+        panel.hiddenFromCapture = model.hideOverlaysFromCapture
+        panel.installCanvas(HUDView(
+            viewModel: viewModel,
+            presence: presence,
+            level: { [weak self] in
+                #if DEBUG
+                if let sample = self?.levelForQA { return sample }
+                #endif
+                return level()
+            },
+            pasteLast: { Task { await model.pasteLast() } },
+            copyLast: { Task { await model.copyLast() } },
+            dismiss: { Task { await model.dismissHUD() } },
+            moved: { [weak self] in self?.userOrigin = self?.panel.frame.origin },
+            sizeChanged: { [weak self] size in self?.hitSize = size }
+        ))
+        displayLink.onFrame = { [weak self] now in self?.position(at: now) }
+    }
+
+    private static func makePanel() -> OverlayPanel {
+        let panel = OverlayPanel(size: HUDPlacement.canvas, acceptsKey: false, drawsPlate: true)
+        panel.ignoresMouseEvents = true
+        return panel
+    }
 
     func applyPrivacy(_ hidden: Bool) {
         panel = updateOverlaySharing(panel, hidden: hidden, makePanel: Self.makePanel)
     }
 
-    /// Shows `text` in place of the title while dictation is recording, for the confirmation
-    /// window of a long-dictation cancel.
     func showHint(_ text: String) {
         guard viewModel.state.isRecording else { return }
         viewModel.hint = text
-        show()
         hintTask?.cancel()
         hintTask = Task { [weak self] in
             try? await Task.sleep(for: .seconds(HotkeyConfiguration.cancelConfirmWindowSeconds))
-            guard !Task.isCancelled, let self else { return }
-            self.viewModel.hint = nil
-            if self.viewModel.state != .idle { self.show() }
+            guard !Task.isCancelled else { return }
+            self?.viewModel.hint = nil
         }
     }
 
-    /// Copy mode vs enhanced (Accessibility) mode; changes wording and hides Paste buttons.
-    func setEnhanced(_ enhanced: Bool) {
-        viewModel.enhanced = enhanced
-    }
-
-    /// Active copy-mode global shortcut label (e.g. `⌃⌥D`), or nil when disabled/unavailable.
-    func setCopyShortcut(_ shortcut: String?) {
-        viewModel.copyShortcut = shortcut
-    }
+    func setEnhanced(_ enhanced: Bool) { viewModel.enhanced = enhanced }
+    func setCopyShortcut(_ shortcut: String?) { viewModel.copyShortcut = shortcut }
 
     func update(_ state: DictationState) {
-        viewModel.state = state
+        // Keep the outgoing contents while fading, including a terminal beat already in flight.
+        if state == .idle {
+            if terminalTask == nil { hide() }
+            return
+        }
+        terminalTask?.cancel()
+        terminalTask = nil
         if !state.isRecording {
             hintTask?.cancel()
             viewModel.hint = nil
         }
-        if case .idle = state {
-            hide()
-            return
+        viewModel.state = state
+        if state == .delivered { viewModel.doneAt = .now }
+        position(at: ProcessInfo.processInfo.systemUptime)
+        if !panel.isVisible {
+            panel.contentView?.layoutSubtreeIfNeeded()
+            panel.orderFrontRegardless()
+            displayLink.start(on: NSScreen.main ?? NSScreen.screens.first)
         }
-        // Interactive only while recovery buttons are visible.
-        if case .held = state {
-            panel.ignoresMouseEvents = false
-        } else {
-            panel.ignoresMouseEvents = true
+        let reduced = OverlayPanel.reduceMotion
+        presence.update(true, motion: reduced ? OverlayMotion.hudReduced : OverlayMotion.hudIn, reduced: reduced)
+
+        switch state {
+        case .delivered: hold(for: OverlayMotion.doneHold)
+        case .failed: hold(for: OverlayMotion.failedHold)
+        default: break
         }
-        if state.isRecording { startLevelPolling() } else { stopLevelPolling() }
-        show()
     }
 
-    private func show() {
-        hosting.layoutSubtreeIfNeeded()   // size for the new state, not the previous one
-        let size = hosting.fittingSize
-        panel.setContentSize(NSSize(width: max(size.width, 200), height: max(size.height, 40)))
-        if let userOrigin, NSScreen.screens.contains(where: { $0.visibleFrame.intersects(NSRect(origin: userOrigin, size: panel.frame.size)) }) {
-            panel.setFrameOrigin(userOrigin)
-        } else if let screen = NSScreen.main ?? NSScreen.screens.first {
-            // Bottom-centre of the screen with the menu bar focus (falls back to the first screen).
-            let frame = screen.visibleFrame
-            let origin = NSPoint(x: frame.midX - panel.frame.width / 2, y: frame.minY + 56)
-            panel.setFrameOrigin(origin)
+    private func hold(for seconds: Double) {
+        terminalTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(seconds))
+            guard !Task.isCancelled, let self else { return }
+            self.terminalTask = nil
+            self.hide()
         }
-        panel.orderFrontRegardless()
     }
 
     private func hide() {
-        stopLevelPolling()
         panel.ignoresMouseEvents = true
-        panel.orderOut(nil)
-    }
-
-    /// 30 Hz poll of the recorder's lock-free post-excision level; never pushed from audio threads.
-    private func startLevelPolling() {
-        guard levelTask == nil else { return }
-        let level = self.level
-        levelTask = Task { [weak self] in
-            while !Task.isCancelled {
-                let value = level()
-                self?.viewModel.level = value
-                try? await Task.sleep(for: .milliseconds(33))
-            }
+        let reduced = OverlayPanel.reduceMotion
+        presence.update(false, motion: reduced ? OverlayMotion.hudReduced : OverlayMotion.hudOut, reduced: reduced) { [weak self] in
+            guard let self, !self.presence.shown else { return }
+            self.panel.orderOut(nil)
+            self.displayLink.stop()
+            self.rehome = HUDRehome()
+            self.viewModel.state = .idle
+            self.presence.reset()
         }
     }
 
-    private func stopLevelPolling() {
-        levelTask?.cancel()
-        levelTask = nil
-        viewModel.level = 0
+    private func position(at now: Double) {
+        let screens = NSScreen.screens
+        let pointer = NSEvent.mouseLocation
+        let frames = screens.map(\.frame)
+        let fallback = screens.firstIndex { $0 == NSScreen.main }
+        let isDragging = !panel.ignoresMouseEvents && NSEvent.pressedMouseButtons != 0
+        if !isDragging, let index = HUDPlacement.screenIndex(pointer: pointer, screens: frames, fallback: fallback) {
+            let screen = screens[index]
+            if let userOrigin, frames.contains(where: { $0.contains(CGPoint(x: userOrigin.x + HUDPlacement.canvas.width / 2, y: userOrigin.y + HUDPlacement.canvas.height / 2)) }) {
+                if panel.frame.origin != userOrigin { panel.setFrameOrigin(userOrigin) }
+            } else {
+                userOrigin = nil
+                let origin = HUDPlacement.origin(screen: screen.frame, visible: screen.visibleFrame, safeTop: screen.safeAreaInsets.top)
+                if lastScreenOrigin != origin || !panel.isVisible {
+                    panel.setFrameOrigin(origin)
+                    lastScreenOrigin = origin
+                }
+            }
+        }
+        let policy = NSApp.activationPolicy()
+        if lastActivationPolicy != policy {
+            lastActivationPolicy = policy
+            rehome.reassert(at: now, visible: panel.isVisible)
+            if panel.isVisible {
+                panel.repairActiveSpace()
+            } else {
+                panel.collectionBehavior = []
+                panel.collectionBehavior = OverlayPanel.passiveSpaceBehavior
+            }
+        } else if rehome.shouldRehome(at: now, visible: panel.isVisible, onActiveSpace: panel.isOnActiveSpace) {
+            panel.repairActiveSpace()
+        }
+        let ignoresMouse: Bool
+        if case .held = viewModel.state, presence.shown {
+            let top = panel.frame.midY + HUDPlacement.plateHeight / 2
+            let hit = CGRect(x: panel.frame.midX - hitSize.width / 2, y: top - hitSize.height, width: hitSize.width, height: hitSize.height)
+            ignoresMouse = !isDragging && !hit.contains(pointer)
+        } else {
+            ignoresMouse = true
+        }
+        if panel.ignoresMouseEvents != ignoresMouse { panel.ignoresMouseEvents = ignoresMouse }
     }
 }
 
 struct HUDView: View {
     let viewModel: HUDViewModel
+    let presence: OverlayPresence
+    let level: () -> Float
     let pasteLast: () -> Void
     let copyLast: () -> Void
     let dismiss: () -> Void
-    var moved: () -> Void = {}
+    let moved: () -> Void
+    let sizeChanged: (CGSize) -> Void
+    @Environment(\.overlayReduceMotion) private var reduced
 
-    private var isHeld: Bool {
-        if case .held = viewModel.state { return true }
-        return false
+    private var state: DictationState { viewModel.state }
+    private var title: String {
+        viewModel.hint ?? HUDText.title(state, enhanced: viewModel.enhanced, copyShortcut: viewModel.copyShortcut)
+    }
+
+    private var width: CGFloat {
+        guard presence.shown || reduced else { return HUDPlacement.startWidth }
+        switch state {
+        case .recording: return HUDPlacement.recordingWidth
+        case .transcribing, .cleaning, .delivering, .delivered: return HUDPlacement.processingWidth
+        default: return HUDPlacement.startWidth
+        }
+    }
+
+    private var tint: Color {
+        if case .failed = state { return Color(red: 1, green: 0.38, blue: 0.31) }
+        return .white
     }
 
     var body: some View {
-        HStack(spacing: 10) {
-            HStack(spacing: 10) {
-                Group {
-                    if case .recording(_, false) = viewModel.state {
-                        Image(nsImage: Brand.mark)
-                    } else {
-                        Image(systemName: HUDText.symbol(viewModel.state))
-                    }
+        VStack(spacing: 4) {
+            switch state {
+            case .held:
+                recovery
+            case .copied, .noSpeech, .modelMissing, .failed:
+                notice
+            default:
+                indicator
+                if state.isRecording, viewModel.hint != nil || title != "Recording" {
+                    Text(title)
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(viewModel.hint == nil ? Color.white : Color.orange)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4)
+                        .background { OverlayPlate(shape: Capsule()) }
                 }
-                .foregroundStyle(iconColor)
-                .accessibilityHidden(true)
-                Text(viewModel.hint ?? HUDText.title(viewModel.state, enhanced: viewModel.enhanced, copyShortcut: viewModel.copyShortcut))
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(viewModel.hint == nil ? Color.primary : Color.orange)
-                    .lineLimit(1)
             }
-            .overlay {
-                // Draggable only while the HUD already takes clicks (its buttons are shown).
-                // While recording the panel ignores the mouse entirely, so it never blocks or
-                // takes focus from the app being dictated into.
-                if isHeld { PanelDragRegion(onDragEnded: moved) }
+        }
+        .padding(.top, (HUDPlacement.canvas.height - HUDPlacement.plateHeight) / 2)
+        .frame(width: HUDPlacement.canvas.width, height: HUDPlacement.canvas.height, alignment: .top)
+        .scaleEffect(reduced ? 1 : OverlayMotion.hudHiddenScale + (1 - OverlayMotion.hudHiddenScale) * presence.scaleProgress,
+                     anchor: .center)
+        .opacity(presence.opacity)
+        .blur(radius: reduced ? 0 : OverlayMotion.blur * presence.softness)
+        .environment(\.colorScheme, .dark)
+    }
+
+    private var indicator: some View {
+        ZStack {
+            switch state {
+            case .recording(_, false):
+                HStack(spacing: 4) {
+                    OverlayRecordingDot(active: presence.shown)
+                    HUDLevelMeter(level: level, active: presence.shown)
+                        .frame(width: 69, height: 14)
+                }
+            case .transcribing, .cleaning, .delivering:
+                HUDSpinner(active: presence.shown)
+            case .delivered:
+                HUDDone(started: viewModel.doneAt)
+            default:
+                Image(systemName: HUDText.symbol(state)).font(.system(size: 11, weight: .semibold))
             }
-            if case .recording(_, false) = viewModel.state {
-                HUDLevelMeter(level: viewModel.level)
-                    .frame(width: 44, height: 10)
+        }
+        .foregroundStyle(.white)
+        .animation(reduced || state == .delivered ? nil : OverlayMotion.morph.withoutBounce.animation, value: state)
+        .frame(width: width, height: HUDPlacement.plateHeight)
+        .clipped()
+        .background { OverlayPlate(shape: Capsule()) }
+        .animation(reduced ? nil : OverlayMotion.morph.animation, value: width)
+        .accessibilityLabel(title)
+    }
+
+    private var notice: some View {
+        HStack(spacing: 6) {
+            Image(systemName: HUDText.symbol(state)).accessibilityHidden(true)
+            ViewThatFits(in: .horizontal) {
+                Text(title).lineLimit(1).fixedSize()
+                Text(title).lineLimit(2).frame(width: 234, alignment: .leading)
             }
-            if case .held = viewModel.state {
-                // Paste needs Accessibility; copy mode offers Copy only (then ⌘V).
+        }
+        .font(.system(size: 11, weight: .medium))
+        .foregroundStyle(tint)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .frame(minHeight: HUDPlacement.plateHeight)
+        .frame(maxWidth: 276)
+        .background { OverlayPlate(shape: Capsule()) }
+        .animation(reduced ? nil : OverlayMotion.morph.withoutBounce.animation, value: tint)
+    }
+
+    private var recovery: some View {
+        VStack(spacing: 5) {
+            Text(title)
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(.white)
+                .lineLimit(2)
+                .multilineTextAlignment(.center)
+                .overlay { PanelDragRegion(onDragEnded: moved) }
+            HStack {
                 if viewModel.enhanced { Button("Paste Last", action: pasteLast) }
                 Button("Copy", action: copyLast)
                 Button(action: dismiss) { Image(systemName: "xmark") }
@@ -288,33 +359,100 @@ struct HUDView: View {
             }
         }
         .controlSize(.small)
-        .padding(.horizontal, 14)
-        .padding(.vertical, 9)
-        .background(.regularMaterial, in: Capsule())
-        .fixedSize()
-    }
-
-    private var iconColor: Color {
-        switch viewModel.state {
-        case .recording(_, false): return .red
-        case .failed, .modelMissing, .held(.copyFailed): return .orange
-        case .copied: return .green
-        default: return .secondary
-        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .frame(maxWidth: 276)
+        .background { OverlayPlate(shape: RoundedRectangle(cornerRadius: 14)) }
+        .onGeometryChange(for: CGSize.self) { $0.size } action: { sizeChanged($0) }
     }
 }
 
-struct HUDLevelMeter: View {
-    let level: Float
+private struct HUDLevelMeter: View {
+    let level: () -> Float
+    let active: Bool
+    @ViewState private var meter = Meter()
+
+    private final class Meter {
+        var at: Date?
+        var follower = LevelFollower()
+
+        func sample(_ rms: Float, at time: Date) -> Double {
+            let elapsed = at.map { time.timeIntervalSince($0) } ?? 0
+            at = time
+            follower.advance(rms: rms, elapsed: elapsed)
+            return follower.level
+        }
+    }
 
     var body: some View {
-        GeometryReader { proxy in
-            ZStack(alignment: .leading) {
-                Capsule().fill(Color.secondary.opacity(0.25))
-                Capsule()
-                    .fill(Color.red.opacity(0.8))
-                    .frame(width: proxy.size.width * CGFloat(min(max(level * 4, 0.04), 1)))
+        TimelineView(.animation(paused: !active)) { tick in
+            let voice = meter.sample(active ? level() : 0, at: tick.date)
+            Canvas { context, size in
+                let count = 17
+                let pitch = size.width / Double(count)
+                for index in 0..<count {
+                    let x = (Double(index) + 0.5) * pitch
+                    let envelope = sin(.pi * x / size.width)
+                    let lift = envelope * voice * (index.isMultiple(of: 2) ? 1 : 0.52)
+                    let height = max(2, size.height * lift)
+                    let bar = CGRect(x: x - 0.9, y: (size.height - height) / 2, width: 1.8, height: height)
+                    context.fill(Path(roundedRect: bar, cornerRadius: 1), with: .color(Color(red: 0.98, green: 0.96, blue: 0.92).opacity(0.27 + lift * 0.73)))
+                }
             }
         }
+        .accessibilityHidden(true)
+    }
+}
+
+private struct HUDSpinner: View {
+    let active: Bool
+    @Environment(\.overlayReduceMotion) private var reduced
+    @ViewState private var start = Date.now
+
+    var body: some View {
+        TimelineView(.animation(paused: reduced || !active)) { tick in
+            Canvas { context, size in
+                let elapsed = reduced ? 0 : tick.date.timeIntervalSince(start)
+                for dot in 0..<OverlayMotion.spinnerCount {
+                    let angle = Double(dot) / Double(OverlayMotion.spinnerCount) * 2 * .pi
+                    let rect = CGRect(x: size.width / 2 + cos(angle) * 6 - 1,
+                                      y: size.height / 2 + sin(angle) * 6 - 1, width: 2, height: 2)
+                    context.fill(Path(ellipseIn: rect), with: .color(Color(red: 0.92, green: 0.95, blue: 1).opacity(OverlayMotion.spinnerOpacity(dot: dot, elapsed: elapsed))))
+                }
+            }
+            .frame(width: 18, height: 18)
+        }
+        .accessibilityHidden(true)
+    }
+}
+
+private struct HUDDone: View {
+    let started: Date
+    @Environment(\.overlayReduceMotion) private var reduced
+
+    var body: some View {
+        TimelineView(.animation(paused: reduced)) { tick in
+            let cleared = reduced ? 0 : OverlayMotion.wipeFraction(at: tick.date.timeIntervalSince(started))
+            ZStack {
+                if !reduced, cleared < 1 {
+                    Canvas { context, size in
+                        let center = size.width / 2
+                        let front = (center + 8) * cleared
+                        for index in -8...8 where abs(index) > 2 {
+                            let offset = Double(index) * 3
+                            let distance = abs(offset)
+                            let opacity = OverlayMotion.wipeLight(distance: distance, front: front)
+                            let rect = CGRect(x: center + offset - 1, y: (size.height - 2) / 2, width: 2, height: 2)
+                            context.fill(Path(ellipseIn: rect), with: .color(.white.opacity(opacity)))
+                        }
+                    }
+                    .frame(width: 58, height: 18)
+                }
+                Image(systemName: "checkmark")
+                    .font(.system(size: 12, weight: .semibold))
+                    .opacity(1 - cleared)
+            }
+        }
+        .accessibilityHidden(true)
     }
 }

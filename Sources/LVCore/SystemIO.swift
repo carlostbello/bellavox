@@ -425,12 +425,26 @@ public protocol DeliveryTargetProbing: Sendable {
 public protocol TextDelivering: Sendable {
     /// Guarded paste. `isCurrent` is re-checked immediately before the paste keystroke.
     func deliver(_ text: String, job: JobID, to target: DeliveryTarget, isCurrent: @escaping @Sendable () async -> Bool) async -> DeliveryOutcome
+    /// Reports the paste keystroke before waiting for clipboard restoration.
+    func deliver(_ text: String, job: JobID, to target: DeliveryTarget,
+                 isCurrent: @escaping @Sendable () async -> Bool,
+                 onPastePosted: @escaping @Sendable () async -> Void) async -> DeliveryOutcome
     /// Explicit user action (or copy mode): copy without transient markers. Returns false when
     /// the clipboard did not end up holding `text`.
     @discardableResult
     func copyForRecovery(_ text: String) async -> Bool
     /// Explicit user action: paste into the current frontmost app after the same safety gates.
     func pasteLast(_ text: String) async -> DeliveryOutcome
+}
+
+extension TextDelivering {
+    public func deliver(_ text: String, job: JobID, to target: DeliveryTarget,
+                        isCurrent: @escaping @Sendable () async -> Bool,
+                        onPastePosted: @escaping @Sendable () async -> Void) async -> DeliveryOutcome {
+        let outcome = await deliver(text, job: job, to: target, isCurrent: isCurrent)
+        if outcome == .pasted { await onPastePosted() }
+        return outcome
+    }
 }
 
 // MARK: - Permissions

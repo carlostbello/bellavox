@@ -47,14 +47,17 @@ public struct GuardedPaster: Sendable {
     }
 
     @MainActor
-    public func deliver(_ text: String, to target: DeliveryTarget, isCurrent: @escaping @Sendable () async -> Bool) async -> DeliveryOutcome {
-        await deliver(text, to: target, after: nil, isCurrent: isCurrent).outcome
+    public func deliver(_ text: String, to target: DeliveryTarget,
+                        isCurrent: @escaping @Sendable () async -> Bool,
+                        onPastePosted: @escaping @Sendable () async -> Void = {}) async -> DeliveryOutcome {
+        await deliver(text, to: target, after: nil, isCurrent: isCurrent, onPastePosted: onPastePosted).outcome
     }
 
     @MainActor
     func deliver(
         _ text: String, to target: DeliveryTarget, after previous: PasteContinuation?,
-        isCurrent: @escaping @Sendable () async -> Bool
+        isCurrent: @escaping @Sendable () async -> Bool,
+        onPastePosted: @escaping @Sendable () async -> Void = {}
     ) async -> (outcome: DeliveryOutcome, continuation: PasteContinuation?) {
         guard await isCurrent() else { return (.cancelled, nil) }
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return (.held(.emptyText), nil) }
@@ -82,6 +85,7 @@ public struct GuardedPaster: Sendable {
             return (.held(.noAccessibility), nil)
         }
 
+        await onPastePosted()
         let deadline = ContinuousClock.now.advanced(by: .seconds(2))
         await sleep(.milliseconds(max(0, settings.pasteSettleMilliseconds)))
         if let receipt {

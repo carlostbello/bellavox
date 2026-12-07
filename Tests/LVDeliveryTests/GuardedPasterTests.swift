@@ -164,6 +164,22 @@ final class Flag: @unchecked Sendable {
         #expect(pb.items == original)
     }
 
+    @Test func pasteCallbackRunsBeforeClipboardRestoration() async {
+        let (paster, pb, _, poster) = make()
+        let called = Flag(false)
+        let outcome = await paster.deliver("new text", to: target, isCurrent: { true }, onPastePosted: {
+            await MainActor.run {
+                #expect(poster.pastes == 1)
+                #expect(pb.holdsPlain("new text"))
+                #expect(pb.restores.isEmpty)
+                called.set(true)
+            }
+        })
+        #expect(outcome == .pasted)
+        #expect(called.get())
+        #expect(pb.restores.count == 1)
+    }
+
     @Test func cancelledJobNeverWritesOrPosts() async {
         let (paster, pb, _, poster) = make()
         let outcome = await paster.deliver("secret plans", to: target, isCurrent: { false })

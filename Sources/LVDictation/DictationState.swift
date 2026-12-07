@@ -8,6 +8,8 @@ public enum DictationState: Sendable, Equatable {
     case transcribing
     case cleaning
     case delivering
+    /// The paste was posted; clipboard restoration and history can still be finishing.
+    case delivered
     /// Delivery refused a guard; the text is available via Paste Last / Copy Last.
     case held(DeliveryHoldReason)
     /// Copy mode (no Accessibility needed): the result is on the clipboard for a manual ⌘V.
@@ -26,7 +28,7 @@ public enum DictationState: Sendable, Equatable {
 
     public var isBusy: Bool {
         switch self {
-        case .recording, .transcribing, .cleaning, .delivering: return true
+        case .recording, .transcribing, .cleaning, .delivering, .delivered: return true
         default: return false
         }
     }

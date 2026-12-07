@@ -138,6 +138,24 @@ actor MutableScriptedCapture: MeetingCapturing, MeetingMicrophoneMuting {
         #expect(await capture.muteCalls == [true, false])
     }
 
+    @Test func displayMeterReadsEachSourceAndClearsOnMuteAndStop() async throws {
+        let origin = MeetingFixtures.origin
+        let capture = MutableScriptedCapture()
+        let session = MeetingSession(store: MemoryMeetingStore(), capture: capture, clock: ManualClock(start: origin))
+        try await session.start(title: "Meter")
+        let mic = PCMChunk(samples: [0, -0.3, 0.1], start: origin)
+        let system = PCMChunk(samples: [0, 0.7, -0.1], start: origin)
+        await capture.send(SourcedCaptureEvent(source: .microphone, event: .audio(mic)))
+        await capture.send(SourcedCaptureEvent(source: .systemAudio, event: .audio(system)))
+        try await waitUntil { session.meterPeak(for: .systemAudio) == 0.7 }
+        #expect(session.meterPeak(for: .microphone) == 0.3)
+        #expect(await session.setMicrophoneMuted(true))
+        #expect(session.meterPeak(for: .microphone) == 0)
+        #expect(session.meterPeak(for: .systemAudio) == 0.7)
+        _ = try await session.stop()
+        #expect(session.meterPeak(for: .systemAudio) == 0)
+    }
+
     @Test func captureThatMutesItselfIsNotZeroFilledTwice() async throws {
         let origin = MeetingFixtures.origin
         let store = MemoryMeetingStore()

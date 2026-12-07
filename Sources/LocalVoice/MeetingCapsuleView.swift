@@ -9,7 +9,7 @@ import SwiftUI
 @MainActor
 @Observable
 final class MeetingCapsuleState {
-    enum Mode: Equatable {
+    enum Mode: Equatable, Sendable {
         case hidden
         /// A call app started using the microphone: offer to record it. `event` describes the
         /// matched calendar event, when there is one.
@@ -25,7 +25,9 @@ final class MeetingCapsuleState {
     }
 
     var mode: Mode = .hidden
-    var expanded = false
+    fileprivate(set) var expanded = false
+    var anchor = CapsulePlacement.Anchor.topLeading
+    var outline = CapsuleOutline(size: CGSize(width: 148, height: 36), expanded: false).pose
     /// Short confirmation after a copy ("Copied transcript").
     var flash: String?
 }
@@ -38,91 +40,99 @@ final class MeetingCapsuleState {
 final class MeetingCapsuleController {
     let state = MeetingCapsuleState()
     private let model: AppModel
+    private let presence = OverlayPresence()
+    private let displayLink = OverlayDisplayLink()
     private var panel: OverlayPanel?
-    /// Sole owner of the panel frame (the hosting view doesn't size the window).
-    private var placement = CapsulePlacement()
     private var dismissTask: Task<Void, Never>?
-    /// Latest content size reported by SwiftUI.
-    private var contentSize: CGSize = .zero
-    private var pendingShrink: Task<Void, Never>?
-    private var hoverCollapse: Task<Void, Never>?
-    private var dragEndedAt: Double?
+    private var flashTask: Task<Void, Never>?
+    private var measuredMode: MeetingCapsuleState.Mode = .hidden
+    private var sizes = (compact: CGSize.zero, expanded: CGSize.zero)
+    private var outline = CapsuleOutline(size: CGSize(width: 148, height: 36), expanded: false)
+    private var lastFrame: Double?
+    private var positionSaved = false
+    private var landOnMeasurement = false
+    private var dragScreen: NSScreen?
+    private var dragging = false
+    private var wasOver = false
+    private var release = CapsuleThrow()
+    private var glide: CapsuleThrow.Glide?
+    private var interruptedTarget: CGPoint?
+
     #if DEBUG
-    /// QA hook: the harness can't move the real cursor (no event-posting permission).
     var pointerLocationForQA: (() -> NSPoint)?
-    var mouseButtonsForQA: (() -> Int)?
+    var levelsForQA: [CaptureSourceID: Float] = [:]
+    var panelForQA: NSWindow? { panel }
+    var plateForQA: CGRect? {
+        panel.map { state.anchor.plate(in: $0.frame, size: state.outline.size) }
+    }
     #endif
 
     init(model: AppModel) {
         self.model = model
+        displayLink.onFrame = { [weak self] now in self?.frame(at: now) }
     }
-
-    #if DEBUG
-    var panelForQA: NSWindow? { panel }
-    #endif
 
     func showRecording() {
         dismissTask?.cancel()
-        // Called on every recording-state update (levels, issues): only the first call changes
-        // anything, so an active capsule is never collapsed, reordered or moved by it.
-        guard state.mode != .recording || panel?.isVisible != true else { return }
-        if state.mode != .recording { state.expanded = false }
-        state.mode = .recording
-        present()
+        guard state.mode != .recording || !presence.shown else { return }
+        let wasRecording = state.mode == .recording
+        show(.recording, expanded: wasRecording && state.expanded)
+    }
+
+    func expandRecording() {
+        guard state.mode == .recording, presence.shown else { return }
+        state.expanded = true
     }
 
     func showOffer(app: String, event: String? = nil) {
-        dismissTask?.cancel()
-        state.mode = .offer(app: app, event: event)
-        state.expanded = true
-        present()
-        // An unanswered offer goes away on its own.
-        scheduleDismiss(after: .seconds(45))
+        show(.offer(app: app, event: event), expanded: true)
+        scheduleDismiss(after: OverlayMotion.offerLifetime)
     }
 
-    /// Calendar reminder; goes away on its own after 90 s (never under the pointer).
     func showReminder(_ context: MeetingCalendarContext) {
-        dismissTask?.cancel()
-        state.mode = .reminder(context)
-        state.expanded = true
-        present()
-        scheduleDismiss(after: .seconds(90))
+        show(.reminder(context), expanded: true)
+        scheduleDismiss(after: OverlayMotion.cardLifetime)
     }
 
     func showFinished(_ id: MeetingID, title: String, duration: TimeInterval, callEnded: Bool, warning: String? = nil) {
-        state.mode = .finished(id, title: title, duration: duration, callEnded: callEnded, warning: warning)
-        state.expanded = true
-        present()
-        scheduleDismiss(after: .seconds(90))
+        show(.finished(id, title: title, duration: duration, callEnded: callEnded, warning: warning), expanded: true)
+        scheduleDismiss(after: OverlayMotion.cardLifetime)
     }
 
-    /// Hides an offer (e.g. the call ended before the user answered). Other modes are kept.
     func withdrawOffer() {
         if case .offer = state.mode { hide() }
     }
 
     func hide() {
         dismissTask?.cancel()
-        hoverCollapse?.cancel()
-        pendingShrink?.cancel()
-        state.mode = .hidden
-        state.expanded = false
-        state.flash = nil
-        panel?.orderOut(nil)
+        flashTask?.cancel()
+        panel?.ignoresMouseEvents = true
+        let reduced = OverlayPanel.reduceMotion
+        presence.update(false, motion: reduced ? OverlayMotion.capsuleReduced : OverlayMotion.capsuleOut, reduced: reduced) { [weak self] in
+            guard let self else { return }
+            self.panel?.orderOut(nil)
+            self.displayLink.stop()
+            self.lastFrame = nil
+            self.state.mode = .hidden
+            self.state.expanded = false
+            self.state.flash = nil
+            self.presence.reset()
+        }
     }
 
     func applyPrivacy(_ hidden: Bool) {
         guard let panel else { return }
         self.panel = updateOverlaySharing(panel, hidden: hidden) {
-            OverlayPanel(size: panel.frame.size, acceptsKey: false)
+            OverlayPanel(size: CapsulePlacement.canvas, acceptsKey: false, drawsPlate: true)
         }
     }
 
     func flash(_ text: String) {
         state.flash = text
-        Task { [weak self] in
-            try? await Task.sleep(for: .seconds(1.5))
-            if self?.state.flash == text { self?.state.flash = nil }
+        flashTask?.cancel()
+        flashTask = Task { [weak self] in
+            try? await Task.sleep(for: OverlayMotion.flashLifetime)
+            if !Task.isCancelled { self?.state.flash = nil }
         }
     }
 
@@ -130,82 +140,104 @@ final class MeetingCapsuleController {
         dismissTask?.cancel()
         dismissTask = Task { [weak self] in
             try? await Task.sleep(for: delay)
-            guard !Task.isCancelled, let self else { return }
-            // Never dismiss under the pointer or while recording.
-            if self.state.expanded, self.panel?.frame.contains(NSEvent.mouseLocation) == true { return }
-            if self.state.mode != .recording { self.hide() }
+            guard !Task.isCancelled, let self, let panel = self.panel, self.state.mode != .recording else { return }
+            let plate = self.state.anchor.plate(in: panel.frame, size: self.state.outline.size)
+            if !plate.contains(self.pointerLocation()) { self.hide() }
         }
     }
 
-    private func present() {
+    private func show(_ mode: MeetingCapsuleState.Mode, expanded: Bool) {
+        if state.mode != mode {
+            measuredMode = .hidden
+            sizes = (.zero, .zero)
+            wasOver = false
+            state.flash = nil
+        }
+        state.mode = mode
+        state.expanded = expanded
         let panel = self.panel ?? makePanel()
         self.panel = panel
         panel.hiddenFromCapture = model.hideOverlaysFromCapture
-        if placement.anchor == nil {
-            // First show: top centre of the active screen, before SwiftUI reports its size.
-            apply(size: contentSize.width > 0 ? contentSize : panel.frame.size, immediately: true)
+        if !panel.isVisible {
+            let screens = NSScreen.screens
+            let screen = screens.first { $0.frame.contains(pointerLocation()) } ?? NSScreen.main ?? screens.first
+            landOnMeasurement = true
+            let previousPlate = state.anchor.plate(in: panel.frame, size: state.outline.size)
+            if let screen, !positionSaved || !screens.contains(where: { $0.frame.contains(previousPlate) }) {
+                state.anchor = .topLeading
+                panel.setFrameOrigin(CapsulePlacement.initialCanvas(in: screen.visibleFrame, plateWidth: state.outline.size.width))
+                positionSaved = false
+            }
+            wasOver = false
+            panel.contentView?.layoutSubtreeIfNeeded()
+            panel.orderFrontRegardless()
+            displayLink.start(on: screen)
         }
-        if !panel.isVisible { panel.orderFrontRegardless() }
+        let reduced = OverlayPanel.reduceMotion
+        presence.update(true, motion: reduced ? OverlayMotion.capsuleReduced : OverlayMotion.capsuleIn, reduced: reduced)
     }
 
-    // MARK: Drag
-
-    fileprivate func capsuleDragBegan() {
-        placement.beginDrag()
-        hoverCollapse?.cancel()
-        pendingShrink?.cancel()
+    private func makePanel() -> OverlayPanel {
+        let panel = OverlayPanel(size: CapsulePlacement.canvas, acceptsKey: false, drawsPlate: true)
+        panel.isMovableByWindowBackground = false
+        panel.ignoresMouseEvents = true
+        panel.installCanvas(MeetingCapsuleView(model: model, state: state, controller: self, presence: presence))
+        return panel
     }
 
-    /// Commits where the user dropped the capsule (clamped onto a visible screen), so later
-    /// hover resizes and timer/level updates grow it from there instead of snapping it back.
-    fileprivate func capsuleDragEnded() {
+    fileprivate func measured(_ size: CGSize, compact: Bool, mode: MeetingCapsuleState.Mode) {
+        guard mode == state.mode, size.width > 0, size.height > 0 else { return }
+        if compact { sizes.compact = size } else { sizes.expanded = size }
+        measuredMode = mode
+    }
+
+    private func frame(at now: Double) {
         guard let panel else { return }
-        let frame = placement.endDrag(frame: panel.frame, screens: Self.visibleScreens())
-        if frame != panel.frame { panel.setFrame(frame, display: true) }
-        dragEndedAt = ProcessInfo.processInfo.systemUptime
-        // The latest content size may have been deferred or changed during the drag.
-        apply(size: contentSize, immediately: false)
-        // Re-evaluate hover once the pointer has settled.
-        if state.mode == .recording, state.expanded { scheduleHoverCollapse() }
-    }
+        let dt = lastFrame.map { now - $0 } ?? 0
+        lastFrame = now
+        let reduced = OverlayPanel.reduceMotion
 
-    // MARK: Hover
-
-    /// SwiftUI hover events are triggers only. Expanding is immediate; collapsing waits and then
-    /// checks the pointer against the panel's real frame, so a resize that moves the hover
-    /// target under a stationary pointer (or a spurious exit) can't make it oscillate.
-    func hoverChanged(_ hovering: Bool) {
-        guard state.mode == .recording, !placement.dragging else { return }
-        if hovering {
-            hoverCollapse?.cancel()
-            hoverCollapse = nil
-            if !state.expanded { withAnimation(.snappy) { state.expanded = true } }
-        } else if state.expanded {
-            scheduleHoverCollapse()
+        if let glide {
+            let position = reduced ? nil : glide.position(at: now)
+            panel.setFrameOrigin(position ?? glide.target)
+            if position == nil { self.glide = nil }
         }
-    }
 
-    private func scheduleHoverCollapse() {
-        hoverCollapse?.cancel()
-        hoverCollapse = Task { [weak self] in
-            while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(CapsuleHoverPolicy.collapseDelay))
-                guard !Task.isCancelled, let self else { return }
-                guard self.state.mode == .recording, self.state.expanded, let panel = self.panel else { return }
-                let since = self.dragEndedAt.map { ProcessInfo.processInfo.systemUptime - $0 }
-                if CapsuleHoverPolicy.shouldCollapse(
-                    pointerInPanel: panel.frame.contains(self.pointerLocation()),
-                    dragging: self.placement.dragging,
-                    mouseButtonsDown: self.mouseButtons() != 0,
-                    secondsSinceDragEnded: since
-                ) {
-                    withAnimation(.snappy) { self.state.expanded = false }
-                    self.hoverCollapse = nil
-                    return
+        if measuredMode == state.mode {
+            let size = state.mode == .recording && !state.expanded ? sizes.compact : sizes.expanded
+            if size.width > 0 {
+                if landOnMeasurement {
+                    landOnMeasurement = false
+                    outline = CapsuleOutline(size: size, expanded: state.expanded)
+                    if !positionSaved, let screen = panel.screen {
+                        panel.setFrameOrigin(CapsulePlacement.initialCanvas(in: screen.visibleFrame, plateWidth: size.width))
+                    }
+                } else {
+                    outline.advance(to: size, expanded: state.expanded, elapsed: dt, reduced: reduced)
                 }
-                // Still inside (or busy): keep watching until the pointer really leaves.
+                let pose = outline.pose
+                if pose != state.outline { state.outline = pose }
             }
         }
+
+        let plate = state.anchor.plate(in: panel.frame, size: state.outline.size)
+        let over = plate.contains(pointerLocation())
+        let buttonsDown = NSEvent.pressedMouseButtons != 0
+        let preservePress = buttonsDown && !panel.ignoresMouseEvents
+        let ignoresMouse = !(presence.shown && (over || dragging || preservePress))
+        if panel.ignoresMouseEvents != ignoresMouse { panel.ignoresMouseEvents = ignoresMouse }
+        guard presence.shown, state.mode == .recording, !dragging, glide == nil, !buttonsDown else { return }
+        if over != wasOver {
+            state.expanded = over
+            wasOver = over
+        }
+    }
+
+    fileprivate func meterPeak(_ source: CaptureSourceID) -> Float {
+        #if DEBUG
+        if let level = levelsForQA[source] { return level }
+        #endif
+        return model.services.meetingSession.meterPeak(for: source)
     }
 
     private func pointerLocation() -> NSPoint {
@@ -215,87 +247,56 @@ final class MeetingCapsuleController {
         return NSEvent.mouseLocation
     }
 
-    private func mouseButtons() -> Int {
-        #if DEBUG
-        if let qa = mouseButtonsForQA { return qa() }
-        #endif
-        return NSEvent.pressedMouseButtons
+    fileprivate var dragRegion: PanelDragRegion {
+        PanelDragRegion(
+            onClick: { [weak self] in
+                guard let self else { return }
+                if let target = self.interruptedTarget, let panel = self.panel {
+                    self.glide = CapsuleThrow.Glide(start: panel.frame.origin, target: target, velocity: .zero,
+                                                    beganAt: ProcessInfo.processInfo.systemUptime)
+                    self.interruptedTarget = nil
+                }
+                if self.state.mode == .recording { self.state.expanded.toggle() }
+            },
+            onDragBegan: { [weak self] in
+                self?.interruptedTarget = nil
+                self?.dragging = true
+            },
+            onPress: { [weak self] time in
+                guard let self, let panel = self.panel else { return }
+                self.interruptedTarget = self.glide?.target
+                self.glide = nil
+                self.dragScreen = panel.screen
+                self.release = CapsuleThrow()
+                self.release.record(panel.frame.origin, at: time)
+            },
+            onDragSample: { [weak self] point, time in self?.release.record(point, at: time) },
+            onRelease: { [weak self] point, time in self?.finishDrag(pointer: point, at: time) }
+        )
     }
 
-    private func makePanel() -> OverlayPanel {
-        let panel = OverlayPanel(size: NSSize(width: 220, height: 40), acceptsKey: false)
-        // The SwiftUI hosting view swallows background mouse-downs, so window-background
-        // dragging never fires; the recording header has its own native drag region instead.
-        panel.isMovableByWindowBackground = false
-        let view = MeetingCapsuleView(model: model, state: state, controller: self) { [weak self] size in
-            self?.contentSizeChanged(size)
-        }
-        let hosting = NSHostingView(rootView: view)
-        // The controller is the only writer of the panel frame. As the window's content view,
-        // NSHostingView is a second writer: it pins the content min/max size to its intrinsic
-        // size and animates the window size itself on layout (`updateAnimatedWindowSize`),
-        // growing from the bottom-left origin while the controller places the frame from the
-        // anchor — the source of the jumping. Hosted inside a plain container it only fills
-        // the bounds it is given.
-        //
-        // The hosting view also never changes size: if its bounds grow while the expand
-        // animation runs, it animates its root from the centre of the new bounds (the header
-        // visibly slid down and sideways on every hover). It sits at a fixed size pinned to the
-        // container's top-leading corner, and the panel — the clip — grows and shrinks around it.
-        hosting.sizingOptions = []
-        let container = NSView(frame: NSRect(origin: .zero, size: panel.frame.size))
-        container.wantsLayer = true
-        container.layer?.masksToBounds = true
-        let canvas = Self.hostingCanvas
-        hosting.frame = NSRect(x: 0, y: container.bounds.height - canvas.height, width: canvas.width, height: canvas.height)
-        hosting.autoresizingMask = [.minYMargin, .maxXMargin] // keep the top-leading corner pinned
-        container.addSubview(hosting)
-        panel.contentView = container
-        return panel
-    }
-
-    /// Fixed SwiftUI canvas, larger than any capsule mode (cards are at most ~360 pt wide).
-    private static let hostingCanvas = CGSize(width: 1200, height: 900)
-
-    private func contentSizeChanged(_ size: CGSize) {
-        guard size.width > 0, size.height > 0 else { return }
-        contentSize = size
-        // Next main-queue turn: never resize the window from inside SwiftUI's update pass.
-        DispatchQueue.main.async { [weak self] in
-            guard let self, self.contentSize == size else { return }
-            self.apply(size: size, immediately: false)
-        }
-    }
-
-    /// Places the panel for `size` at the committed top-leading anchor. Grows apply at once
-    /// (content is pinned top-leading, so nothing moves); shrinks wait for the collapse
-    /// animation so the content isn't clipped. Unchanged frames are not re-applied, so timer
-    /// and meter updates never touch the window.
-    private func apply(size: CGSize, immediately: Bool) {
-        guard let panel, size.width > 0, size.height > 0 else { return }
-        let plan = immediately ? (now: size, later: nil) : CapsuleHoverPolicy.resizePlan(current: panel.frame.size, target: size, dragging: placement.dragging)
-        pendingShrink?.cancel()
-        pendingShrink = nil
-        setFrame(for: plan.now)
-        if let later = plan.later {
-            pendingShrink = Task { [weak self] in
-                try? await Task.sleep(for: .seconds(CapsuleHoverPolicy.shrinkDelay))
-                guard !Task.isCancelled, let self else { return }
-                self.pendingShrink = nil
-                self.setFrame(for: later)
-            }
-        }
-    }
-
-    private func setFrame(for size: CGSize) {
+    private func finishDrag(pointer: NSPoint, at time: Double) {
+        dragging = false
         guard let panel else { return }
-        let preferred = (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame
-        guard let frame = placement.frame(for: size, current: panel.frame, screens: Self.visibleScreens(), preferred: preferred) else { return }
-        if frame != panel.frame { panel.setFrame(frame, display: true) }
-    }
-
-    private static func visibleScreens() -> [CGRect] {
-        NSScreen.screens.map(\.visibleFrame)
+        release.record(panel.frame.origin, at: time)
+        let velocity = release.velocity(at: time)
+        let screens = NSScreen.screens
+        let source = screens.firstIndex { $0 == dragScreen }
+        guard let index = CapsulePlacement.destinationScreen(pointer: pointer, screens: screens.map(\.frame), source: source) else { return }
+        let screen = screens[index].visibleFrame
+        let plate = state.anchor.plate(in: panel.frame, size: state.outline.size)
+        let projectedCenter = CapsuleThrow.coast(CGPoint(x: plate.midX, y: plate.midY), velocity: velocity)
+        let anchor = CapsulePlacement.nearestCorner(to: projectedCenter, in: screen)
+        let start = anchor.canvasOrigin(holding: plate)
+        let target = anchor.restingCanvas(in: screen)
+        state.anchor = anchor
+        positionSaved = true
+        if OverlayPanel.reduceMotion || (source != nil && source != index) {
+            panel.setFrameOrigin(target)
+        } else {
+            panel.setFrameOrigin(start)
+            glide = CapsuleThrow.Glide(start: start, target: target, velocity: velocity, beganAt: ProcessInfo.processInfo.systemUptime)
+        }
     }
 }
 
@@ -303,23 +304,35 @@ struct MeetingCapsuleView: View {
     let model: AppModel
     let state: MeetingCapsuleState
     let controller: MeetingCapsuleController
-    let sizeChanged: (CGSize) -> Void
+    let presence: OverlayPresence
+
+    private let horizontalInset: CGFloat = 12
+    private let verticalInset: CGFloat = 8
 
     var body: some View {
-        content
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
-            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: state.expanded ? 14 : 20))
-            .overlay(RoundedRectangle(cornerRadius: state.expanded ? 14 : 20).strokeBorder(Color.primary.opacity(0.08)))
-            .fixedSize()
-            .onGeometryChange(for: CGSize.self) { $0.size } action: { sizeChanged($0) }
-            .onHover { controller.hoverChanged($0) }
-            .animation(.snappy, value: state.expanded)
-            .controlSize(.small)
-            // Pinned to the panel's top-leading corner (the anchor): while the panel grows
-            // ahead of the expand animation, or stays large until a collapse finishes, the
-            // header stays exactly where it was instead of being centred in the window.
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        let mode = state.mode
+        MeetingCapsuleSurface(state: state, presence: presence) {
+            switch mode {
+            case .recording: recording
+            default:
+                content
+                    .padding(.horizontal, horizontalInset)
+                    .padding(.vertical, verticalInset)
+                    .fixedSize()
+                    .onGeometryChange(for: CardMeasurement.self) { proxy in
+                        CardMeasurement(mode: mode, size: proxy.size)
+                    } action: { change in
+                        controller.measured(change.size, compact: false, mode: change.mode)
+                    }
+            }
+        }
+        .controlSize(.small)
+        .environment(\.colorScheme, .dark)
+    }
+
+    private struct CardMeasurement: Equatable {
+        let mode: MeetingCapsuleState.Mode
+        let size: CGSize
     }
 
     @ViewBuilder private var content: some View {
@@ -327,7 +340,7 @@ struct MeetingCapsuleView: View {
         case .hidden:
             EmptyView()
         case .recording:
-            recording
+            EmptyView()
         case .offer(let app, let event):
             offer(app, event: event)
         case .reminder(let context):
@@ -348,99 +361,111 @@ struct MeetingCapsuleView: View {
 
     private var recording: some View {
         VStack(alignment: .leading, spacing: 8) {
+            recordingSummary
+                .onGeometryChange(for: CGSize.self) { proxy in
+                    CGSize(width: proxy.size.width + 2 * horizontalInset, height: proxy.size.height + 2 * verticalInset)
+                } action: { size in
+                    controller.measured(size, compact: true, mode: .recording)
+                }
+            recordingDetails
+                .allowsHitTesting(state.expanded && presence.shown)
+                .accessibilityHidden(!state.expanded || !presence.shown)
+        }
+        .padding(.horizontal, horizontalInset)
+        .padding(.vertical, verticalInset)
+        .fixedSize()
+        .onGeometryChange(for: CGSize.self) { $0.size } action: { size in
+            controller.measured(size, compact: false, mode: .recording)
+        }
+    }
+
+    private var recordingSummary: some View {
+        VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
-                RecordingDot(active: model.isMeetingRecording && !model.meetingMicMuted)
+                OverlayRecordingDot(active: !model.isMeetingStopping && !model.meetingMicMuted && presence.shown)
                 Text(model.isMeetingStopping ? "Stopping…" : ElapsedFormat.string(model.meetingElapsed))
                     .font(.system(size: 13, weight: .semibold).monospacedDigit())
-                if model.meetingMicMuted {
-                    Image(systemName: "mic.slash.fill").foregroundStyle(.orange)
-                        .accessibilityLabel("Microphone muted")
-                }
-                CapsuleLevelBars(level: model.meetingLevels.map(\.peak).max() ?? 0)
-                    .frame(width: 34, height: 14)
-                SourceHealthIndicator(source: .microphone, health: model.sourceHealth(.microphone))
-                SourceHealthIndicator(source: .systemAudio, health: model.sourceHealth(.systemAudio))
-                if model.captureHealthWarning != nil {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .foregroundStyle(.orange)
-                        .accessibilityLabel("Recording warning")
+                ForEach(CaptureSourceID.allCases, id: \.self) { source in
+                    if let health = model.sourceHealth(source) {
+                        SourceHealthIndicator(source: source, health: health)
+                        if health == .ok || health == .silent {
+                            CapsuleLevelBars(active: presence.shown) { controller.meterPeak(source) }
+                        }
+                    }
                 }
             }
             .contentShape(Rectangle())
-            // Native drag region over the whole header: drag moves the panel, a plain click
-            // still toggles the controls. The buttons below sit outside it.
-            .overlay {
-                PanelDragRegion(
-                    onClick: { withAnimation(.snappy) { state.expanded.toggle() } },
-                    onDragBegan: { controller.capsuleDragBegan() },
-                    onDragEnded: { controller.capsuleDragEnded() }
-                )
-            }
+            .overlay { controller.dragRegion }
             .help("Drag to move")
             .accessibilityElement(children: .combine)
             .accessibilityLabel("Meeting recording, \(ElapsedFormat.string(model.meetingElapsed))")
 
             if let warning = model.captureHealthWarning {
-                // Always visible (not only when expanded): the other side may be going unrecorded.
                 Label(warning, systemImage: "speaker.slash.fill")
                     .font(.caption)
                     .foregroundStyle(.orange)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(Capsule().fill(Color.orange.opacity(0.15)))
+                    .frame(width: 320, alignment: .leading)
+                    .fixedSize(horizontal: false, vertical: true)
             }
-            if state.expanded {
+        }
+        .fixedSize()
+    }
+
+    private var recordingDetails: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Group {
                 if model.callEndedWhileRecording {
                     Text("Unconfirmed: the call app stopped using the microphone. That also happens on mute or device changes, so BellaVox keeps recording. Stop if the meeting is over.")
                         .font(.caption).foregroundStyle(.secondary)
                         .frame(width: 320, alignment: .leading)
                         .fixedSize(horizontal: false, vertical: true)
                 }
-                if model.settings.liveRollingTranscription {
-                    liveTranscriptStatus
+                if model.settings.liveRollingTranscription { liveTranscriptStatus }
+            }
+            .modifier(CapsuleDetailPresence(visible: state.expanded, index: 0))
+            HStack(spacing: 6) {
+                Button {
+                    Task { await model.toggleMeetingMute() }
+                } label: {
+                    Label(model.meetingMicMuted ? "Unmute Mic" : "Mute Mic", systemImage: model.meetingMicMuted ? "mic.fill" : "mic.slash")
                 }
-                HStack(spacing: 6) {
-                    Button {
-                        Task { await model.toggleMeetingMute() }
-                    } label: {
-                        Label(model.meetingMicMuted ? "Unmute Mic" : "Mute Mic", systemImage: model.meetingMicMuted ? "mic.fill" : "mic.slash")
-                    }
-                    Button(role: .destructive) {
-                        Task { await model.stopMeeting(finalizeAfter: true) }
-                    } label: {
-                        Label("Stop", systemImage: "stop.fill")
-                    }
-                    .disabled(model.isMeetingStopping)
-                    Button("Open in BellaVox") { model.openMeetings(selecting: meetingID) }
+                Button(role: .destructive) {
+                    Task { await model.stopMeeting(finalizeAfter: true) }
+                } label: {
+                    Label("Stop", systemImage: "stop.fill")
                 }
-                // The pointer prompt works from the first second; the transcript once the live
-                // draft has settled speech.
-                HStack(spacing: 6) {
-                    Button {
-                        guard let id = meetingID else { return }
-                        Task {
-                            if await model.copyMeetingAgentPrompt(id) { controller.flash("Copied agent prompt") }
+                .disabled(model.isMeetingStopping)
+                Button("Open in BellaVox") { model.openMeetings(selecting: meetingID) }
+            }
+            .modifier(CapsuleDetailPresence(visible: state.expanded, index: 1))
+            // The agent prompt is ready from the first second. Copy Transcript needs a settled draft.
+            HStack(spacing: 6) {
+                Button {
+                    guard let id = meetingID else { return }
+                    Task {
+                        if await model.copyMeetingAgentPrompt(id) { controller.flash("Copied agent prompt") }
+                    }
+                } label: {
+                    Label("Copy Agent Prompt", systemImage: "sparkles")
+                }
+                .help("Copy a short prompt that points your AI assistant at this meeting through BellaVox's local MCP server or lvtool. The transcript itself is not copied.")
+                Button {
+                    guard let id = meetingID else { return }
+                    Task {
+                        if await model.copyMeetingTranscript(id) {
+                            controller.flash("Copied transcript so far")
+                        } else {
+                            controller.flash("No transcript yet")
                         }
-                    } label: {
-                        Label("Copy Agent Prompt", systemImage: "sparkles")
                     }
-                    .help("Copy a short prompt that points your AI assistant at this meeting through BellaVox's local MCP server or lvtool. The transcript itself is not copied.")
-                    Button {
-                        guard let id = meetingID else { return }
-                        Task {
-                            if await model.copyMeetingTranscript(id) {
-                                controller.flash("Copied transcript so far")
-                            } else {
-                                controller.flash("No transcript yet")
-                            }
-                        }
-                    } label: {
-                        Label("Copy Transcript", systemImage: "doc.on.doc")
-                    }
+                } label: {
+                    Label("Copy Transcript", systemImage: "doc.on.doc")
                 }
-                if let flash = state.flash {
-                    Text(flash).font(.caption).foregroundStyle(.secondary)
-                }
+            }
+            .modifier(CapsuleDetailPresence(visible: state.expanded, index: 2))
+            if let flash = state.flash {
+                Text(flash).font(.caption).foregroundStyle(.secondary)
+                    .modifier(CapsuleDetailPresence(visible: state.expanded, index: 3))
             }
         }
     }
@@ -483,7 +508,7 @@ struct MeetingCapsuleView: View {
                     }
                 }
                 .contentShape(Rectangle())
-                .overlay { PanelDragRegion(onDragBegan: { controller.capsuleDragBegan() }, onDragEnded: { controller.capsuleDragEnded() }) }
+                .overlay { controller.dragRegion }
                 Spacer(minLength: 8)
                 Button { model.dismissCalendarReminder() } label: { Image(systemName: "xmark") }
                     .buttonStyle(.borderless)
@@ -540,7 +565,7 @@ struct MeetingCapsuleView: View {
                 }
             }
             .contentShape(Rectangle())
-            .overlay { PanelDragRegion(onDragBegan: { controller.capsuleDragBegan() }, onDragEnded: { controller.capsuleDragEnded() }) }
+            .overlay { controller.dragRegion }
             HStack(spacing: 6) {
                 Button {
                     Task { await model.startMeetingFromOffer() }
@@ -572,7 +597,7 @@ struct MeetingCapsuleView: View {
                         .frame(maxWidth: 320, alignment: .leading)
                 }
                 .contentShape(Rectangle())
-                .overlay { PanelDragRegion(onDragBegan: { controller.capsuleDragBegan() }, onDragEnded: { controller.capsuleDragEnded() }) }
+                .overlay { controller.dragRegion }
                 Spacer(minLength: 8)
                 Button { controller.hide() } label: { Image(systemName: "xmark") }
                     .buttonStyle(.borderless)
@@ -673,37 +698,99 @@ private struct SourceHealthIndicator: View {
     }
 }
 
-private struct RecordingDot: View {
-    let active: Bool
-    @ViewState private var pulse = false
+private struct MeetingCapsuleSurface<Content: View>: View {
+    let state: MeetingCapsuleState
+    let presence: OverlayPresence
+    @ViewBuilder let content: () -> Content
+    @Environment(\.overlayReduceMotion) private var reduced
 
     var body: some View {
-        Circle()
-            .fill(active ? Color.red : Color.secondary)
-            .frame(width: 9, height: 9)
-            .opacity(active && pulse ? 0.35 : 1)
-            .animation(active ? .easeInOut(duration: 0.9).repeatForever(autoreverses: true) : .default, value: pulse)
-            .onAppear { pulse = true }
+        let pose = state.outline
+        let shape = RoundedRectangle(cornerRadius: pose.radius)
+        let corner: Alignment = switch state.anchor {
+        case .topLeading: .topLeading
+        case .topTrailing: .topTrailing
+        case .bottomLeading: .bottomLeading
+        case .bottomTrailing: .bottomTrailing
+        }
+        let side: Alignment = state.anchor.right ? .topTrailing : .topLeading
+        content()
+            .frame(width: pose.size.width, height: pose.size.height, alignment: side)
+            .mask { shape }
+            .mask {
+                // Hex meeting_capsules/stage.rs: moving edges fade what they uncover.
+                LinearGradient(
+                    stops: [.init(color: .white, location: 0), .init(color: .white, location: 1 - pose.veil.width / max(1, pose.size.width)),
+                            .init(color: pose.veil.width > 0 ? .clear : .white, location: 1)],
+                    startPoint: state.anchor.right ? .trailing : .leading,
+                    endPoint: state.anchor.right ? .leading : .trailing
+                )
+            }
+            .mask {
+                LinearGradient(
+                    stops: [.init(color: .white, location: 0), .init(color: .white, location: 1 - pose.veil.height / max(1, pose.size.height)),
+                            .init(color: pose.veil.height > 0 ? .clear : .white, location: 1)],
+                    startPoint: .top, endPoint: .bottom
+                )
+            }
+            .background { OverlayPlate(shape: shape) }
+            .scaleEffect(reduced ? 1 : OverlayMotion.capsuleHiddenScale + (1 - OverlayMotion.capsuleHiddenScale) * presence.scaleProgress)
+            .blur(radius: reduced ? 0 : OverlayMotion.blur * presence.softness)
+            .opacity(presence.opacity)
+            .padding(CapsulePlacement.padding)
+            .frame(width: CapsulePlacement.canvas.width, height: CapsulePlacement.canvas.height, alignment: corner)
     }
 }
 
-/// Five bars driven by the loudest meeting source.
-struct CapsuleLevelBars: View {
-    let level: Float
-    private static let profile: [CGFloat] = [0.45, 0.75, 1, 0.75, 0.45]
+private struct CapsuleDetailPresence: ViewModifier {
+    let visible: Bool
+    let index: Int
+    @Environment(\.overlayReduceMotion) private var reduced
+
+    func body(content: Content) -> some View {
+        let motion: Animation = if reduced {
+            .easeInOut(duration: visible ? OverlayMotion.capsuleReduced.duration : 0)
+        } else if visible {
+            OverlayMotion.capsuleIn.animation.delay(Double(index) * OverlayMotion.stagger)
+        } else {
+            OverlayMotion.capsuleOut.animation
+        }
+        content
+            .opacity(visible ? 1 : 0)
+            .scaleEffect(reduced || visible ? 1 : OverlayMotion.capsuleHiddenScale)
+            .blur(radius: reduced || visible ? 0 : OverlayMotion.blur)
+            .animation(motion, value: visible)
+    }
+}
+
+private struct CapsuleLevelBars: View {
+    let active: Bool
+    let level: () -> Float
+    @ViewState private var meter = Meter()
+
+    private final class Meter {
+        var at: Date?
+        var bars = CapsuleBarFollower()
+
+        func sample(_ peak: Float, at time: Date) -> CapsuleBarFollower {
+            let elapsed = at.map { time.timeIntervalSince($0) } ?? 0
+            at = time
+            bars.advance(peak: peak, elapsed: elapsed)
+            return bars
+        }
+    }
 
     var body: some View {
-        GeometryReader { proxy in
-            HStack(alignment: .center, spacing: 2) {
-                ForEach(Self.profile.indices, id: \.self) { index in
-                    let scaled = CGFloat(min(max(level * 3, 0.06), 1)) * Self.profile[index]
-                    Capsule()
-                        .fill(Color.red.opacity(0.8))
-                        .frame(height: max(2, proxy.size.height * scaled))
+        TimelineView(.animation(paused: !active)) { tick in
+            let bars = meter.sample(active ? level() : 0, at: tick.date)
+            Canvas { context, size in
+                for index in CapsuleBarFollower.weights.indices {
+                    let height = bars.height(for: index)
+                    let rect = CGRect(x: Double(index) * 4, y: ((size.height - height) / 2).rounded(), width: 2, height: height)
+                    context.fill(Path(roundedRect: rect, cornerRadius: 1), with: .color(.white.opacity(bars.opacity)))
                 }
             }
-            .frame(maxHeight: .infinity)
-            .animation(.linear(duration: 0.15), value: level)
+            .frame(width: 10, height: 14)
         }
         .accessibilityHidden(true)
     }
