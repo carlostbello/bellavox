@@ -305,3 +305,12 @@ struct ContractTypeTests {
         #expect(emptyEnded.transcriptState == .none)
     }
 }
+
+@Test func vocabularySettingsDefaultOnAndDecodeOlderSettings() throws {
+    let older = try JSONDecoder().decode(AppSettings.self, from: Data(#"{"restoreClipboard":false}"#.utf8))
+    #expect(older.screenVocabulary)
+    #expect(older.learnFromCorrections)
+    #expect(!older.restoreClipboard)
+    let disabled = AppSettings(screenVocabulary: false, learnFromCorrections: false)
+    #expect(try JSONDecoder().decode(AppSettings.self, from: JSONEncoder().encode(disabled)) == disabled)
+}

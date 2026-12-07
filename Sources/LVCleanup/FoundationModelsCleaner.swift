@@ -93,7 +93,9 @@ public struct FoundationModelsCleaner: TextCleaning {
             return .unchanged(.generationError)
         case .output(let candidate):
             if Task.isCancelled { return .unchanged(.cancelled) }
-            let trimmed = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
+            let trimmed = CleanupClauseSafety.preserveIMean(
+                original: input, candidate: candidate.trimmingCharacters(in: .whitespacesAndNewlines)
+            )
             if let failure = CleanupValidator.failure(candidate: trimmed, original: input, dictionary: context.dictionary) {
                 LVLog.cleanup.info("cleanup_validation code=\(failure.rawValue, privacy: .public)")
                 return .unchanged(.validationFailed)

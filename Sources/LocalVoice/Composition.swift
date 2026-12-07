@@ -49,6 +49,7 @@ final class AppServices {
     let copyHotkeys: any CopyShortcutMonitoring
     let delivery: any TextDelivering
     let pasteboardDelivery: PasteboardDelivery
+    let correctionWatch: AXCorrectionWatch
     let probe: any DeliveryTargetProbing
     let permissions: any PermissionChecking
     let rules: any TextRuleApplying
@@ -113,7 +114,9 @@ final class AppServices {
         let hotkeys = EventTapHotkeyMonitor()
         let copyHotkeys = CarbonCopyShortcutMonitor()
         // Starts with defaults; `applySettings` pushes the stored settings once loaded.
-        let delivery = PasteboardDelivery(settings: AppSettings())
+        let correctionWatch = AXCorrectionWatch()
+        self.correctionWatch = correctionWatch
+        let delivery = PasteboardDelivery(settings: AppSettings(), correctionWatch: correctionWatch)
         let probe = FrontmostTargetProbe()
         let rules = DictationPipeline()
         let cleaner = FoundationModelsCleaner(isEnabled: {
@@ -151,6 +154,11 @@ final class AppServices {
             onSessionEnded: { hotkeys.sessionEnded() },
             onPipelineEnded: { hotkeys.finalizingEnded() },
             clipboardText: { await SystemPasteboard.currentPlainText() },
+            readScreenVocabulary: { target, known in
+                guard let window = AXDictationText.window(pid: target.pid) else { return [] }
+                let documents = window.documentAttributes.compactMap(ScreenVocabulary.documentBasename)
+                return ScreenVocabulary.extract(documents: documents, text: window.text, known: known)
+            },
             // Auto-paste only in the opt-in enhanced mode *and* while Accessibility is trusted
             // (re-checked per dictation, so a revoked grant falls back to copying). The setting
             // is checked first, so copy mode never even queries Accessibility here.

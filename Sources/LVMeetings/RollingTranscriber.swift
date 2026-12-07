@@ -1,6 +1,7 @@
 import Foundation
 import LVCore
 import LVDSP
+import LVText
 import os
 
 /// Live rolling transcription of a recording meeting into a durable local draft
@@ -473,7 +474,7 @@ public actor RollingTranscriber {
 
         track.chunks.removeFirst()
         track.cursor = chunk.end
-        enqueue(track.transcript.accept(result, chunk: chunk), source: source)
+        enqueue(track.transcript.accept(QuietPieceTranscript.filter(result, unheard: chunk.unheard), chunk: chunk), source: source)
         tracks[source] = track
         return .advanced(more: waiting)
     }
