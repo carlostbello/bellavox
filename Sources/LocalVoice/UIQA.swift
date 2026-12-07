@@ -240,14 +240,8 @@ enum UIQA {
             }
             model.onboarding.step = .setup
             await pump(0.25)
-            // Check the transition timing against known permission and verification state.
-            let originalMic = model.microphonePermission
-            let originalASR = model.asrStatus
-            let originalVerification = model.modelVerification[.asr]
-            model.microphonePermission = .granted
-            model.asrStatus = .ready
-            model.modelVerification[.asr] = .verified
-            model.onboarding.copyModeAccepted = true
+            // Drive a successful check without racing the real permission poll.
+            model.onboarding.setupReadyForQA = true
             await pump(0.4)
             let waited = model.onboarding.step == .setup
             await pump(0.45)
@@ -260,9 +254,7 @@ enum UIQA {
                 "advancedAfterPractice": model.onboarding.step == .done,
             ])
             model.windows.close(id: AppModel.onboardingWindowID)
-            model.microphonePermission = originalMic
-            model.asrStatus = originalASR
-            model.modelVerification[.asr] = originalVerification
+            model.onboarding.setupReadyForQA = nil
         }
 
         func checkWindow(_ id: String, name: String, open: () -> Void) async {

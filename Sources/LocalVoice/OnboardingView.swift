@@ -24,6 +24,9 @@ final class OnboardingNavigation {
     var step: OnboardingStep = .welcome
     var copyModeAccepted = false
     var practiceResult = false
+    #if DEBUG
+    var setupReadyForQA: Bool?
+    #endif
 
     func reset() {
         step = .welcome
@@ -41,7 +44,12 @@ struct OnboardingView: View {
     private var flow: OnboardingNavigation { model.onboarding }
     private var speechReady: Bool { model.asrStatus == .ready && model.modelVerification[.asr] == .verified }
     private var essentialsReady: Bool { model.microphonePermission == .granted && speechReady }
-    private var setupReady: Bool { essentialsReady && (model.enhancedModeActive || flow.copyModeAccepted) }
+    private var setupReady: Bool {
+        #if DEBUG
+        if let ready = flow.setupReadyForQA { return ready }
+        #endif
+        return essentialsReady && (model.enhancedModeActive || flow.copyModeAccepted)
+    }
 
     private var advancesAfterCheck: Bool {
         switch flow.step {
