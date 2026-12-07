@@ -64,8 +64,6 @@ public struct GuardedPaster: Sendable {
         let snapshot = pasteboard.snapshot(limitBytes: PasteboardMarkers.snapshotLimitBytes)
         guard await isCurrent() else { return (.cancelled, nil) }
         if let reason = gate(target) { return (.held(reason), nil) }
-        guard pasteboard.changeCount == clipboardMark else { return (.held(.clipboardContended), nil) }
-
         let revision = focus.continuationRevision()
         let inserted: String
         if let previous, previous.target == target, previous.revision == revision {
@@ -75,6 +73,7 @@ public struct GuardedPaster: Sendable {
         }
 
         // Hex src/paste/clipboard_restore.rs and src/paste/macos/promise.rs.
+        guard pasteboard.changeCount == clipboardMark else { return (.held(.clipboardContended), nil) }
         let receipt = settings.restoreClipboard && snapshot.canRestore
             ? pasteboard.offerPromisedTransient(inserted) : nil
         let ours = receipt != nil ? pasteboard.changeCount : pasteboard.writeTransient(inserted)
@@ -83,9 +82,9 @@ public struct GuardedPaster: Sendable {
             return (.held(.noAccessibility), nil)
         }
 
+        let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+        await sleep(.milliseconds(max(0, settings.pasteSettleMilliseconds)))
         if let receipt {
-            let deadline = ContinuousClock.now.advanced(by: .seconds(2))
-            await sleep(.milliseconds(max(0, settings.pasteSettleMilliseconds)))
             while !receipt.wasRead, pasteboard.changeCount == ours, pasteboard.canServePromise(),
                   ContinuousClock.now < deadline, !Task.isCancelled {
                 // Yield the main run loop so the pasteboard server can call the provider.

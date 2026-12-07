@@ -147,7 +147,10 @@ public struct AppSettings: Sendable, Codable, Equatable {
         retainDictationAudio = try c.decodeIfPresent(Bool.self, forKey: .retainDictationAudio) ?? d.retainDictationAudio
         historyRetentionDays = try c.decodeIfPresent(Int.self, forKey: .historyRetentionDays) ?? d.historyRetentionDays
         meetingRetentionDays = try c.decodeIfPresent(Int.self, forKey: .meetingRetentionDays) ?? d.meetingRetentionDays
-        pasteSettleMilliseconds = try c.decodeIfPresent(Int.self, forKey: .pasteSettleMilliseconds) ?? d.pasteSettleMilliseconds
+        let savedPasteSettle = try c.decodeIfPresent(Int.self, forKey: .pasteSettleMilliseconds)
+        // The old 180 ms default was written to disk even with no user override.
+        pasteSettleMilliseconds = savedPasteSettle == 180 ? d.pasteSettleMilliseconds
+            : savedPasteSettle ?? d.pasteSettleMilliseconds
         restoreClipboard = try c.decodeIfPresent(Bool.self, forKey: .restoreClipboard) ?? d.restoreClipboard
         var decodedOutput = try c.decodeIfPresent(DictationOutputSettings.self, forKey: .output) ?? d.output
         if !c.contains(.output) {
