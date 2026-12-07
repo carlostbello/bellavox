@@ -16,7 +16,7 @@ import SwiftUI
 /// resizing and dragging are programmatic AppKit calls and synthesized events, not physical input.
 @MainActor
 enum UIQA {
-    static func runIfRequested(_ model: AppModel) {
+    static func runIfRequested(_ model: AppModel, captureMenu: @escaping (URL) -> Void) {
         guard let dir = ProcessInfo.processInfo.environment["LV_UI_QA"], !dir.isEmpty else { return }
         guard ProcessInfo.processInfo.environment["LV_DATA_DIR"]?.isEmpty == false else {
             LVLog.app.error("LV_UI_QA requires an isolated LV_DATA_DIR")
@@ -31,7 +31,7 @@ enum UIQA {
         let out = URL(fileURLWithPath: dir, isDirectory: true)
         try? FileManager.default.createDirectory(at: out, withIntermediateDirectories: true)
         Task { @MainActor in
-            let runner = Runner(model: model, out: out)
+            let runner = Runner(model: model, out: out, captureMenu: captureMenu)
             await runner.run()
             if ProcessInfo.processInfo.environment["LV_UI_QA_KEEP_OPEN"] != "1" { NSApp.terminate(nil) }
         }
@@ -103,11 +103,13 @@ enum UIQA {
     final class Runner {
         let model: AppModel
         let out: URL
+        let captureMenu: (URL) -> Void
         var report: [[String: Any]] = []
 
-        init(model: AppModel, out: URL) {
+        init(model: AppModel, out: URL, captureMenu: @escaping (URL) -> Void) {
             self.model = model
             self.out = out
+            self.captureMenu = captureMenu
         }
 
         func pump(_ seconds: Double = 0.6) async {
@@ -115,6 +117,12 @@ enum UIQA {
         }
 
         func run() async {
+            if ProcessInfo.processInfo.environment["LV_UI_QA_ONLY"] == "status-menu" {
+                model.openSettings()
+                await pump(1.2)
+                captureMenu(out.appendingPathComponent("status-menu.png"))
+                return
+            }
             if ProcessInfo.processInfo.environment["LV_UI_QA_ONLY"] == "window-sharing" {
                 await checkSetupAndDemoMode()
                 let data = try? JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys])
@@ -210,7 +218,7 @@ enum UIQA {
         func checkDesktop() async {
             await checkWindow(WindowManager.mainID, name: "desktop-meetings", open: { self.model.openMeetings() })
             guard let window = model.windows.window(id: WindowManager.mainID) else { return }
-            window.setContentSize(NSSize(width: 1160, height: 720))
+            window.setContentSize(NSSize(width: 980, height: 760))
             window.center()
             for pane in DesktopPane.allCases where pane != .meetings {
                 model.openDesktop(pane)
@@ -218,7 +226,27 @@ enum UIQA {
                 snapshot(window, "desktop-\(pane.rawValue.lowercased().replacingOccurrences(of: " ", with: "-"))")
             }
 
-            for (sheet, name) in [(DesktopSheet.vocabulary, "vocabulary"), (.appRules, "app-rules"), (.meetingSettings, "meeting-settings"), (.search, "settings-search")] {
+            model.openSettings()
+            await pump(0.25)
+            captureMenu(out.appendingPathComponent("status-menu.png"))
+            model.windows.navigation.searchOpen = true
+            await pump(0.35)
+            snapshot(window, "desktop-settings-search")
+            model.windows.navigation.searchOpen = false
+
+            if let scroll = scrollViews(in: window.contentView).first, let document = scroll.documentView {
+                let travel = max(0, document.frame.height - scroll.contentView.bounds.height)
+                scroll.contentView.scroll(to: NSPoint(x: 0, y: travel / 2))
+                scroll.reflectScrolledClipView(scroll.contentView)
+                await pump(0.25)
+                snapshot(window, "desktop-general-scrolled")
+                scrollAll(window, toBottom: true)
+                await pump(0.25)
+                snapshot(window, "desktop-general-bottom")
+                scrollAll(window, toBottom: false)
+            }
+
+            for (sheet, name) in [(DesktopSheet.vocabulary, "vocabulary"), (.appRules, "app-rules"), (.meetingSettings, "meeting-settings"), (.shortcutMode, "shortcut-mode"), (.models, "speech-models")] {
                 model.windows.navigation.sheet = sheet
                 await pump(0.35)
                 if let modal = window.attachedSheet { snapshot(modal, "desktop-\(name)") }
@@ -295,14 +323,15 @@ enum UIQA {
                 }
             }
             model.windows.close(id: AppModel.onboardingWindowID)
-            model.openDesktop(.models)
+            model.openSpeechModels()
             for (name, asr, diarizer) in scenarios {
                 model.modelStatesForQA = [.asr: asr, .diarizer: diarizer]
                 await pump(0.35)
-                if let window = model.windows.window(id: WindowManager.mainID) {
-                    snapshot(window, "speech-models-\(name)")
+                if let sheet = model.windows.window(id: WindowManager.mainID)?.attachedSheet {
+                    snapshot(sheet, "speech-models-\(name)")
                 }
             }
+            model.windows.navigation.sheet = nil
             model.onboarding.setupReadyForQA = nil
             model.modelStatesForQA = nil
         }

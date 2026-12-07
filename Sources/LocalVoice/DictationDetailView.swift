@@ -1,3 +1,4 @@
+import AppKit
 import LVCore
 import LVStorage
 import LVDictation
@@ -7,9 +8,11 @@ import SwiftUI
 // Hex src/rune_ui/history.rs and list_detail.rs.
 struct DictationDetailView: View {
     let entry: DictationEntry
+    let model: AppModel
     let copy: () -> Void
     let delete: () -> Void
     @ViewState private var compare = false
+    @ViewState private var recordingURL: URL?
 
     var body: some View {
         VStack(spacing: 0) {
@@ -45,10 +48,14 @@ struct DictationDetailView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     Divider()
                     metadata
+                    if model.settings.retainDictationAudio, let recordingURL {
+                        SavedDictationRecording(url: recordingURL, model: model)
+                    }
                 }
                 .padding(14)
             }
         }
+        .task(id: entry.id) { recordingURL = await model.services.historyStore.recordingURL(for: entry.id) }
         .background(.background, in: RoundedRectangle(cornerRadius: 9))
         .overlay { RoundedRectangle(cornerRadius: 9).strokeBorder(.separator.opacity(0.6)).allowsHitTesting(false) }
     }
@@ -75,6 +82,83 @@ struct DictationDetailView: View {
         GridRow {
             Text(label).foregroundStyle(.secondary)
             Text(value)
+        }
+    }
+}
+
+private struct SavedDictationRecording: View {
+    let url: URL
+    let model: AppModel
+    @ViewState private var player: NSSound?
+    @ViewState private var playing = false
+    @ViewState private var transcribing = false
+    @ViewState private var transcript: String?
+    @ViewState private var error: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("Saved recording").font(.subheadline.weight(.semibold))
+                Spacer()
+                if model.settings.desktopLabs[.copyAudio] {
+                    Button("Copy audio") {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.writeObjects([url as NSURL])
+                    }
+                }
+                Button(playing ? "Stop" : "Play") {
+                    if playing { player?.stop() }
+                    else {
+                        player = NSSound(contentsOf: url, byReference: true)
+                        if player?.play() != true { error = "Could not play: The recording is gone." }
+                    }
+                    playing = player?.isPlaying == true
+                }
+            }
+            Button(transcribing ? "Transcribing with Parakeet…" : "Transcribe again") {
+                transcribing = true
+                error = nil
+            }
+            .disabled(transcribing || model.asrStatus != .ready)
+            if let transcript {
+                Text("Transcribed again with Parakeet").font(.subheadline.weight(.semibold))
+                Text(transcript.isEmpty ? "No speech was found." : transcript).textSelection(.enabled)
+                if !transcript.isEmpty {
+                    Button("Copy") { Task { await model.copy(text: transcript) } }
+                }
+            }
+            if let error { Text(error).foregroundStyle(.secondary) }
+        }
+        .controlSize(.small)
+        .task(id: playing) {
+            while playing && !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(250))
+                if player?.isPlaying != true { playing = false }
+            }
+        }
+        .onDisappear { player?.stop() }
+        .task(id: transcribing) {
+            guard transcribing else { return }
+            let scheduler = model.services.scheduler
+            let job = JobID()
+            do {
+                transcript = try await withTaskCancellationHandler {
+                    let span = try await Task.detached {
+                        let samples = try CAFFormat.decode(AtomicFile.read(url))
+                        return AudioSpan(samples: samples, start: HostTime(nanos: 0))
+                    }.value
+                    try Task.checkCancellation()
+                    let result = try await scheduler.transcribe(span, job: job, priority: .dictation, options: ASROptions())
+                    return result.text
+                } onCancel: {
+                    Task { await scheduler.cancel(job) }
+                }
+            } catch is CancellationError {
+                // A different entry was opened.
+            } catch {
+                self.error = "Could not transcribe again."
+            }
+            transcribing = false
         }
     }
 }

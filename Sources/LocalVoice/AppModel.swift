@@ -104,6 +104,9 @@ final class AppModel {
         }
     }
     var startingMeeting = false
+    var menuTranscribingMeeting: MeetingID?
+    var shortcutsPaused = false
+    var settingsError: String?
     /// True from the moment a meeting start begins until its stop has fully closed the tracks.
     var meetingLifecycleBusy: Bool { startingMeeting || meetingState != .idle || stopGate.inFlight != nil }
     var isMeetingStopping: Bool {
@@ -130,6 +133,7 @@ final class AppModel {
     #endif
     @ObservationIgnored private var inputController: InputModeController?
     @ObservationIgnored private var togglingDictation = false
+    @ObservationIgnored private let recordingAudio = RecordingAudioEnvironment()
     @ObservationIgnored private var shortcutCaptureMonitor: Any?
     @ObservationIgnored private var shortcutWindowObservers: [any NSObjectProtocol] = []
 
@@ -295,6 +299,13 @@ final class AppModel {
                 let previous = self.dictationState
                 self.dictationState = state
                 self.hud?.update(state)
+                if previous.isRecording != state.isRecording {
+                    if state.isRecording {
+                        self.recordingAudio.begin(self.settings.recordingAudioBehavior, volume: self.settings.recordingDuckVolume)
+                    } else {
+                        self.recordingAudio.end()
+                    }
+                }
                 guard !state.isBusy else { continue }
                 self.hasLastResult = await self.services.coordinator.hasRecoverableResult()
                 if Self.shouldReloadHistory(after: previous, now: state) { await self.reloadHistory() }
@@ -645,8 +656,13 @@ final class AppModel {
         if settings.accessibilityEnhancedMode {
             accessibilityPermission = readAccessibilityTrust()
         }
+        var effectiveSettings = settings
+        if shortcutsPaused {
+            effectiveSettings.accessibilityEnhancedMode = false
+            effectiveSettings.copyShortcut.isEnabled = false
+        }
         inputController.reconcile(
-            settings: settings,
+            settings: effectiveSettings,
             isAccessibilityGranted: accessibilityPermission == .granted,
             isRecordingShortcut: recordingCopyShortcut,
             forceRetryCopyShortcut: forceRetryCopyShortcut
@@ -662,6 +678,11 @@ final class AppModel {
         } else {
             hud?.setCopyShortcut(nil)
         }
+    }
+
+    func toggleShortcutsPaused() {
+        shortcutsPaused.toggle()
+        reconcileInputShortcuts()
     }
 
     func retryCopyShortcutRegistration() {
@@ -768,6 +789,13 @@ final class AppModel {
             NotificationCenter.default.removeObserver(observer)
         }
         shortcutWindowObservers.removeAll()
+    }
+
+    var hasPendingRecordingAudio: Bool { recordingAudio.hasPendingEffect }
+
+    func restoreRecordingAudio() async {
+        recordingAudio.end()
+        await recordingAudio.flush()
     }
 
     /// Releases global input registrations and observers cleanly on app quit.
@@ -1039,10 +1067,13 @@ final class AppModel {
 
     func loadSettings() async {
         settings = await services.settingsStore.loadSettings()
+        services.updateDictationSettings(settings)
         lastSubmittedSettings = settings
         dictionary = await services.settingsStore.loadDictionary()
         settingsLoaded = true
         applyOverlayPrivacy()
+        hud?.setPlacement(settings.dictationHUDPosition, state: dictationState)
+        if shortcutsPaused && !settings.desktopLabs[.pause] { shortcutsPaused = false }
         updateCallMonitoring()
         updateCalendarReminderMonitoring()
         reconcileInputShortcuts()
@@ -1054,8 +1085,13 @@ final class AppModel {
     private func makeSettingsDebouncer() -> SettingsDebounce<AppSettings> {
         SettingsDebounce { [weak self] snapshot in
             guard let self else { return }
-            do { try await self.services.settingsStore.saveSettings(snapshot) }
-            catch { LVLog.storage.error("settings save failed") }
+            do {
+                try await self.services.settingsStore.saveSettings(snapshot)
+                self.settingsError = nil
+            } catch {
+                LVLog.storage.error("settings save failed")
+                self.settingsError = "BellaVox could not apply this change."
+            }
             await self.refreshCleanupAvailability()
         }
     }
@@ -1070,7 +1106,10 @@ final class AppModel {
     func persistSettings() {
         guard settingsLoaded, settings != lastSubmittedSettings else { return }
         lastSubmittedSettings = settings
+        services.updateDictationSettings(settings)
         applyOverlayPrivacy()
+        hud?.setPlacement(settings.dictationHUDPosition, state: dictationState)
+        if shortcutsPaused && !settings.desktopLabs[.pause] { shortcutsPaused = false }
         updateCallMonitoring()
         updateCalendarReminderMonitoring()
         reconcileInputShortcuts()
@@ -1155,8 +1194,13 @@ final class AppModel {
         cleanupAvailability = await services.cleaner.availability()
     }
 
+    private var historyReloadGeneration = 0
+
     func reloadHistory() async {
+        historyReloadGeneration += 1
+        let generation = historyReloadGeneration
         let entries = (try? await services.historyStore.recent(limit: 1_000)) ?? []
+        guard generation == historyReloadGeneration else { return }
         history = entries
         historyIndex = Self.historyIndex(entries)
     }
@@ -1218,15 +1262,37 @@ final class AppModel {
     }
 
     func deleteAllHistory() async {
-        try? await services.historyStore.deleteAll()
+        do {
+            try await services.coordinator.clearHistory()
+            hasLastResult = await services.coordinator.hasRecoverableResult()
+        } catch {
+            settingsError = "BellaVox could not clear history."
+        }
+        await reloadHistory()
+    }
+
+    func setDictationRetention(_ days: Int) {
+        guard days != settings.historyRetentionDays else { return }
+        settings.historyRetentionDays = days
+        persistSettings()
+        Task {
+            guard days == settings.historyRetentionDays else { return }
+            await pruneDictationHistory()
+        }
+    }
+
+    private func pruneDictationHistory(now: Date = Date()) async {
+        do {
+            try await services.retention.applyDictationRetention(days: settings.historyRetentionDays, now: now)
+        } catch {
+            settingsError = "BellaVox could not apply this change."
+        }
         await reloadHistory()
     }
 
     func runRetention() async {
         let now = Date()
-        if settings.historyRetentionDays > 0 {
-            try? await services.historyStore.purge(olderThan: now.addingTimeInterval(-Double(settings.historyRetentionDays) * 86_400))
-        }
+        await pruneDictationHistory(now: now)
         if settings.meetingRetentionDays > 0 {
             try? await services.meetingStore.purge(olderThan: now.addingTimeInterval(-Double(settings.meetingRetentionDays) * 86_400))
         }
@@ -1397,7 +1463,10 @@ final class AppModel {
         lastMeetingMessage = warning
         meetingChanged(summary.header.id)
         // A meeting that lost every source before producing audio has nothing to transcribe.
-        if finalizeAfter, !summary.header.sources.isEmpty { finalize(summary.header.id) }
+        if finalizeAfter, !summary.header.sources.isEmpty {
+            menuTranscribingMeeting = summary.header.id
+            finalize(summary.header.id)
+        }
         capsule?.showFinished(summary.header.id, title: summary.header.title, duration: duration, callEnded: callEnded, warning: warning)
     }
 
@@ -1782,6 +1851,13 @@ final class AppModel {
         if !started, case .reminder = capsule?.state.mode { capsule?.hide() }
     }
 
+    func joinCalendarMeeting(_ meeting: MeetingCalendarContext) {
+        guard let url = meeting.joinURL, Self.isOpenableJoinURL(url) else { return }
+        dismissedReminderIDs.insert(Self.reminderKey(meeting))
+        if activeReminder.map(Self.reminderKey) == Self.reminderKey(meeting) { dismissCalendarReminder() }
+        NSWorkspace.shared.open(url)
+    }
+
     func dismissCalendarReminder() {
         if let reminder = activeReminder { dismissedReminderIDs.insert(Self.reminderKey(reminder)) }
         activeReminder = nil
@@ -2004,6 +2080,7 @@ final class AppModel {
                 self.finalizeStates[id] = FinalizeUIState(job: job, progress: nil, running: false, errorMessage: self.finalizeMessage(for: error))
             }
             self.finalizeTasks[id] = nil
+            if self.menuTranscribingMeeting == id { self.menuTranscribingMeeting = nil }
             // The cached editor stays: its next load re-reads the new derived output and keeps
             // any edits made meanwhile (dropping it could race an in-flight edits save).
             self.meetingChanged(id)
@@ -2376,15 +2453,20 @@ final class AppModel {
     func openDesktop(_ pane: DesktopPane? = nil) {
         if let pane { windows.navigation.select(pane) }
         windows.show(id: WindowManager.mainID, title: Brand.name,
-                     size: NSSize(width: 1160, height: 720), minSize: NSSize(width: 960, height: 440), autosave: true) {
+                     size: NSSize(width: 980, height: 760), minSize: NSSize(width: 860, height: 560), autosave: true) {
             DesktopView(model: self)
         }
     }
 
     func openSettings() { openDesktop(.general) }
 
+    func openSpeechModels() {
+        openSettings()
+        windows.navigation.sheet = .models
+    }
+
     func openVocabulary(addTerm: Bool = false) {
-        openDesktop(.output)
+        openDesktop(.general)
         windows.navigation.sheet = addTerm ? .addTerm : .vocabulary
     }
 

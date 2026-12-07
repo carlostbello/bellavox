@@ -31,19 +31,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         model.windows.applyActivationPolicy()
         model.start()
         #if DEBUG
-        UIQA.runIfRequested(model)
+        UIQA.runIfRequested(model) { [weak self] url in
+            self?.statusMenu?.renderMenuForQA(to: url)
+        }
         #endif
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard !quitting else { return .terminateLater }
-        guard model.meetingLifecycleBusy || model.hasPendingSettingsWrites else { return .terminateNow }
+        guard model.meetingLifecycleBusy || model.hasPendingSettingsWrites || model.isDictating || model.hasPendingRecordingAudio else { return .terminateNow }
         quitting = true
         Task {
             for _ in 0..<100 where model.startingMeeting { try? await Task.sleep(for: .milliseconds(50)) }
             if model.meetingState != .idle {
                 await model.stopMeeting(finalizeAfter: false)
             }
+            if model.isDictating { await model.cancelDictation() }
+            await model.restoreRecordingAudio()
             await model.flushSettingsWrites()
             NSApp.reply(toApplicationShouldTerminate: true)
         }
@@ -97,9 +101,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let window = NSMenu(title: "Window")
         windowRoot.submenu = window
         window.addItem(withTitle: "Close Window", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
-        window.addItem(withTitle: "Find a Setting…", action: #selector(findSetting), keyEquivalent: "k").target = self
+        window.addItem(withTitle: "Find a setting or lab…", action: #selector(findSetting), keyEquivalent: "k").target = self
         window.addItem(.separator())
-        for (index, pane) in DesktopPane.allCases.enumerated() {
+        for (index, pane) in DesktopPane.keyboardOrder.enumerated() {
             let item = window.addItem(withTitle: pane.rawValue, action: #selector(selectPane(_:)), keyEquivalent: String(index + 1))
             item.target = self
             item.tag = index
@@ -119,11 +123,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func findSetting() {
         guard !hasModalLayer else { return }
         model.openDesktop()
-        model.windows.navigation.sheet = .search
+        model.windows.navigation.searchOpen.toggle()
     }
 
     @objc private func selectPane(_ sender: NSMenuItem) {
         guard !hasModalLayer else { return }
-        model.openDesktop(DesktopPane.allCases[sender.tag])
+        model.openDesktop(DesktopPane.keyboardOrder[sender.tag])
     }
 }

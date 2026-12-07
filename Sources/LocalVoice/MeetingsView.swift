@@ -288,7 +288,7 @@ struct MeetingEditorView: View {
     var body: some View {
         GeometryReader { proxy in
             VStack(alignment: .leading, spacing: 0) {
-                toolbar(compact: proxy.size.width < 640)
+                toolbar(width: proxy.size.width)
                     .padding(12)
                 Divider()
                 // Banners, notes and chapters grow with the meeting: keep them in their own
@@ -314,11 +314,18 @@ struct MeetingEditorView: View {
                         transcript(document)
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
                     } else if document.hasTranscript {
-                        HSplitView {
-                            transcript(document)
-                                .frame(minWidth: 300, maxHeight: .infinity)
-                            speakerPanel(document)
-                                .frame(minWidth: 180, idealWidth: 240, maxWidth: 320, maxHeight: .infinity)
+                        if proxy.size.width < 500 {
+                            VSplitView {
+                                transcript(document).frame(minHeight: 120, maxHeight: .infinity)
+                                speakerPanel(document).frame(minHeight: 75, idealHeight: 110, maxHeight: 160)
+                            }
+                        } else {
+                            HSplitView {
+                                transcript(document)
+                                    .frame(minWidth: 300, maxHeight: .infinity)
+                                speakerPanel(document)
+                                    .frame(minWidth: 180, idealWidth: 240, maxWidth: 320, maxHeight: .infinity)
+                            }
                         }
                     } else {
                         ScrollView { emptyState.frame(maxWidth: .infinity, alignment: .leading) }
@@ -356,9 +363,12 @@ struct MeetingEditorView: View {
         return false
     }
 
-    /// `compact` (narrow editor) shows Copy Agent Prompt as an icon so every action stays visible.
-    private func toolbar(compact: Bool) -> some View {
-        HStack(spacing: 12) {
+    private func toolbar(width: CGFloat) -> some View {
+        let compact = width < 640
+        let stacked = width < 400 || (width < 540 && finalizeState?.running == true)
+        let layout = stacked ? AnyLayout(VStackLayout(alignment: .leading, spacing: 8))
+                             : AnyLayout(HStackLayout(spacing: 12))
+        return layout {
             VStack(alignment: .leading, spacing: 2) {
                 Text(document?.header.title ?? "Meeting").font(.title3.weight(.semibold))
                     .lineLimit(2)
@@ -368,67 +378,75 @@ struct MeetingEditorView: View {
                         .lineLimit(2)
                 }
             }
-            .frame(minWidth: 80, maxWidth: .infinity, alignment: .leading)
+            .frame(maxWidth: .infinity, alignment: .leading)
             .layoutPriority(-1)
-            if let state = finalizeState, state.running {
-                ProgressView(value: state.progress?.fraction ?? 0)
-                    .frame(width: 100)
+            HStack(spacing: compact ? 7 : 12) {
+                toolbarActions(compact: compact)
+            }
+        }
+    }
+
+    @ViewBuilder private func toolbarActions(compact: Bool) -> some View {
+        if let state = finalizeState, state.running {
+            ProgressView(value: state.progress?.fraction ?? 0)
+                .frame(width: 100)
+            if !compact {
                 Text(stageText(state.progress)).font(.caption).foregroundStyle(.secondary)
                     .lineLimit(1)
-                Button("Cancel") { model.cancelFinalize(meetingID) }
-                    .fixedSize()
-            } else {
-                Button(document?.hasTranscript == true ? "Reprocess" : "Finalize") {
-                    model.finalize(meetingID)
-                }
+            }
+            Button("Cancel") { model.cancelFinalize(meetingID) }
                 .fixedSize()
-                .disabled(model.asrStatus != .ready || isCurrentlyRecording || document == nil)
-                .help("Transcribe each track and label speakers on this Mac. The recording is never modified.")
-            }
-            Button {
-                copyAgentPrompt()
-            } label: {
-                if compact {
-                    Image(systemName: "sparkles")
-                } else {
-                    Label("Copy Agent Prompt", systemImage: "sparkles")
-                }
+        } else {
+            Button(document?.hasTranscript == true ? "Reprocess" : "Finalize") {
+                model.finalize(meetingID)
             }
             .fixedSize()
-            .accessibilityLabel("Copy Agent Prompt")
-            .help("Copy a short prompt that points your AI assistant at this meeting through BellaVox's local MCP server or lvtool (works while recording, too). The transcript itself is not copied and nothing is sent anywhere.")
-            .disabled(document == nil)
-            Menu("Export") {
-                Button("Copy Transcript") { copyTranscript() }
-                    .disabled(document?.hasAnyTranscript != true)
-                Button("Copy Full Transcript Prompt") { copyFullTranscriptPrompt() }
-                    .disabled(document?.hasAnyTranscript != true)
-                    .help("Copy the whole transcript wrapped in a summarize / decisions / action-items prompt.")
-                Divider()
-                ForEach(TranscriptExportFormat.allCases) { format in
-                    Button(format.displayName) { export(format) }
-                        .disabled(document?.hasTranscript != true)
-                }
-            }
-            .fixedSize()
-            .disabled(document?.hasAnyTranscript != true)
-            Menu {
-                Button("Rename Meeting…") {
-                    if let header = document?.header { onRename(header) }
-                }
-                .disabled(isCurrentlyRecording || document == nil)
-                Divider()
-                Button("Delete Meeting…", role: .destructive) {
-                    if let header = document?.header { onDelete(header) }
-                }
-                .disabled(isCurrentlyRecording || finalizeState?.running == true || document == nil)
-            } label: {
-                Image(systemName: "ellipsis.circle")
-            }
-            .menuIndicator(.hidden)
-            .fixedSize()
-            .accessibilityLabel("More actions")
+            .disabled(model.asrStatus != .ready || isCurrentlyRecording || document == nil)
+            .help("Transcribe each track and label speakers on this Mac. The recording is never modified.")
         }
+        Button {
+            copyAgentPrompt()
+        } label: {
+            if compact {
+                Image(systemName: "sparkles")
+            } else {
+                Label("Copy Agent Prompt", systemImage: "sparkles")
+            }
+        }
+        .fixedSize()
+        .accessibilityLabel("Copy Agent Prompt")
+        .help("Copy a short prompt that points your AI assistant at this meeting through BellaVox's local MCP server or lvtool (works while recording, too). The transcript itself is not copied and nothing is sent anywhere.")
+        .disabled(document == nil)
+        Menu("Export") {
+            Button("Copy Transcript") { copyTranscript() }
+                .disabled(document?.hasAnyTranscript != true)
+            Button("Copy Full Transcript Prompt") { copyFullTranscriptPrompt() }
+                .disabled(document?.hasAnyTranscript != true)
+                .help("Copy the whole transcript wrapped in a summarize / decisions / action-items prompt.")
+            Divider()
+            ForEach(TranscriptExportFormat.allCases) { format in
+                Button(format.displayName) { export(format) }
+                    .disabled(document?.hasTranscript != true)
+            }
+        }
+        .fixedSize()
+        .disabled(document?.hasAnyTranscript != true)
+        Menu {
+            Button("Rename Meeting…") {
+                if let header = document?.header { onRename(header) }
+            }
+            .disabled(isCurrentlyRecording || document == nil)
+            Divider()
+            Button("Delete Meeting…", role: .destructive) {
+                if let header = document?.header { onDelete(header) }
+            }
+            .disabled(isCurrentlyRecording || finalizeState?.running == true || document == nil)
+        } label: {
+            Image(systemName: "ellipsis.circle")
+        }
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .accessibilityLabel("More actions")
     }
 
     // MARK: Banners

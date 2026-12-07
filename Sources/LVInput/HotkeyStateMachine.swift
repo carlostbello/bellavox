@@ -51,6 +51,7 @@ public enum KeyCode {
     public static let space: UInt16 = 49
     public static let escape: UInt16 = 53
     public static let rightCommand: UInt16 = 54
+    public static let leftCommand: UInt16 = 55
     public static let leftOption: UInt16 = 58
     public static let leftControl: UInt16 = 59
     public static let rightOption: UInt16 = 61
@@ -158,7 +159,7 @@ public struct HotkeyStateMachine: Sendable {
     }
 
     public mutating func update(_ configuration: HotkeyConfiguration) {
-        if configuration.trigger != self.configuration.trigger {
+        if configuration.trigger != self.configuration.trigger || configuration.shortcutSide != self.configuration.shortcutSide {
             triggerDown = false
             if case .chordSuppressed = state { state = .idle }
         }
@@ -251,11 +252,11 @@ public struct HotkeyStateMachine: Sendable {
     private mutating func triggerReleased(at time: HostTime) -> HotkeyDecision {
         switch state {
         case .pressed(let since):
-            if time.seconds(since: since) >= configuration.holdThresholdSeconds {
+            if configuration.shortcutMode != .tap, time.seconds(since: since) >= configuration.holdThresholdSeconds {
                 state = .finalizing(since: time)
                 return HotkeyDecision(intents: [.stop(at: time)])
             }
-            if configuration.tapTogglesHandsFree {
+            if configuration.shortcutMode != .hold {
                 state = .handsFree
                 return HotkeyDecision(intents: [.continueHandsFree])
             }
@@ -293,7 +294,8 @@ public struct HotkeyStateMachine: Sendable {
             if swallowPickerKeyUntilUp { return HotkeyDecision(swallow: true) }
             if isPickerShortcut(event) {
                 var intents: [DictationIntent] = []
-                if case .pressed(let since) = state, event.time.seconds(since: since) < configuration.holdThresholdSeconds {
+                if case .pressed(let since) = state,
+                   configuration.shortcutMode == .tap || event.time.seconds(since: since) < configuration.holdThresholdSeconds {
                     // The trigger was the Option half of the chord: drop the blip.
                     state = .chordSuppressed
                     intents.append(.cancel(at: event.time, discard: true))
@@ -322,7 +324,7 @@ public struct HotkeyStateMachine: Sendable {
         }
 
         if case .pressed(let since) = state, !event.isAutorepeat,
-           event.time.seconds(since: since) < configuration.holdThresholdSeconds {
+           configuration.shortcutMode == .tap || event.time.seconds(since: since) < configuration.holdThresholdSeconds {
             // Trigger + another key before the hold threshold: the user is typing a chord.
             state = .chordSuppressed
             return HotkeyDecision(intents: [.cancel(at: event.time, discard: true)])
@@ -406,9 +408,11 @@ public struct HotkeyStateMachine: Sendable {
         let m = event.modifiers
         switch configuration.trigger {
         case .rightOption:
-            return sided(m, generic: .option, left: .leftOption, right: .rightOption, keyCode: event.keyCode, triggerKey: KeyCode.rightOption)
+            return triggerSide(m, generic: .option, left: .leftOption, right: .rightOption, keyCode: event.keyCode,
+                               leftKey: KeyCode.leftOption, rightKey: KeyCode.rightOption)
         case .rightCommand:
-            return sided(m, generic: .command, left: .leftCommand, right: .rightCommand, keyCode: event.keyCode, triggerKey: KeyCode.rightCommand)
+            return triggerSide(m, generic: .command, left: .leftCommand, right: .rightCommand, keyCode: event.keyCode,
+                               leftKey: KeyCode.leftCommand, rightKey: KeyCode.rightCommand)
         case .function:
             return m.contains(.function)
         case .leftControlOption:
@@ -422,6 +426,18 @@ public struct HotkeyStateMachine: Sendable {
             case (nil, let o?): return o ? nil : false
             case (nil, nil): return nil
             }
+        }
+    }
+
+    private func triggerSide(_ modifiers: KeyModifiers, generic: KeyModifiers, left: KeyModifiers, right: KeyModifiers,
+                             keyCode: UInt16, leftKey: UInt16, rightKey: UInt16) -> Bool? {
+        switch configuration.shortcutSide {
+        case .left:
+            sided(modifiers, generic: generic, left: right, right: left, keyCode: keyCode, triggerKey: leftKey)
+        case .either:
+            !modifiers.isDisjoint(with: [generic, left, right])
+        case .right:
+            sided(modifiers, generic: generic, left: left, right: right, keyCode: keyCode, triggerKey: rightKey)
         }
     }
 

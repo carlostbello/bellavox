@@ -3,66 +3,89 @@ import LVCore
 import Testing
 
 struct StatusMenuTests {
-    @Test func idleMenuHasOnlyApplicableRowsInOrder() {
+    @Test func idleMenuHasOnlyApplicableRowsInHexOrder() {
         let menu = StatusMenu()
-        #expect(menu.visibleRows == [.recordMeeting, .meetingDivider, .dictate,
-            .speechModel, .vocabulary, .appDivider, .history, .meetings, .settings, .quit])
+        #expect(menu.visibleRows == [.recordMeeting, .meetingDivider, .pasteLast, .copyMeeting,
+            .speechModel, .appDivider, .settings, .quit])
         #expect(Set(StatusMenu.order).count == StatusMenu.order.count)
     }
 
-    @Test func recordingDictationOffersStopAndCancel() {
+    @Test func dictationAndPauseFollowLabsAndRuntimeState() {
         var menu = StatusMenu()
+        #expect(!menu[.dictate].visible && !menu[.pause].visible)
+        menu.labs[.dictate] = true
+        menu.labs[.pause] = true
         menu.dictation = .recording
-        menu.speechReady = false
         #expect(menu[.dictate].enabled)
         #expect(menu[.dictate].title == "Stop Dictation")
-        #expect(menu.visibleRows.starts(with: [.recordMeeting, .meetingDivider, .dictate, .cancelDictation]))
+        #expect(menu[.pause].title == "Pause BellaVox")
         menu.dictation = .processing
+        menu.listenerRunning = false
+        menu.paused = true
+        #expect(menu[.dictate].title == "Start Dictation")
         #expect(!menu[.dictate].enabled)
+        #expect(menu[.pause].title == "Resume BellaVox")
     }
 
-    @Test func meetingShowsUpcomingRecordingActionsAndPreviousTranscript() {
+    @Test func calendarDistinguishesUnavailableEmptyAndUnjoinable() {
         var menu = StatusMenu()
-        menu.events = ["10:00 · Design review", "10:30 · Standup"]
-        menu.meeting = .recording(title: "Planning", elapsed: "12:34", muted: true, canMute: true, hasSections: true)
-        menu.hasMeetingTranscript = true
-        #expect(menu.visibleRows == [.upcoming, .event(0), .event(1), .calendarDivider,
-            .meetingStatus, .stopMeeting, .muteMeeting, .copySection, .meetingDivider,
-            .dictate, .copyMeeting, .speechModel, .vocabulary, .appDivider, .history, .meetings, .settings, .quit])
+        #expect(!menu[.upcoming].visible)
+        menu.events = []
+        #expect(menu.visibleRows.starts(with: [.upcoming, .noUpcoming, .calendarDivider]))
+        #expect(!menu[.noUpcoming].enabled)
+        menu.events = [.init("Now · 10:00–10:30  Design review", canJoin: true),
+                       .init("10:30–11:00  Standup", canJoin: false)]
+        #expect(menu.visibleRows.starts(with: [.upcoming, .event(0), .event(1), .calendarDivider]))
+        #expect(menu[.event(0)].enabled && !menu[.event(1)].enabled)
+    }
+
+    @Test func meetingStatesKeepOnlyTheRelevantActionsVisible() {
+        var menu = StatusMenu()
+        menu.meetingsEnabled = false
+        menu.labs[.hideMenuBarIcon] = true
+        #expect(!menu.iconShown && !menu[.copyMeeting].visible)
+        menu.meeting = .starting
+        #expect(menu.iconShown && menu[.copyMeeting].visible)
+        #expect(menu[.meetingStatus].title == "Starting meeting recording…")
+        menu.labs[.muteMeeting] = true
+        menu.meeting = .recording(title: "Planning", elapsed: "12:34", muted: true,
+                                  silent: true, canMute: true, hasSections: true)
+        #expect(menu.visibleRows.starts(with: [.meetingStatus, .stopMeeting, .muteMeeting, .copySection, .meetingDivider]))
         #expect(menu[.meetingStatus].title == "Recording · Planning · 12:34 · Microphone muted")
         #expect(menu[.muteMeeting].title == "Unmute Microphone")
         menu.meeting = .stopping
-        #expect(menu.visibleRows.starts(with: [.upcoming, .event(0), .event(1), .calendarDivider, .meetingStatus, .meetingDivider]))
-        #expect(!menu[.meetingStatus].enabled)
+        #expect(menu[.meetingStatus].enabled)
+        #expect(menu[.meetingStatus].title == "Stopping…")
+        #expect(!menu[.stopMeeting].visible && !menu[.recordMeeting].visible)
+        menu.meeting = .transcribing
+        #expect(menu[.meetingStatus].title == "Transcribing meeting…")
+        #expect(menu.iconShown)
     }
 
-    @Test func warningAndHistoryActionsAppearOnlyWhenRelevant() {
+    @Test func optionalSubmenusAndRecordedAudioHaveDistinctRules() {
         var menu = StatusMenu()
-        menu.warning = "Speech model needed"
-        menu.speechReady = false
+        menu.labs[.recent] = true
+        menu.labs[.vocabulary] = true
+        menu.audioCopyEnabled = true
+        #expect(!menu[.copyRecent].visible)
+        #expect(menu[.vocabulary].visible)
+        #expect(!menu[.copyAudio].enabled)
         menu.hasHistory = true
-        #expect(menu.visibleRows == [.warning, .recordMeeting, .meetingDivider, .dictate,
-            .copyRecent, .browseHistory, .speechModel, .vocabulary, .appDivider, .history, .meetings, .settings, .quit])
-        #expect(menu[.warning].enabled)
-        #expect(!menu[.dictate].enabled)
-        #expect(menu[.browseHistory].title == "Copy from History…")
+        menu.hasAudio = true
+        #expect(menu[.copyRecent].visible && menu[.copyAudio].enabled)
+        #expect(StatusMenu.recentTitle("  Hello\nthere,\n\n world  ") == "Hello there, world")
+        #expect(StatusMenu.recentTitle("A long dictation that goes on\nand on well past what fits on one menu line") ==
+                "A long dictation that goes on and on well past…")
     }
 
-    @Test func shortcutHintsUseTheRegisteredChordAndSavedEnhancedTrigger() {
+    @Test func onlyPasteLastSettingsAndQuitHaveKeyEquivalents() {
         var menu = StatusMenu()
-        var settings = AppSettings()
-        settings.copyShortcut = CopyShortcutConfiguration(keyCode: 0x50, modifiers: [.control, .option, .shift])
-        menu.shortcuts = MenuShortcuts(settings: settings, copyStatus: .enabled(settings.copyShortcut))
-        #expect(menu[.dictate].title == "Start Dictation  ⌃⌥⇧F19")
-
-        settings.hotkey.trigger = .rightCommand
-        menu.hasResult = true
-        menu.shortcuts = MenuShortcuts(settings: settings, enhanced: true, hotkeyActive: true)
-        #expect(menu[.dictate].title == "Start Dictation  Right Command")
-        #expect(menu[.pasteLast].title == "Paste Last  ⌥⇧V")
-        settings.hotkey.pasteLastPickerShortcut = false
-        menu.shortcuts = MenuShortcuts(settings: settings, enhanced: true, hotkeyActive: true)
-        #expect(menu[.pasteLast].title == "Paste Last")
-        #expect(menu[.pasteLast].visible)
+        #expect(menu[.pasteLast].title == "Paste Last Dictation")
+        #expect(menu.keyEquivalent(for: .settings) == ",")
+        #expect(menu.keyEquivalent(for: .quit) == "q")
+        #expect(menu.keyEquivalent(for: .dictate) == nil)
+        #expect(menu.keyEquivalent(for: .pasteLast) == nil)
+        menu.pasteLastBound = true
+        #expect(menu.keyEquivalent(for: .pasteLast) == "v")
     }
 }

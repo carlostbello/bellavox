@@ -40,6 +40,8 @@ final class AppServices {
     let assetStore: ModelAssetStore?
     var assets: (any ModelAssetProviding)? { assetStore }
     let settingsStore: any SettingsStoring
+    private let dictationSettings: OSAllocatedUnfairLock<AppSettings>
+    let retention: RetentionManager
     let historyStore: any HistoryStoring
     let meetingStore: any MeetingStoring
     let scheduler: InferenceScheduler
@@ -82,9 +84,12 @@ final class AppServices {
         }
         #endif
         let settingsStore = JSONSettingsStore(paths: paths)
+        let dictationSettings = OSAllocatedUnfairLock(initialState: AppSettings())
+        self.dictationSettings = dictationSettings
         let historyStore = JSONHistoryStore(paths: paths)
         let meetingStore = FileMeetingStore(paths: paths)
         self.settingsStore = settingsStore
+        self.retention = RetentionManager(paths: paths, history: historyStore, meetings: meetingStore)
         self.historyStore = historyStore
         self.meetingStore = meetingStore
 
@@ -144,7 +149,7 @@ final class AppServices {
             delivery: delivery,
             history: historyStore,
             targetProbe: { probe.currentTarget() },
-            settings: { await settingsStore.loadSettings() },
+            settings: { dictationSettings.withLock { $0 } },
             dictionary: { await settingsStore.loadDictionary() },
             clock: SystemHostClock(),
             modelAvailable: { assetsForStatus?.quickStatus(.asr) == .ready },
@@ -155,7 +160,7 @@ final class AppServices {
             // (re-checked per dictation, so a revoked grant falls back to copying). The setting
             // is checked first, so copy mode never even queries Accessibility here.
             autoPasteAllowed: { [permissions] in
-                guard await settingsStore.loadSettings().accessibilityEnhancedMode else { return false }
+                guard dictationSettings.withLock({ $0.accessibilityEnhancedMode }) else { return false }
                 return permissions.accessibility() == .granted
             }
         )
@@ -187,6 +192,10 @@ final class AppServices {
     /// True when the bundled manifest is a candidate (pre-approval) asset set.
     var modelsAreCandidate: Bool {
         manifest?.approvalStatus == ModelAssetStore.candidateStatus
+    }
+
+    func updateDictationSettings(_ settings: AppSettings) {
+        dictationSettings.withLock { $0 = settings }
     }
 
     /// Pushes settings to services that hold a settings snapshot.

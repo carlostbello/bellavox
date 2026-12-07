@@ -70,12 +70,34 @@ public struct HotkeyConfiguration: Sendable, Codable, Equatable {
     public enum Trigger: String, Sendable, Codable, CaseIterable {
         case rightOption, rightCommand, function, leftControlOption
     }
+    public enum ShortcutSide: String, Sendable, Codable, CaseIterable {
+        case left = "Left"
+        case either = "Either"
+        case right = "Right"
+    }
+
+    public enum ShortcutMode: String, Sendable, CaseIterable {
+        case hold = "Hold"
+        case tap = "Tap"
+        case holdOrTap = "Hold or tap"
+    }
+
     /// Dictations at least this long ask for a second Esc before discarding (when enabled).
     public static let longDictationSeconds: Double = 15
     /// How long the first Esc stays armed.
     public static let cancelConfirmWindowSeconds: Double = 3
 
     public var trigger: Trigger
+    public var shortcutSide = ShortcutSide.right
+    private var tapOnly = false
+    public var shortcutMode: ShortcutMode {
+        get { tapOnly ? .tap : tapTogglesHandsFree ? .holdOrTap : .hold }
+        set {
+            tapOnly = newValue == .tap
+            tapTogglesHandsFree = newValue == .holdOrTap
+        }
+    }
+
     public var holdThresholdSeconds: Double
     public var tapTogglesHandsFree: Bool
     public var holdSpaceToMute: Bool
@@ -96,7 +118,7 @@ public struct HotkeyConfiguration: Sendable, Codable, Equatable {
 
     private enum CodingKeys: String, CodingKey {
         case trigger, holdThresholdSeconds, tapTogglesHandsFree, holdSpaceToMute, escapeCancels
-        case confirmLongCancel, pasteLastPickerShortcut
+        case confirmLongCancel, pasteLastPickerShortcut, shortcutSide, tapOnly
     }
 
     /// Tolerant decoding: keys added after the first release take their defaults.
@@ -104,6 +126,8 @@ public struct HotkeyConfiguration: Sendable, Codable, Equatable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         let d = HotkeyConfiguration()
         trigger = (try? c.decodeIfPresent(Trigger.self, forKey: .trigger)) ?? d.trigger
+        shortcutSide = (try? c.decodeIfPresent(ShortcutSide.self, forKey: .shortcutSide)) ?? d.shortcutSide
+        tapOnly = (try? c.decodeIfPresent(Bool.self, forKey: .tapOnly)) ?? d.tapOnly
         holdThresholdSeconds = try c.decodeIfPresent(Double.self, forKey: .holdThresholdSeconds) ?? d.holdThresholdSeconds
         tapTogglesHandsFree = try c.decodeIfPresent(Bool.self, forKey: .tapTogglesHandsFree) ?? d.tapTogglesHandsFree
         holdSpaceToMute = try c.decodeIfPresent(Bool.self, forKey: .holdSpaceToMute) ?? d.holdSpaceToMute

@@ -143,6 +143,33 @@ import Testing
         #expect(d10.intents == [.stop(at: at(0.4))])
     }
 
+    @Test func shortcutSideSelectsLeftOrEitherModifier() {
+        var settings = HotkeyConfiguration()
+        settings.shortcutSide = .left
+        var left = HotkeyStateMachine(configuration: settings)
+        let leftPressed = HotkeyEvent(kind: .flagsChanged, keyCode: KeyCode.leftOption,
+                                      modifiers: [.option, .leftOption], time: at(0))
+        #expect(left.handle(rightOptionDown(0)) == .pass)
+        #expect(left.handle(leftPressed).intents == [.start(at: at(0))])
+
+        settings.shortcutSide = .either
+        var either = HotkeyStateMachine(configuration: settings)
+        #expect(either.handle(rightOptionDown(0)).intents == [.start(at: at(0))])
+        #expect(either.handle(rightOptionUp(0.3, extra: [.option, .leftOption])) == .pass)
+        let leftReleased = HotkeyEvent(kind: .flagsChanged, keyCode: KeyCode.leftOption,
+                                       modifiers: [], time: at(0.4))
+        #expect(either.handle(leftReleased).intents == [.stop(at: at(0.4))])
+    }
+
+    @Test func tapModeEntersHandsFreeEvenAfterLongPress() {
+        var settings = HotkeyConfiguration()
+        settings.shortcutMode = .tap
+        var tap = HotkeyStateMachine(configuration: settings)
+        #expect(tap.handle(rightOptionDown(0)).intents == [.start(at: at(0))])
+        #expect(tap.handle(rightOptionUp(1)).intents == [.continueHandsFree])
+        #expect(tap.handle(rightOptionDown(2)).intents == [.stop(at: at(2))])
+    }
+
     @Test func genericFlagWithoutDeviceBitsUsesKeyCode() {
         var m = machine()
         let down = HotkeyEvent(kind: .flagsChanged, keyCode: KeyCode.rightOption, modifiers: [.option], time: at(0))

@@ -2,6 +2,7 @@ import AppKit
 import LVCapture
 import LVCore
 import LVAppUI
+import LVStorage
 import Observation
 
 // Hex src/macos_rune/status_item.rs and status_item/vocabulary_menu.rs.
@@ -19,20 +20,18 @@ final class StatusItemController: NSObject, NSMenuDelegate {
     private var actions: [ObjectIdentifier: () -> Void] = [:]
     private var meeting: MeetingHeader?
     private var lastTranscript: MeetingID?
-    private var events: [MeetingCalendarContext] = []
+    private var events: [MeetingCalendarContext]?
+    private var lastAudio: URL?
     private var chapters: [MeetingChapter] = []
     private var timer: Timer?
     private var refresh: Task<Void, Never>?
     private var tracking = false
     private var icon: BrandMenuState?
-    private struct ModelMenuRows {
-        let status: NSMenuItem
-        let download: NSMenuItem
-        let retry: NSMenuItem
-        let cancel: NSMenuItem
-        let delete: NSMenuItem
-    }
-    private var modelRows: [ModelKind: ModelMenuRows] = [:]
+    private var modelItem: NSMenuItem?
+    private var noModels: NSMenuItem?
+    private var preparingModel: NSMenuItem?
+    private var cancelPreparation: NSMenuItem?
+    private var preparationError: NSMenuItem?
     private var shownTerms: [String]?
     private var shownChapters: (id: MeetingID, chapters: [MeetingChapter])?
 
@@ -44,11 +43,6 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         for (index, row) in StatusMenu.order.enumerated() {
             let item = row.isDivider ? NSMenuItem.separator() : NSMenuItem(title: "", action: #selector(select(_:)), keyEquivalent: "")
             if !row.isDivider { item.target = self }
-            switch row {
-            case .settings: item.keyEquivalent = ","
-            case .quit: item.keyEquivalent = "q"
-            default: break
-            }
             item.tag = index
             menu.addItem(item)
             items[row] = item
@@ -62,74 +56,90 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         updateRows()
         observeMenuSources()
         buildModelRows()
-        observeModels()
+        observeRows()
     }
 
     var isAvailable: Bool { statusItem.button != nil && statusItem.isVisible }
 
     private func updateIcon() {
-        let state = withObservationTracking {
-            model.menuBarBrandState
-        } onChange: { [weak self] in
-            Task { @MainActor in self?.updateIcon() }
-        }
+        let state: BrandMenuState = model.startingMeeting || model.isMeetingRecording || model.isMeetingStopping
+            ? .recording : .ready
         guard state != icon else { return }
         icon = state
         statusItem.button?.image = Brand.menuImages[state] ?? Brand.mark
-        statusItem.button?.setAccessibilityLabel("\(Brand.name), \(state.accessibilityStatus)")
-    }
-
-    private enum Warning {
-        case models, accessibility, shortcut, capture
-
-        var title: String {
-            switch self {
-            case .models: "Speech model needed"
-            case .accessibility: "Accessibility needed"
-            case .shortcut: "Dictation shortcut unavailable"
-            case .capture: "Meeting audio needs attention"
-            }
-        }
-    }
-
-    private var warning: Warning? {
-        if model.captureHealthWarning != nil { return .capture }
-        if model.asrStatus != .ready { return .models }
-        if model.settings.accessibilityEnhancedMode && model.accessibilityPermission != .granted { return .accessibility }
-        if (model.enhancedModeActive && !model.hotkeyActive) || model.copyShortcutStatus.hasWarning { return .shortcut }
-        return nil
+        statusItem.button?.setAccessibilityLabel(state == .recording ? "BellaVox is recording a meeting" : Brand.name)
     }
 
     private var meetingStatus: StatusMenu.Meeting {
         if model.isMeetingStopping { return .stopping }
         if model.startingMeeting { return .starting }
-        guard case .recording(let id, let sources, _) = model.meetingState else { return .idle }
+        guard case .recording(let id, let sources, _) = model.meetingState else {
+            return model.menuTranscribingMeeting == nil ? .idle : .transcribing
+        }
         let title = meeting?.id == id ? meeting?.title ?? "Meeting" : "Meeting"
         let elapsed = model.meetingStartedAt.map { Date().timeIntervalSince($0) } ?? 0
         return .recording(title: title, elapsed: ElapsedFormat.string(elapsed), muted: model.meetingMicMuted,
+                          silent: model.sourceHealth(.microphone) == .silent,
                           canMute: sources.contains(.microphone), hasSections: meeting?.id == id && !chapters.isEmpty)
     }
 
     private func updateRows() {
         var state = StatusMenu()
         let now = Date()
-        state.events = events.map { event in
+        state.events = events?.map { event in
             let format = Date.FormatStyle(date: .omitted, time: .shortened)
             let range = "\(event.start.formatted(format))–\(event.end.formatted(format))"
-            let prefix = event.start <= now ? "Now · " : Calendar.current.isDateInTomorrow(event.start) ? "Tomorrow " : ""
-            return "\(prefix)\(range)  \(StatusMenu.compactTitle(event.title))"
+            let day: String
+            if Calendar.current.isDateInToday(event.start) {
+                day = ""
+            } else if Calendar.current.isDateInTomorrow(event.start) {
+                day = "Tomorrow "
+            } else {
+                day = event.start.formatted(.dateTime.weekday(.abbreviated)) + " "
+            }
+            let prefix = event.start <= now ? "Now · " : day
+            return StatusMenu.Event("\(prefix)\(range)  \(event.title)", canJoin: event.joinURL.map(AppModel.isOpenableJoinURL) ?? false)
         }
-        state.warning = warning?.title
         state.meeting = meetingStatus
         state.dictation = model.isDictating ? .recording : model.dictationState.isBusy ? .processing : .idle
-        state.speechReady = model.asrStatus == .ready && !model.removingModels.contains(.asr)
-        state.modelDownloadPercent = modelDownloadPercent
-        state.hasResult = model.hasLastResult || !model.history.isEmpty
-        state.hasHistory = !model.history.isEmpty
-        state.hasMeetingTranscript = lastTranscript != nil
-        state.shortcuts = MenuShortcuts(settings: model.settings, enhanced: model.enhancedModeActive,
-                                        hotkeyActive: model.hotkeyActive, copyStatus: model.copyShortcutStatus)
-        for row in StatusMenu.order { apply(state[row], to: row) }
+        state.listenerRunning = model.asrStatus == .ready && model.microphonePermission == .granted
+            && !model.removingModels.contains(.asr) && !model.shortcutsPaused
+        state.pasteLastBound = model.settings.hotkey.pasteLastPickerShortcut
+        state.hasHistory = !recentDictations.isEmpty
+        state.audioCopyEnabled = model.settings.retainDictationAudio && model.settings.desktopLabs[.copyAudio]
+        state.hasAudio = lastAudio != nil
+        state.labs = model.settings.desktopLabs
+        state.paused = model.shortcutsPaused
+        for row in StatusMenu.order {
+            apply(state[row], to: row)
+            guard let item = items[row], !row.isDivider else { continue }
+            let key = state.keyEquivalent(for: row) ?? ""
+            if item.keyEquivalent != key {
+                item.keyEquivalent = key
+                item.keyEquivalentModifierMask = row == .pasteLast ? [.option, .shift] : [.command]
+            }
+        }
+        if statusItem.isVisible != state.iconShown {
+            statusItem.isVisible = state.iconShown
+            model.windows.statusItemAvailable = statusItem.isVisible
+            model.windows.applyActivationPolicy()
+        }
+        updateIcon()
+        updateTimerTitle()
+    }
+
+    private func updateTimerTitle() {
+        let title: String
+        if !model.settings.desktopLabs[.hideMeetingTimer], let started = model.meetingStartedAt,
+           model.isMeetingRecording || model.isMeetingStopping {
+            title = " \(ElapsedFormat.string(Date().timeIntervalSince(started)))"
+        } else {
+            title = ""
+        }
+        if statusItem.button?.title != title {
+            statusItem.button?.imagePosition = .imageLeading
+            statusItem.button?.title = title
+        }
     }
 
     private func apply(_ value: StatusMenu.Item, to row: StatusMenu.Row) {
@@ -149,11 +159,24 @@ final class StatusItemController: NSObject, NSMenuDelegate {
 
     func menuWillOpen(_ menu: NSMenu) {
         tracking = true
-        guard case .recording = meetingStatus else { return }
+    }
+
+    func menuDidClose(_ menu: NSMenu) {
+        tracking = false
+    }
+
+    private func updateTimer() {
+        guard model.isMeetingRecording || model.isMeetingStopping else {
+            timer?.invalidate()
+            timer = nil
+            return
+        }
+        guard timer == nil else { return }
         let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
-                guard let self, let item = self.items[.meetingStatus], !item.isHidden else { return }
-                if case .recording = self.meetingStatus {
+                guard let self else { return }
+                self.updateTimerTitle()
+                if self.tracking {
                     var state = StatusMenu()
                     state.meeting = self.meetingStatus
                     self.apply(state[.meetingStatus], to: .meetingStatus)
@@ -161,14 +184,7 @@ final class StatusItemController: NSObject, NSMenuDelegate {
             }
         }
         self.timer = timer
-        RunLoop.main.add(timer, forMode: .eventTracking)
         RunLoop.main.add(timer, forMode: .common)
-    }
-
-    func menuDidClose(_ menu: NSMenu) {
-        tracking = false
-        timer?.invalidate()
-        timer = nil
     }
 
     private func observeMenuSources() {
@@ -176,6 +192,10 @@ final class StatusItemController: NSObject, NSMenuDelegate {
             _ = model.activeMeetingID
             _ = model.meetingsRevision
             _ = model.calendarAccess
+            _ = model.settings.desktopLabs
+            _ = model.settings.retainDictationAudio
+            _ = model.settings.historyRetentionDays
+            _ = model.history
         } onChange: { [weak self] in
             Task { @MainActor in self?.observeMenuSources() }
         }
@@ -187,9 +207,11 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         let current = model.activeMeetingID
         refresh = Task { [weak self, model] in
             let now = Date()
-            async let calendar = model.calendarAccess == .granted
-                ? model.services.calendarMonitor.upcomingMeetings(now: now, horizon: 24 * 60 * 60)
+            let calendarEnabled = model.calendarAccess == .granted && model.settings.desktopLabs[.upcoming]
+            async let calendar = calendarEnabled
+                ? model.services.calendarMonitor.upcomingMeetings(now: now, horizon: 2 * 24 * 60 * 60)
                 : []
+            let audio = await Self.recentAudio(model)
             let headers = ((try? await model.services.meetingStore.list()) ?? []).sorted { $0.createdAt > $1.createdAt }
             let active = headers.first { $0.id == current }
             var latest: MeetingID?
@@ -204,9 +226,11 @@ final class StatusItemController: NSObject, NSMenuDelegate {
                     break
                 }
             }
-            let upcoming = await calendar.filter { $0.joinURL != nil && $0.end > now }.prefix(StatusMenu.calendarLimit)
+            let upcoming = await calendar.filter { $0.end > now }
+                .sorted { $0.start < $1.start }.prefix(StatusMenu.calendarLimit)
             guard !Task.isCancelled, let self else { return }
-            self.events = model.calendarAccess == .granted ? Array(upcoming) : []
+            self.events = calendarEnabled ? Array(upcoming) : nil
+            self.lastAudio = audio
             self.meeting = active
             self.chapters = active.map { model.intelligencePending.contains($0.id) ? [] : $0.chapters ?? [] } ?? []
             self.lastTranscript = latest
@@ -229,8 +253,8 @@ final class StatusItemController: NSObject, NSMenuDelegate {
 
     private func rebuildSubmenus() {
         clear(recent)
-        for entry in model.history.prefix(5) {
-            _ = add(StatusMenu.compactTitle(entry.finalText), to: recent) { [model] in
+        for entry in recentDictations {
+            _ = add(StatusMenu.recentTitle(entry.finalText), to: recent) { [model] in
                 Task { await model.copy(text: entry.finalText) }
             }
         }
@@ -239,7 +263,17 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         rebuildSections()
     }
 
+    private var recentDictations: [DictationEntry] {
+        let days = model.settings.historyRetentionDays
+        guard model.settings.desktopLabs[.recent], days != DictationRetention.off else { return [] }
+        let cutoff = RetentionManager.cutoff(days: days, now: Date()) ?? .distantPast
+        return Array(model.history.lazy.filter {
+            $0.createdAt >= cutoff && !$0.finalText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }.prefix(5))
+    }
+
     private func rebuildVocabulary() {
+        guard model.settings.desktopLabs[.vocabulary] else { return }
         let terms = model.dictionary.reversed().map(\.replacement)
             .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }.prefix(5)
         guard shownTerms != Array(terms) else { return }
@@ -248,66 +282,57 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         _ = add("Add Term…", to: vocabulary) { [model] in model.openVocabulary(addTerm: true) }
         if !terms.isEmpty { vocabulary.addItem(.separator()) }
         for term in terms {
-            _ = add(StatusMenu.compactTitle(term), to: vocabulary) { [model] in model.openVocabulary() }
+            let item = NSMenuItem(title: StatusMenu.recentTitle(term), action: nil, keyEquivalent: "")
+            item.isEnabled = false
+            vocabulary.addItem(item)
         }
-        vocabulary.addItem(.separator())
-        _ = add("Manage Vocabulary…", to: vocabulary) { [model] in model.openVocabulary() }
+        _ = add("Open Vocabulary…", to: vocabulary) { [model] in model.openVocabulary() }
     }
 
-    private var modelDownloadPercent: Int? {
-        guard let progress = model.modelPreparation.progress, progress.overallTotal > 0 else { return nil }
-        return progress.overallPercent
+    private static func recentAudio(_ model: AppModel) async -> URL? {
+        guard model.settings.desktopLabs[.copyAudio], model.settings.retainDictationAudio else { return nil }
+        let cutoff = RetentionManager.cutoff(days: model.settings.historyRetentionDays, now: Date()) ?? .distantPast
+        for entry in model.history where entry.createdAt >= cutoff {
+            if let url = await model.services.historyStore.recordingURL(for: entry.id) { return url }
+        }
+        return nil
     }
 
-    private func observeModels() {
+    private func observeRows() {
         withObservationTracking {
+            updateRows()
             updateModels()
-            var state = StatusMenu()
-            state.modelDownloadPercent = modelDownloadPercent
-            apply(state[.speechModel], to: .speechModel)
+            updateTimer()
         } onChange: { [weak self] in
-            Task { @MainActor in self?.observeModels() }
+            Task { @MainActor in self?.observeRows() }
         }
     }
 
     private func buildModelRows() {
-        for kind in ModelKind.allCases {
-            let status = NSMenuItem(title: AppModel.componentName(kind), action: nil, keyEquivalent: "")
-            status.isEnabled = false
-            models.addItem(status)
-            let download = add("Download", to: models) { [model] in model.downloadModels([kind]) }
-            let retry = add("Retry", to: models) { [model] in model.downloadModels([kind]) }
-            let cancel = add("Cancel", to: models) { [model] in model.modelPreparation.cancel() }
-            let delete = add("Delete…", to: models) { [model] in model.confirmDeleteModel(kind) }
-            for item in [download, retry, cancel, delete] { item.indentationLevel = 1 }
-            modelRows[kind] = ModelMenuRows(status: status, download: download, retry: retry, cancel: cancel, delete: delete)
-            models.addItem(.separator())
-        }
-        _ = add("Manage Models…", to: models) { [model] in model.openDesktop(.models) }
+        modelItem = add("Parakeet · English", to: models) {}
+        modelItem?.isEnabled = false
+        noModels = add("No downloaded models", to: models) {}
+        noModels?.isEnabled = false
+        models.addItem(.separator())
+        preparingModel = add("Preparing Parakeet…", to: models) {}
+        preparingModel?.isEnabled = false
+        cancelPreparation = add("Cancel Model Switch", to: models) { [model] in model.modelPreparation.cancel() }
+        preparationError = add("Model switch failed — open Settings…", to: models) { [model] in model.openSpeechModels() }
+        _ = add("Manage Models…", to: models) { [model] in model.openSpeechModels() }
     }
 
     private func updateModels() {
-        for (kind, rows) in modelRows {
-            let state = model.modelState(kind)
-            let title = "\(AppModel.componentName(kind)) · \(state.label)"
-            if rows.status.title != title { rows.status.title = title }
-            rows.download.isHidden = state != .missing
-            // Include the download's size in the menu before starting it.
-            let downloadTitle = "Download (\(model.modelSize(kind)))"
-            if rows.download.title != downloadTitle { rows.download.title = downloadTitle }
-            rows.download.isEnabled = model.canModifyModels
-            rows.retry.isEnabled = model.canModifyModels
-            if case .error(let message) = state {
-                rows.retry.isHidden = false
-                rows.status.toolTip = message
-            } else {
-                rows.retry.isHidden = true
-                rows.status.toolTip = nil
-            }
-            let active = model.modelPreparation.progress?.kind ?? model.modelPreparation.requested.first
-            rows.cancel.isHidden = kind != active || !model.modelPreparation.requested.contains(kind)
-            rows.delete.isHidden = !model.canDelete(kind)
-            rows.delete.isEnabled = model.canRemoveModel
+        let installed = model.asrStatus == .ready
+        modelItem?.isHidden = !installed
+        modelItem?.state = .on
+        noModels?.isHidden = installed
+        let preparing = model.modelPreparation.requested.contains(.asr)
+        preparingModel?.isHidden = !preparing
+        cancelPreparation?.isHidden = !preparing
+        if case .error = model.modelState(.asr) {
+            preparationError?.isHidden = false
+        } else {
+            preparationError?.isHidden = true
         }
     }
 
@@ -327,35 +352,75 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         }
     }
 
+    #if DEBUG
+    /// Draws the live menu items into an offscreen PNG so UIQA can run on a
+    /// locked machine without a WindowServer capture or Screen Recording grant.
+    func renderMenuForQA(to url: URL) {
+        menuNeedsUpdate(menu)
+        let rows = menu.items.filter { !$0.isHidden }
+        let font = NSFont.menuFont(ofSize: 0)
+        let width = max(220, rows.map { ($0.title as NSString).size(withAttributes: [.font: font]).width + 70 }.max() ?? 220)
+        let rowHeight: CGFloat = 23
+        let dividerHeight: CGFloat = 8
+        let height = 12 + rows.reduce(CGFloat(0)) { $0 + ($1.isSeparatorItem ? dividerHeight : rowHeight) }
+        let size = NSSize(width: width, height: height)
+        let image = NSImage(size: size, flipped: true) { bounds in
+            NSColor.windowBackgroundColor.setFill()
+            NSBezierPath(roundedRect: bounds, xRadius: 8, yRadius: 8).fill()
+            var y: CGFloat = 6
+            for item in rows {
+                if item.isSeparatorItem {
+                    NSColor.separatorColor.setFill()
+                    NSRect(x: 12, y: y + 3, width: width - 24, height: 1).fill()
+                    y += dividerHeight
+                    continue
+                }
+                let attributes: [NSAttributedString.Key: Any] = [
+                    .font: font,
+                    .foregroundColor: item.isEnabled ? NSColor.labelColor : NSColor.disabledControlTextColor,
+                ]
+                (item.title as NSString).draw(at: NSPoint(x: 12, y: y + 3), withAttributes: attributes)
+                let hint: String
+                if item.submenu != nil {
+                    hint = "›"
+                } else if !item.keyEquivalent.isEmpty {
+                    let flags = item.keyEquivalentModifierMask
+                    let modifiers = [(NSEvent.ModifierFlags.control, "⌃"), (.option, "⌥"), (.shift, "⇧"), (.command, "⌘")]
+                    hint = modifiers.filter { flags.contains($0.0) }.map(\.1).joined() + item.keyEquivalent.uppercased()
+                } else {
+                    hint = ""
+                }
+                let hintWidth = (hint as NSString).size(withAttributes: attributes).width
+                (hint as NSString).draw(at: NSPoint(x: width - 12 - hintWidth, y: y + 3), withAttributes: attributes)
+                y += rowHeight
+            }
+            return true
+        }
+        guard let tiff = image.tiffRepresentation, let bitmap = NSBitmapImageRep(data: tiff) else { return }
+        try? bitmap.representation(using: .png, properties: [:])?.write(to: url)
+    }
+    #endif
+
     @objc private func selectDynamic(_ sender: NSMenuItem) { actions[ObjectIdentifier(sender)]?() }
 
     @objc private func select(_ sender: NSMenuItem) {
         switch StatusMenu.order[sender.tag] {
         case .event(let index):
-            guard events.indices.contains(index), let url = events[index].joinURL else { return }
-            NSWorkspace.shared.open(url)
-        case .warning:
-            switch warning {
-            case .models: model.openDesktop(.models)
-            case .accessibility, .shortcut:
-                model.openSettings()
-                model.windows.navigation.settingsAnchor = warning == .accessibility ? "Accessibility" : "Copy-mode shortcut"
-            case .capture: model.openMeetings(selecting: model.activeMeetingID)
-            case nil: break
-            }
-        case .meetingStatus: model.openMeetings(selecting: model.activeMeetingID)
+            guard let events, events.indices.contains(index) else { return }
+            model.joinCalendarMeeting(events[index])
+        case .meetingStatus: model.openMeetings(selecting: model.activeMeetingID ?? model.menuTranscribingMeeting)
         case .stopMeeting: Task { await model.stopMeeting(finalizeAfter: true) }
         case .muteMeeting: Task { await model.toggleMeetingMute() }
         case .recordMeeting: Task { _ = await model.startMeeting() }
         case .dictate: Task { await model.toggleDictation() }
-        case .cancelDictation: Task { await model.cancelDictation() }
+        case .pause: model.toggleShortcutsPaused()
         case .pasteLast: Task { await model.pasteLast() }
-        case .copyLast: Task { await model.copyLast() }
-        case .browseHistory: DispatchQueue.main.async { [model] in model.openPasteLastPicker() }
+        case .copyAudio:
+            guard let lastAudio, FileManager.default.fileExists(atPath: lastAudio.path) else { return }
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.writeObjects([lastAudio as NSURL])
         case .copyMeeting:
             if let id = lastTranscript { Task { _ = await model.copyMeetingTranscript(id) } }
-        case .history: model.openHistory()
-        case .meetings: model.openMeetings()
         case .settings: model.openSettings()
         case .quit: NSApp.terminate(nil)
         default: break

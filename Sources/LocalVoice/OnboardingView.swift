@@ -347,6 +347,19 @@ struct ModelDownloadMeter: View {
 }
 
 // Hex src/rune_ui/picker/list.rs.
+struct SpeechModelsSheet: View {
+    let model: AppModel
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        VStack(spacing: 0) {
+            PaneHeader("Speech model for English") { Button("Close") { dismiss() }.keyboardShortcut(.cancelAction) }
+            ScrollView { SpeechModelSettings(model: model).padding(16) }
+        }
+        .frame(width: 640, height: 420)
+    }
+}
+
 struct SpeechModelSettings: View {
     let model: AppModel
 
@@ -362,6 +375,7 @@ struct SpeechModelSettings: View {
                     .disabled(model.modelPreparation.isBusy || !model.canModifyModels || model.modelVerification.values.contains(.verifying))
             }
             .padding(.vertical, 10)
+            .padding(.horizontal, 16)
             if let message = model.importMessage {
                 Text(message).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
             }
