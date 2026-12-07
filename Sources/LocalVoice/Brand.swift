@@ -12,9 +12,9 @@ enum BrandMenuState: String, CaseIterable {
     var accessibilityStatus: String {
         switch self {
         case .ready: "Ready"
-        case .recording: "Recording dictation"
+        case .recording: "Recording"
         case .muted: "Microphone muted"
-        case .processing: "Processing dictation"
+        case .processing: "Processing"
         case .attention: "Attention needed"
         }
     }

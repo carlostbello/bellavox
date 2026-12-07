@@ -37,10 +37,10 @@ cd bellavox
 Scripts/make-app.sh release --adhoc
 ```
 
-This builds `build/BellaVox.app` and gives it an ad-hoc signature for use on this Mac. Each ad-hoc build gets a new signature, so macOS may ask for permissions again after you rebuild. To keep permissions across rebuilds, pass the name of a code-signing identity in your keychain instead of `--adhoc`:
+This builds `build/BellaVox.app` with an ad-hoc signature. macOS ties Accessibility grants to the signed app, so remove the stale BellaVox entry and grant access again after an ad-hoc rebuild. To keep the grant across rebuilds, sign with the same code-signing identity in your keychain each time. A trusted self-signed code-signing certificate works for local builds.
 
 ```sh
-Scripts/make-app.sh release "Your Signing Identity"
+LV_SIGNING_IDENTITY="Your Signing Identity" Scripts/make-app.sh release
 ```
 
 ### 3. Install in ~/Applications
@@ -78,15 +78,11 @@ BellaVox lives in the menu bar and does not show a Dock icon. Look for the wavef
 
 ### 6. Complete first-run setup
 
-The setup assistant opens on first launch. You can reopen it later from **Settings › Setup assistant**.
+The setup assistant opens on first launch. You can reopen it from **Settings › General › Setup Assistant**.
 
-1. **Permissions**
-   - **Microphone** is required for dictation and meetings.
-   - **System Audio Recording** is optional. It lets meetings transcribe the other participants. Without it, meetings record your microphone only.
-   - **Calendar** is optional. It names meetings and recognizes call links.
-   - **Accessibility** is not needed. It applies only to [Enhanced Mode](#enhanced-mode-optional).
-2. **Speech Models**: choose **Import Models Folder…** (see [step 4](#4-add-the-speech-models)), or press **Refresh** if the models are already provisioned.
-3. **Defaults**: choose text cleanup (filler words, spoken formatting, optional Apple Intelligence) and meeting privacy options.
+1. In **Setup**, allow the microphone and import the Parakeet files if needed. Click **Allow Accessibility…** for automatic paste and push-to-talk, or choose **Continue in Copy Mode**.
+2. In **Try It**, dictate the sample line. Select **Open BellaVox** to finish.
+3. In the **Meetings** pane, open Meeting Settings to grant optional Calendar access or test System Audio Recording.
 
 ### 7. Dictate
 
@@ -95,7 +91,7 @@ The setup assistant opens on first launch. You can reopen it later from **Settin
 3. Press **`⌃⌥D`** again. BellaVox transcribes your speech and copies the text.
 4. Press **`⌘V`** to paste.
 
-You can also use **Start Dictation** and **Stop Dictation** in the menu bar. Use **Copy Last** or **Copy from History…** to get earlier results back.
+You can also use **Start Dictation** and **Stop Dictation** in the menu bar. Use **Copy Recent Dictation** or **Copy from History…** to get earlier results back.
 
 ## Dictation shortcut (copy mode)
 
@@ -107,12 +103,12 @@ Copy mode is the default. It needs no Accessibility, Input Monitoring or adminis
 
 ## Enhanced Mode (optional)
 
-Enhanced Mode adds a push-to-talk hotkey and automatic paste. To turn it on, choose **Settings › Enhanced mode** and allow BellaVox under **System Settings › Privacy & Security › Accessibility**. That permission may need an administrator.
+Enhanced Mode adds a push-to-talk hotkey and automatic paste. In Setup or **Settings › General**, click **Allow Accessibility…** and enable BellaVox in **System Settings › Privacy & Security › Accessibility**. BellaVox enables Enhanced Mode automatically when macOS grants access. Copy mode remains available whenever Accessibility is unavailable.
 
 - **Hotkey:** Right Option by default. Hold it for 250 ms or more to talk. A quick tap starts hands-free dictation. `Esc` cancels.
-- **Automatic paste:** BellaVox checks focus, secure input and clipboard ownership, then sends `⌘V`. It never sends `Return`. **Paste Last** and `⌥⇧V` (Paste from History) become available.
+- **Automatic paste:** BellaVox checks focus, secure input and clipboard ownership, then sends `⌘V`. It never sends `Return`. Tap `⌥⇧V` to paste the latest result. Hold it to browse recent dictations, then press it again to move the selection.
 - **Mute while hands-free:** hold `Space` to drop audio before it reaches speech recognition or saved audio.
-- While Enhanced Mode is active, the `⌃⌥D` copy-mode shortcut pauses so the two shortcuts do not both fire. It comes back on its own if you turn off Enhanced Mode or revoke Accessibility.
+- While Enhanced Mode is active, the copy-mode shortcut pauses. It resumes if you revoke Accessibility.
 
 ## Features
 
@@ -125,7 +121,7 @@ Enhanced Mode adds a push-to-talk hotkey and automatic paste. To turn it on, cho
 - **Live meeting transcript & AI agent access** — With **Live rolling transcription** on (Settings, default on), BellaVox transcribes on this Mac while you record. The Meetings window, **Copy Transcript** and AI agents can read a provisional draft before you press Stop, and the final speaker-labelled transcript replaces it after Stop. **Copy Agent Prompt** gives an assistant a short pointer to the meeting. It reads the text through the bundled read-only MCP server or `lvtool meetings`, catches up on new speech with a cursor, and gets a full replay whenever the transcript changes underneath it (draft revised, finalized, or edited by you). See [Search meetings and history](#search-meetings-and-history-or-expose-them-to-an-mcp-client).
 - **Reliable finalize, recovery and retention** — If the speech model gets stuck on one chunk, finalize retries it in smaller pieces instead of failing the whole meeting. If it still fails, the message names the step, track and time. Meetings interrupted by a crash or power loss are finished on the next launch. Optional automatic Markdown export writes one file per meeting to a folder you choose. A separate audio retention period can drop old recordings while keeping their transcripts and edits.
 - **Paste Last picker** — Open recent dictations from the menu bar and copy with `⌘C`. Enhanced mode adds the global `⌥⇧V` shortcut and guarded paste.
-- **Meeting capsule & live timer** — Floating pill with recording dot, live `MM:SS` and level bars that expands to Mute Mic / Stop / Open. BellaVox offers to record after about 2 s of mic use by a known call app or 20 s by a browser such as Chrome. It identifies the browser without reading its tabs or asking for Accessibility or Automation. A single ongoing calendar event with a recognized call link can be shown as a hint if Calendar access is already granted. Use **Start Meeting** from the menu bar if no offer appears. After stopping, the "Call ended" / "Meeting saved" card offers Copy Transcript / Copy Agent Prompt when ready. The elapsed time also shows beside the menu bar icon.
+- **Meeting capsule & live timer** — Floating pill with recording dot, live `MM:SS` and level bars that expands to Mute Mic / Stop / Open. BellaVox offers to record after about 2 s of mic use by a known call app or 20 s by a browser such as Chrome. It identifies the browser without reading its tabs or asking for Accessibility or Automation. A single ongoing calendar event with a recognized call link can be shown as a hint if Calendar access is already granted. Use **Record Meeting** from the menu bar if no offer appears. After stopping, the "Call ended" / "Meeting saved" card offers Copy Transcript / Copy Agent Prompt when ready. The menu shows the current recording and its elapsed time.
 - **Screen sharing & Demo Mode** — BellaVox asks macOS to exclude floating overlays by default, but some sharing apps ignore that request. Enable **Demo Mode** from the BellaVox menu bar or Settings to allow overlays in a display share. It resets when you quit. You can share the regular Meetings or Settings window either way.
 - **Dictation history & styles** — History window with stemmed, typo-tolerant BM25 search and a stats strip (dictations, words, average WPM, streak, top app), raw-vs-final inspector and multi-select delete; Polished / Casual / Notes / Verbatim styles, filler-word removal, spoken "new line" / "new paragraph", "Spell as" / "Misheard as" vocabulary, and a second-`Esc` confirmation before discarding long dictations. Meeting segments can be deleted (restorable edits overlay) and exported as an AI agent prompt. Audio/video files can be imported as meetings (Meetings › Import Audio/Video…), and finalized meetings get an on-device title and summary when Apple Intelligence is enabled.
 - **Zero-dependency, offline-first design** — No SwiftPM dependencies, no embedded downloader, no telemetry, and no local HTTP server. Model assets are verified file-by-file (byte size + SHA-256) against [`Support/ModelManifest.json`](Support/ModelManifest.json) before loading.

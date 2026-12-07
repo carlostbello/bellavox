@@ -136,11 +136,9 @@ enum UIQA {
             }
             await checkNoAccessibilityMode()
 
-            await checkWindow("meetings", open: { self.model.openMeetings() })
-            await checkWindow("history", open: { self.model.openHistory() })
-            await checkWindow("settings", open: { self.model.openSettings() })
-            await checkWindow(AppModel.onboardingWindowID, open: { self.model.openOnboarding() })
-            for id in ["meetings", "history", "settings", AppModel.onboardingWindowID] { model.windows.close(id: id) }
+            await checkDesktop()
+            await checkOnboarding()
+            model.windows.close(id: WindowManager.mainID)
             await pump()
             await checkOverlays()
             await checkHUDMotion()
@@ -161,7 +159,7 @@ enum UIQA {
             model.openOnboarding()
             await pump()
             let setup = model.windows.window(id: setupID)
-            let settings = model.windows.window(id: "settings")
+            let settings = model.windows.window(id: WindowManager.mainID)
             let openedInFront = NSApp.orderedWindows.first { $0 === setup || $0 === settings } === setup
             settings?.makeKeyAndOrderFront(nil)
             model.openOnboarding()
@@ -198,10 +196,71 @@ enum UIQA {
             model.capsule?.hide()
             model.hud?.update(.idle)
             model.windows.close(id: setupID)
-            model.windows.close(id: "settings")
+            model.windows.close(id: WindowManager.mainID)
         }
 
-        func checkWindow(_ id: String, open: () -> Void) async {
+        func checkDesktop() async {
+            await checkWindow(WindowManager.mainID, name: "desktop-meetings", open: { self.model.openMeetings() })
+            guard let window = model.windows.window(id: WindowManager.mainID) else { return }
+            window.setContentSize(NSSize(width: 1160, height: 720))
+            window.center()
+            for pane in DesktopPane.allCases where pane != .meetings {
+                model.openDesktop(pane)
+                await pump(0.35)
+                snapshot(window, "desktop-\(pane.rawValue.lowercased().replacingOccurrences(of: " ", with: "-"))")
+            }
+
+            for (sheet, name) in [(DesktopSheet.vocabulary, "vocabulary"), (.appRules, "app-rules"), (.meetingSettings, "meeting-settings"), (.search, "settings-search")] {
+                model.windows.navigation.sheet = sheet
+                await pump(0.35)
+                if let modal = window.attachedSheet { snapshot(modal, "desktop-\(name)") }
+                model.windows.navigation.sheet = nil
+                await pump(0.35)
+            }
+
+            model.windows.close(id: WindowManager.mainID)
+            await pump(0.2)
+            let closed = !window.isVisible
+            model.reopenDesktop()
+            await pump(0.3)
+            report.append([
+                "check": "desktop-reopen",
+                "closed": closed,
+                "sameWindow": model.windows.window(id: WindowManager.mainID) === window,
+                "visibleAfterReopen": window.isVisible,
+                "preservedPane": model.windows.navigation.pane.rawValue,
+                "titleHidden": window.titleVisibility == .hidden,
+            ])
+        }
+
+        func checkOnboarding() async {
+            model.openOnboarding()
+            guard let window = model.windows.window(id: AppModel.onboardingWindowID) else { return }
+            for step in OnboardingStep.allCases {
+                model.onboarding.step = step
+                await pump(0.35)
+                snapshot(window, "onboarding-\(step.title.lowercased().replacingOccurrences(of: " ", with: "-"))")
+            }
+            model.onboarding.step = .setup
+            await pump(0.25)
+            // Drive a successful check without racing the real permission poll.
+            model.onboarding.setupReadyForQA = true
+            await pump(0.4)
+            let waited = model.onboarding.step == .setup
+            await pump(0.45)
+            let advancedToPractice = model.onboarding.step == .practice
+            model.onboarding.practiceResult = true
+            await pump(0.82)
+            report.append([
+                "check": "onboarding-advance",
+                "heldSetupFor700ms": waited && advancedToPractice,
+                "advancedAfterPractice": model.onboarding.step == .done,
+            ])
+            model.windows.close(id: AppModel.onboardingWindowID)
+            model.onboarding.setupReadyForQA = nil
+        }
+
+        func checkWindow(_ id: String, name: String, open: () -> Void) async {
             open()
             await pump(1.2)
             guard let window = model.windows.window(id: id) else {
@@ -219,7 +278,7 @@ enum UIQA {
             ]
             let minimum = model.windows.minimumSize(id: id) ?? window.contentMinSize
             entry["default"] = frameDict(window)
-            snapshot(window, "\(id)-1-default")
+            snapshot(window, "\(name)-1-default")
 
             // What a user drag toward 200x150 would be clamped to (the delegate's resize hook).
             let clamped = window.delegate?.windowWillResize?(window, to: window.frameRect(forContentRect: NSRect(x: 0, y: 0, width: 200, height: 150)).size) ?? .zero
@@ -228,18 +287,18 @@ enum UIQA {
             window.layoutIfNeeded()
             await pump()
             entry["min"] = frameDict(window)
-            snapshot(window, "\(id)-2-min")
+            snapshot(window, "\(name)-2-min")
             scrollAll(window, toBottom: true)
             await pump()
-            snapshot(window, "\(id)-3-min-scrolled")
+            snapshot(window, "\(name)-3-min-scrolled")
 
             // Narrow-but-tall and wide-but-short variants.
             window.setContentSize(NSSize(width: minimum.width, height: 760))
             await pump()
-            snapshot(window, "\(id)-4-narrow-tall")
+            snapshot(window, "\(name)-4-narrow-tall")
             window.setContentSize(NSSize(width: 1200, height: minimum.height))
             await pump()
-            snapshot(window, "\(id)-5-wide-short")
+            snapshot(window, "\(name)-5-wide-short")
 
             if let screen = window.screen ?? NSScreen.main {
                 let visible = screen.visibleFrame
@@ -249,10 +308,10 @@ enum UIQA {
             scrollAll(window, toBottom: false)
             await pump()
             entry["large"] = frameDict(window)
-            snapshot(window, "\(id)-6-large")
+            snapshot(window, "\(name)-6-large")
             scrollAll(window, toBottom: true)
             await pump()
-            snapshot(window, "\(id)-7-large-scrolled")
+            snapshot(window, "\(name)-7-large-scrolled")
 
             // Move: the title bar drag is AppKit's; check the window accepts a new origin.
             let before = window.frame.origin
@@ -276,8 +335,10 @@ enum UIQA {
         /// build (normally not trusted): the default mode must not prompt, poll or start the
         /// hotkey, and dictation results must reach the real clipboard through the copy path.
         func checkNoAccessibilityMode() async {
+            let actualTrust = model.services.permissions.accessibility()
             await model.refreshPermissions()
             var entry: [String: Any] = [
+                "processAccessibilityTrusted": actualTrust == .granted,
                 "check": "no-accessibility-mode",
                 "accessibilityTrusted": model.accessibilityPermission == .granted,
                 "enhancedModeSetting": model.settings.accessibilityEnhancedMode,
@@ -303,11 +364,12 @@ enum UIQA {
             if let hud = model.hud { snapshot(hud.panelForQA, "overlay-hud-copied") }
             entry["hudIgnoresMouseWhenCopied"] = model.hud?.panelForQA.ignoresMouseEvents ?? false
             await model.dismissHUD()
-            // Paste Last in copy mode must copy, never paste.
-            await model.pasteLast()
-            await pump(0.3)
-            entry["pasteLastStateInCopyMode"] = "\(model.dictationState)"
-            await model.dismissHUD()
+            if !model.enhancedModeActive {
+                await model.pasteLast()
+                await pump(0.3)
+                entry["pasteLastStateInCopyMode"] = "\(model.dictationState)"
+                await model.dismissHUD()
+            }
             await model.cancelDictation()      // idle: must be a harmless no-op
             entry["stateAfterIdleCancel"] = "\(model.dictationState)"
             if let previous {
@@ -321,8 +383,8 @@ enum UIQA {
             model.hud?.update(.idle)
 
             // Setup assistant on its Permissions step, then Settings: no prompt may fire.
-            OnboardingView.initialStep = .permissions
             model.openOnboarding()
+            model.onboarding.step = .setup
             await pump(1.2)
             if let window = model.windows.window(id: AppModel.onboardingWindowID) {
                 snapshot(window, "onboarding-permissions-copy-mode")
@@ -331,10 +393,9 @@ enum UIQA {
                 snapshot(window, "onboarding-permissions-copy-mode-scrolled")
             }
             model.windows.close(id: AppModel.onboardingWindowID)
-            OnboardingView.initialStep = .welcome
             model.openSettings()
             await pump(1.2)
-            if let window = model.windows.window(id: "settings") {
+            if let window = model.windows.window(id: WindowManager.mainID) {
                 snapshot(window, "settings-copy-mode")
 
                 // Exercise shortcut recorder validation, rebind, conflict/unavailable and disable
@@ -355,7 +416,7 @@ enum UIQA {
 
                 model.settings.copyShortcut.isEnabled = false
                 model.persistSettings()
-                await pump(0.3)
+                await pump(0.45)
                 entry["disabledShortcutStatus"] = "\(model.copyShortcutStatus)"
                 snapshot(window, "settings-copy-mode-disabled")
 
@@ -364,7 +425,7 @@ enum UIQA {
                 entry["restoredDefaultShortcut"] = model.settings.copyShortcut.displayString
                 entry["restoredDefaultActive"] = model.copyShortcutActive
             }
-            model.windows.close(id: "settings")
+            model.windows.close(id: WindowManager.mainID)
             await pump()
             entry["accessibilityPromptsAfterSetupAndSettings"] = model.accessibilityPromptCount
             entry["hotkeyActiveAfter"] = model.hotkeyActive
@@ -386,7 +447,14 @@ enum UIQA {
 
             model.openPasteLastPicker()
             await pump(1.2)
-            await overlay("paste-last-picker", window: model.pasteLastPicker?.panelForQA)
+            let picker = model.pasteLastPicker?.panelForQA
+            await overlay("paste-last-picker", window: picker)
+            if let picker {
+                let screen = NSScreen.screens.first { $0.frame.contains(NSEvent.mouseLocation) } ?? NSScreen.main
+                if let visible = screen?.visibleFrame {
+                    report.append(["check": "picker-center", "centeredOnPointerDisplay": abs(visible.midX - picker.frame.midX) < 1 && abs(visible.midY - picker.frame.midY) < 1])
+                }
+            }
             model.pasteLastPicker?.close()
 
             model.hud?.update(.held(.focusChanged))

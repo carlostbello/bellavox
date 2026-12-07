@@ -1,6 +1,7 @@
 import os
 import AppKit
 import Foundation
+import LVAppUI
 import LVCapture
 import LVCleanup
 import LVCore
@@ -211,8 +212,12 @@ final class AppModel {
     @ObservationIgnored private var permissionPoll: Task<Void, Never>?
     @ObservationIgnored private var meetingClock: Timer?
     @ObservationIgnored private var meetingHealthTask: Task<Void, Never>?
-    @ObservationIgnored private var dictionarySave: Task<Void, Never>?
+    @ObservationIgnored private var awaitingAccessibility = false
+    @ObservationIgnored private lazy var settingsSave = makeSettingsDebouncer()
+    @ObservationIgnored private lazy var dictionarySave = makeDictionaryDebouncer()
+    @ObservationIgnored private var lastSubmittedSettings = AppSettings()
     @ObservationIgnored private var settingsLoaded = false
+    @ObservationIgnored private var reopenAfterLoad = false
 
     init(services: AppServices) {
         self.services = services
@@ -225,6 +230,7 @@ final class AppModel {
             onEnhancedStopped: { [weak self] in
                 self?.intentTask?.cancel()
                 self?.intentTask = nil
+                self?.pasteLastPicker?.resetShortcut()
             }
         )
         services.copyHotkeys.setTriggerHandler { [weak self] in
@@ -274,10 +280,8 @@ final class AppModel {
             await runRetention()
             if !settings.onboardingCompleted {
                 openOnboarding()
-            } else if settings.accessibilityEnhancedMode && !hotkeyActive {
-                // Enhanced mode only: Accessibility may be granted later in System Settings; pick
-                // it up without a relaunch. Copy mode never polls or prompts for it.
-                startPermissionPolling()
+            } else if reopenAfterLoad {
+                openDesktop()
             }
             prewarmIfReady()
             // After the first model status check: finish meetings a crash or power loss
@@ -360,12 +364,6 @@ final class AppModel {
     }
 
     // MARK: - Status
-
-    /// Live `MM:SS` shown beside the menu bar icon while a meeting records.
-    var menuBarElapsedText: String? {
-        guard meetingStartedAt != nil, meetingState != .idle else { return nil }
-        return ElapsedFormat.string(meetingElapsed)
-    }
 
     var menuBarBrandState: BrandMenuState {
         if meetingState.isRecording { return meetingMicMuted ? .muted : .recording }
@@ -453,9 +451,26 @@ final class AppModel {
         }
     }
 
+    private func readAccessibilityTrust() -> PermissionState {
+        #if DEBUG
+        let environment = ProcessInfo.processInfo.environment
+        if environment["LV_UI_QA"] != nil, environment["LV_DATA_DIR"] != nil,
+           environment["LV_UI_QA_AX_DENIED"] == "1" { return .denied }
+        #endif
+        return services.permissions.accessibility()
+    }
+
     func refreshPermissions() async {
         microphonePermission = await services.permissions.microphone()
-        accessibilityPermission = services.permissions.accessibility()
+        accessibilityPermission = readAccessibilityTrust()
+        if accessibilityPermission == .granted, settingsLoaded {
+            awaitingAccessibility = false
+            if !settings.accessibilityEnhancedMode {
+                settings.accessibilityEnhancedMode = true
+                persistSettings()
+                await settingsSave.flush()
+            }
+        }
         calendarAccess = services.calendarMonitor.access()
         reconcileInputShortcuts()
         updateCalendarReminderMonitoring()
@@ -514,9 +529,8 @@ final class AppModel {
         await services.coordinator.toggleManual()
     }
 
-    func pasteLast() async {
-        // Let the menu close so focus is back on the user's app before the safety gates run.
-        try? await Task.sleep(for: .milliseconds(200))
+    func pasteLast(fromMenu: Bool = true) async {
+        if fromMenu { try? await Task.sleep(for: .milliseconds(200)) }
         await services.coordinator.pasteLast()
     }
 
@@ -552,8 +566,8 @@ final class AppModel {
                 switch intent {
                 case .cancelArmed:
                     await self?.hud?.showHint("Press Esc again to discard")
-                case .openPasteLastPicker:
-                    await self?.openPasteLastPicker()
+                case .pasteLastShortcut(let event):
+                    await self?.pasteLastPicker?.handleShortcut(event)
                 default:
                     break
                 }
@@ -566,12 +580,14 @@ final class AppModel {
         microphonePermission = await services.permissions.requestMicrophone()
     }
 
-    /// Explicit user action only (Settings / Setup "Enhanced mode"); never called automatically.
+    // Hex src/rune_ui/settings/grants.rs. Request only from the Allow Accessibility button.
     func promptAccessibility() {
         #if DEBUG
         accessibilityPromptCount += 1
         #endif
+        awaitingAccessibility = true
         services.permissions.promptAccessibility()
+        if services.permissions.accessibility() != .granted { openSystemSettings(.accessibility) }
         startPermissionPolling()
     }
 
@@ -585,7 +601,7 @@ final class AppModel {
     func reconcileInputShortcuts(forceRetryCopyShortcut: Bool = false) {
         guard settingsLoaded, let inputController else { return }
         if settings.accessibilityEnhancedMode {
-            accessibilityPermission = services.permissions.accessibility()
+            accessibilityPermission = readAccessibilityTrust()
         }
         inputController.reconcile(
             settings: settings,
@@ -670,7 +686,7 @@ final class AppModel {
 
     private func installCopyShortcutCaptureMonitor() {
         removeCopyShortcutCaptureMonitor()
-        guard let window = windows.window(id: "settings") else { return }
+        guard let window = windows.window(id: WindowManager.mainID) else { return }
         let targetWindowNumber = window.windowNumber
         shortcutCaptureMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             let windowNumber = event.windowNumber
@@ -743,8 +759,7 @@ final class AppModel {
                 guard let self else { return }
                 await self.refreshPermissions()
                 let setupOpen = self.windows.isOpen(id: Self.onboardingWindowID)
-                // Copy mode never waits for Accessibility: stop once nothing else is pending.
-                let accessibilitySettled = self.accessibilityPermission == .granted || !self.settings.accessibilityEnhancedMode
+                let accessibilitySettled = self.accessibilityPermission == .granted || !self.awaitingAccessibility
                 if accessibilitySettled && (self.microphonePermission == .granted || !setupOpen) { break }
                 try? await Task.sleep(for: .seconds(setupOpen ? 2 : 5))
             }
@@ -875,6 +890,7 @@ final class AppModel {
 
     func loadSettings() async {
         settings = await services.settingsStore.loadSettings()
+        lastSubmittedSettings = settings
         dictionary = await services.settingsStore.loadDictionary()
         settingsLoaded = true
         applyOverlayPrivacy()
@@ -886,40 +902,48 @@ final class AppModel {
         await reloadHistory()
     }
 
-    func persistSettings() {
-        guard settingsLoaded else { return }
-        applyOverlayPrivacy()
-        updateCallMonitoring()
-        updateCalendarReminderMonitoring()
-        reconcileInputShortcuts()
-        let snapshot = settings
-        let store = services.settingsStore
-        Task {
-            await self.services.applySettings(snapshot)
-            do {
-                try await store.saveSettings(snapshot)
-            } catch {
-                LVLog.storage.error("settings save failed")
-            }
+    private func makeSettingsDebouncer() -> SettingsDebounce<AppSettings> {
+        SettingsDebounce { [weak self] snapshot in
+            guard let self else { return }
+            do { try await self.services.settingsStore.saveSettings(snapshot) }
+            catch { LVLog.storage.error("settings save failed") }
             await self.refreshCleanupAvailability()
         }
     }
 
-    /// Debounced so typing in the dictionary editor does not write on every keystroke.
+    private func makeDictionaryDebouncer() -> SettingsDebounce<[DictionaryEntry]> {
+        SettingsDebounce(delay: .milliseconds(600)) { [store = services.settingsStore] entries in
+            do { try await store.saveDictionary(entries) }
+            catch { LVLog.storage.error("dictionary save failed") }
+        }
+    }
+
+    func persistSettings() {
+        guard settingsLoaded, settings != lastSubmittedSettings else { return }
+        lastSubmittedSettings = settings
+        applyOverlayPrivacy()
+        updateCallMonitoring()
+        updateCalendarReminderMonitoring()
+        reconcileInputShortcuts()
+        settingsSave.submit(settings)
+        // Push overlay and hotkey configuration immediately; only disk writes are debounced.
+        let snapshot = settings
+        Task {
+            guard snapshot == self.settings else { return }
+            await self.services.applySettings(snapshot)
+        }
+    }
+
     func persistDictionary() {
         guard settingsLoaded else { return }
-        dictionarySave?.cancel()
-        let store = services.settingsStore
-        dictionarySave = Task { [weak self] in
-            try? await Task.sleep(for: .milliseconds(600))
-            guard !Task.isCancelled, let self else { return }
-            let entries = self.dictionary
-            do {
-                try await store.saveDictionary(entries)
-            } catch {
-                LVLog.storage.error("dictionary save failed")
-            }
-        }
+        dictionarySave.submit(dictionary)
+    }
+
+    var hasPendingSettingsWrites: Bool { settingsSave.hasPendingWork || dictionarySave.hasPendingWork }
+
+    func flushSettingsWrites() async {
+        await settingsSave.flush()
+        await dictionarySave.flush()
     }
 
     // MARK: - Vocabulary CSV
@@ -2180,32 +2204,45 @@ final class AppModel {
     // MARK: - Windows
 
     static let onboardingWindowID = "onboarding"
+    let onboarding = OnboardingNavigation()
 
     func openOnboarding() {
-        windows.show(id: Self.onboardingWindowID, title: "Welcome to BellaVox", size: NSSize(width: 640, height: 600), minSize: NSSize(width: 520, height: 420)) {
+        if !windows.isOpen(id: Self.onboardingWindowID) { onboarding.reset() }
+        windows.show(id: Self.onboardingWindowID, title: "Welcome to BellaVox",
+                     size: NSSize(width: 570, height: 495), minSize: NSSize(width: 570, height: 495), headerless: true) {
             OnboardingView(model: self)
         }
         startPermissionPolling()
     }
 
-    func openSettings() {
-        windows.show(id: "settings", title: "BellaVox Settings", size: NSSize(width: 620, height: 680), minSize: NSSize(width: 480, height: 360)) {
-            SettingsView(model: self)
+    func reopenDesktop() {
+        guard settingsLoaded else { reopenAfterLoad = true; return }
+        if windows.isOpen(id: Self.onboardingWindowID) {
+            openOnboarding()
+        } else {
+            openDesktop()
         }
-        Task { await loadSettings() }
+    }
+
+    func openDesktop(_ pane: DesktopPane? = nil) {
+        if let pane { windows.navigation.select(pane) }
+        windows.show(id: WindowManager.mainID, title: Brand.name,
+                     size: NSSize(width: 1160, height: 720), minSize: NSSize(width: 960, height: 440), autosave: true) {
+            DesktopView(model: self)
+        }
+    }
+
+    func openSettings() { openDesktop(.general) }
+
+    func openVocabulary(addTerm: Bool = false) {
+        openDesktop(.output)
+        windows.navigation.sheet = addTerm ? .addTerm : .vocabulary
     }
 
     func openMeetings(selecting id: MeetingID? = nil) {
         if let id { meetingsSelectionRequest = id }
-        windows.show(id: "meetings", title: "Meetings", size: NSSize(width: 980, height: 680), minSize: NSSize(width: 760, height: 440)) {
-            MeetingsView(model: self)
-        }
+        openDesktop(.meetings)
     }
 
-    func openHistory() {
-        windows.show(id: "history", title: "Dictation History", size: NSSize(width: 940, height: 620), minSize: NSSize(width: 620, height: 400)) {
-            HistoryView(model: self)
-        }
-        Task { await reloadHistory() }
-    }
+    func openHistory() { openDesktop(.history) }
 }

@@ -416,7 +416,7 @@ struct Harness {
         let h = Harness()
         await h.coordinator.handle(.start(at: h.at(1)))
         await h.coordinator.handle(.cancelArmed(at: h.at(2)))
-        await h.coordinator.handle(.openPasteLastPicker)
+        await h.coordinator.handle(.pasteLastShortcut(.pressed(at: h.at(2))))
         #expect(await h.coordinator.state == .recording(mode: .pushToTalk, muted: false))
         await h.coordinator.handle(.stop(at: h.at(3)))
         await h.coordinator.awaitPendingWork()

@@ -63,7 +63,10 @@ public final class EventTapHotkeyMonitor: HotkeyMonitoring, @unchecked Sendable 
         let mask: CGEventMask =
             (CGEventMask(1) << CGEventType.keyDown.rawValue) |
             (CGEventMask(1) << CGEventType.keyUp.rawValue) |
-            (CGEventMask(1) << CGEventType.flagsChanged.rawValue)
+            (CGEventMask(1) << CGEventType.flagsChanged.rawValue) |
+            (CGEventMask(1) << CGEventType.leftMouseDown.rawValue) |
+            (CGEventMask(1) << CGEventType.rightMouseDown.rawValue) |
+            (CGEventMask(1) << CGEventType.otherMouseDown.rawValue)
         let unmanaged = Unmanaged.passRetained(self)
         guard let port = CGEvent.tapCreate(
             tap: .cgSessionEventTap,
@@ -118,6 +121,10 @@ public final class EventTapHotkeyMonitor: HotkeyMonitoring, @unchecked Sendable 
         machine.withLock { $0.update(configuration) }
     }
 
+    public func setPickerVisible(_ visible: Bool) {
+        machine.withLock { $0.pickerVisible = visible }
+    }
+
     public func sessionEnded() {
         machine.withLock { $0.sessionEnded() }
     }
@@ -141,6 +148,12 @@ public final class EventTapHotkeyMonitor: HotkeyMonitoring, @unchecked Sendable 
             lock.unlock()
             if let port { CGEvent.tapEnable(tap: port, enable: true) }
             let decision = machine.withLock { $0.handle(HotkeyEvent(kind: .tapDisabled, time: clock.now())) }
+            yield(decision.intents)
+            return Unmanaged.passUnretained(event)
+        }
+
+        if type == .leftMouseDown || type == .rightMouseDown || type == .otherMouseDown {
+            let decision = machine.withLock { $0.handle(HotkeyEvent(kind: .mouseDown, time: clock.now())) }
             yield(decision.intents)
             return Unmanaged.passUnretained(event)
         }

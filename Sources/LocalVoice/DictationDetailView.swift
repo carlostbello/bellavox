@@ -4,39 +4,53 @@ import LVDictation
 import LVText
 import SwiftUI
 
-/// Shared inspector for one dictation: final text, raw-vs-cleaned word diff and metadata.
-/// Used by the History window and the Paste Last picker.
+// Hex src/rune_ui/history.rs and list_detail.rs.
 struct DictationDetailView: View {
     let entry: DictationEntry
+    let copy: () -> Void
+    let delete: () -> Void
+    @ViewState private var compare = false
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 14) {
-                Text(entry.finalText)
+        VStack(spacing: 0) {
+            HStack(spacing: 10) {
+                Text("Dictation").font(.headline)
+                Spacer()
+                if entry.rawText != entry.finalText {
+                    Button(compare ? "Hide Changes" : "Show Changes") { compare.toggle() }
+                        .controlSize(.small)
+                }
+                Button(action: copy) { Image(systemName: "doc.on.doc") }
+                    .buttonStyle(.borderless)
+                    .accessibilityLabel("Copy dictation")
+                    .help("Copy dictation")
+                Button(action: delete) { Image(systemName: "trash") }
+                    .buttonStyle(.borderless)
+                    .accessibilityLabel("Delete dictation")
+                    .help("Delete dictation")
+            }
+            .padding(14)
+            Divider()
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    Group {
+                        if compare {
+                            DiffText(runs: WordDiff.diff(entry.rawText, entry.finalText))
+                        } else {
+                            Text(entry.finalText)
+                        }
+                    }
                     .font(.body)
                     .textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
-
-                if entry.rawText != entry.finalText {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("Raw → final").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-                        DiffText(runs: WordDiff.diff(entry.rawText, entry.finalText))
-                            .font(.callout)
-                            .textSelection(.enabled)
-                        Text("Raw transcript").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-                            .padding(.top, 4)
-                        Text(entry.rawText)
-                            .font(.callout)
-                            .foregroundStyle(.secondary)
-                            .textSelection(.enabled)
-                    }
+                    Divider()
+                    metadata
                 }
-
-                Divider()
-                metadata
+                .padding(14)
             }
-            .padding(14)
         }
+        .background(.background, in: RoundedRectangle(cornerRadius: 9))
+        .overlay { RoundedRectangle(cornerRadius: 9).strokeBorder(.separator.opacity(0.6)).allowsHitTesting(false) }
     }
 
     private var metadata: some View {
