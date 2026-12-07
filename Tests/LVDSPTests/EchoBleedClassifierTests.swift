@@ -171,6 +171,19 @@ enum EchoSignals {
         #expect(doubleTalk.bleedGainDB < -5)
     }
 
+    // Hex src/meeting/echo.rs: a Bluetooth-like delay and speech over a delayed copy.
+    @Test func bluetoothLagIsBleedAndDoubleTalkIsLocal() {
+        let far = EchoSignals.speech(seconds: 14, bursts: [1...5, 6...12], amplitude: 0.3,
+                                     syllableHz: 4.2, envelopeFloor: 0.05, seed: 11)
+        let echo = EchoSignals.bleed(of: far, delaySamples: 12_480, gain: 0.08)
+        let local = EchoSignals.speech(seconds: 14, bursts: [7...10], amplitude: 0.28,
+                                       syllableHz: 5.5, envelopeFloor: 0.1, seed: 29)
+        let segments = [EchoSegment(start: 2, end: 5), EchoSegment(start: 7, end: 10)]
+        let decisions = EchoBleedClassifier.classify(microphone: EchoSignals.add(echo, local), system: far, segments: segments)
+        #expect(decisions[0].lagFrames == 39)
+        #expect(decisions.map(\.label) == [.bleed, .localSpeech])
+    }
+
     @Test func reverberantTailAfterRemoteSpeechIsBleed() {
         // 10.0–10.4 s: the far end just stopped; only the room's decaying tail remains.
         let withModel = Self.analysis().classify(start: 10.0, end: 10.4)
@@ -221,13 +234,12 @@ enum EchoSignals {
         #expect(analysis.classify(start: -2, end: -1).label == .localSpeech)
     }
 
-    @Test func mismatchedTrackLengthsArePadded() {
+    @Test func aShorterReferenceKeepsLaterLocalSpeech() {
         let shortSystem = Array(Self.system.prefix(16_000 * 12))
         let analysis = EchoBleedAnalysis(
             microphone: .compute(samples: Self.microphone),
             system: .compute(samples: shortSystem)
         )
-        #expect(analysis.microphone.count == analysis.system.count)
         #expect(analysis.classify(start: 2, end: 8).label == .bleed)
         // The far end is missing after 12 s, so double-talk at 24 s is local by construction.
         #expect(analysis.classify(start: 24, end: 27).label == .localSpeech)

@@ -34,8 +34,8 @@ final class RecordingLanguageModel: LanguageModelClient {
 private let fixedDate = Date(timeIntervalSince1970: 1_800_000_000)
 
 private let transcript: [MeetingTranscriptLine] = [
-    MeetingTranscriptLine(start: 0, end: 5, text: "Okay, let's get started with the release planning for version four."),
-    MeetingTranscriptLine(start: 5, end: 12, text: "The main blocker is the migration script, which still fails on large accounts."),
+    MeetingTranscriptLine(start: 0, end: 5, text: "Okay, let's get started with the release planning for version four.", speakerLabel: "You"),
+    MeetingTranscriptLine(start: 5, end: 12, text: "The main blocker is the migration script, which still fails on large accounts.", speakerLabel: "Them"),
     MeetingTranscriptLine(start: 12, end: 20, text: "We agreed to ship on Friday if the migration passes the staging run on Thursday."),
 ]
 
@@ -51,7 +51,8 @@ private let calendar = MeetingCalendarContext(eventIdentifier: "e1", title: "  W
         let outcome = await generator(model).provisionalNotes(from: transcript)
         #expect(outcome == .generated(MeetingNotes(title: "Version Four Release Planning", summary: "", generatedAt: fixedDate, isProvisional: true)))
         #expect(model.instructions == [MeetingNotesGenerator.provisionalInstructions])
-        #expect(model.prompts.first?.contains("migration script") == true)
+        #expect(model.prompts.first?.contains("[00:00] You: Okay") == true)
+        #expect(model.prompts.first?.contains("[00:05] Them: The main blocker") == true)
         #expect(model.tokenCaps == [32])
     }
 
@@ -152,6 +153,9 @@ private let calendar = MeetingCalendarContext(eventIdentifier: "e1", title: "  W
         #expect(prompt.count <= 1_000 + "Transcript so far:\n".count)
         #expect(prompt.contains("Line 0 "))
         #expect(prompt.contains("Line 499 "))
+        #expect(prompt.contains("\n[…]\n"))
+        #expect((240..<270).contains { prompt.contains("Line \($0) ") })
+        #expect(!prompt.contains("Line 100 "))
     }
 
     @Test func sentenceSplitting() {

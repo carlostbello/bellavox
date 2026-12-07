@@ -72,6 +72,7 @@ public enum CallAppCatalog {
         "com.tinyspeck.slackmacgap": .slack,
         "com.apple.facetime": .faceTime,
         "com.apple.avconferenced": .faceTime,
+        "com.apple.mobilephone": .faceTime,
         "com.hnc.discord": .discord,
         "com.hnc.discordptb": .discord,
         "com.hnc.discordcanary": .discord,
@@ -147,8 +148,8 @@ public enum CallAppCatalog {
 ///   a browser on an unrecognised page needs `genericBrowserStability` (20 s).
 /// - Dropout grace: an observed absence shorter than or equal to `dropoutGrace` (2 s) does not
 ///   reset the stability timer. Absence must be observed: sparse sampling alone never resets.
-/// - Call ended: once detected, `callEndedAfter` (3 s) without the app on the mic emits
-///   `.callEnded`.
+/// - Call ended: a detected app remains present while it has mic input or eligible playback.
+///   After `callEndedAfter` (3 s) of observed absence it emits `.callEnded`.
 /// - Snooze: `snooze(appID:)` suppresses that app until it has been off the mic for
 ///   `snoozeResetAfter` (60 s).
 /// - Sleep / stall guard: an observation gap above `maximumObservationGap` (10 s), or time going
@@ -187,8 +188,9 @@ public struct CallDetector: Sendable {
 
     struct Candidate: Sendable, Equatable {
         var phase: Phase
-        /// Last observation at which the app held the mic.
+        /// Last observation at which the app was present (input or eligible playback).
         var lastSeen: Double
+        var lastHeld: Double
         var provider: CallProvider?
         var kind: CallSourceKind
     }
@@ -221,7 +223,7 @@ public struct CallDetector: Sendable {
             candidate.phase = .snoozed
             candidates[key] = candidate
         } else {
-            candidates[key] = Candidate(phase: .snoozed, lastSeen: lastObservation ?? 0, provider: nil, kind: .knownApp)
+            candidates[key] = Candidate(phase: .snoozed, lastSeen: lastObservation ?? 0, lastHeld: lastObservation ?? 0, provider: nil, kind: .knownApp)
         }
     }
 
@@ -231,7 +233,15 @@ public struct CallDetector: Sendable {
     }
 
     /// Feeds one observation. `time` is monotonic seconds.
-    public mutating func observe(_ processes: [MicrophoneProcess], at time: Double) -> [CallDetectorEvent] {
+    /// Hex src/meeting/watcher/call_end.rs. Playback keeps an already-observed call present,
+    /// and a failed input probe supplies no evidence that a call ended.
+    public mutating func observe(_ processes: [MicrophoneProcess], at time: Double, playback: Set<String> = [],
+                                 inputAvailable: Bool = true, sessionLocked: Bool = false) -> [CallDetectorEvent] {
+        if !inputAvailable {
+            rebaseAfterStall(at: time)
+            lastObservation = time
+            return []
+        }
         if let last = lastObservation, time - last > configuration.maximumObservationGap || time < last {
             rebaseAfterStall(at: time)
         }
@@ -248,8 +258,10 @@ public struct CallDetector: Sendable {
             case .accumulating:
                 if absentFor > configuration.dropoutGrace { candidates[key] = nil }
             case .active(let detection):
-                if absentFor >= configuration.callEndedAfter {
-                    events.append(.callEnded(detection, lastHeldAt: candidate.lastSeen))
+                if playback.contains(key), !(sessionLocked && detection.kind != .knownApp) {
+                    candidates[key]?.lastSeen = time
+                } else if absentFor >= configuration.callEndedAfter {
+                    events.append(.callEnded(detection, lastHeldAt: candidate.lastHeld))
                     candidates[key] = nil
                 }
             case .snoozed:
@@ -261,13 +273,14 @@ public struct CallDetector: Sendable {
         for key in held.keys.sorted() {
             guard let observed = held[key] else { continue }
             guard var candidate = candidates[key] else {
-                candidates[key] = Candidate(phase: .accumulating(since: time), lastSeen: time, provider: observed.provider, kind: observed.kind)
+                candidates[key] = Candidate(phase: .accumulating(since: time), lastSeen: time, lastHeld: time, provider: observed.provider, kind: observed.kind)
                 if configuration.stability(for: observed.kind) <= 0 {
                     events.append(contentsOf: trigger(key, at: time))
                 }
                 continue
             }
             candidate.lastSeen = time
+            candidate.lastHeld = time
             if case .accumulating(let since) = candidate.phase {
                 // Latest classification wins (a browser can move onto, or off, a call page).
                 candidate.provider = observed.provider

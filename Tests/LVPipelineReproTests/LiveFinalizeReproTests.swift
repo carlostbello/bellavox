@@ -16,8 +16,7 @@ import Testing
 // speech-like audio (`SyntheticSpeech`) is paced into a real `MeetingSession` through a scripted
 // `MeetingCapturing`, written by the real `CAFTrackWriter` into a real `FileMeetingStore` on a
 // fresh temporary data root. The ON arm runs the real `RollingTranscriber` (real scheduler, real
-// Parakeet, real draft storage); Stop follows `AppModel.stopMeeting` (rolling stop, then
-// session stop: drain, header, lock release); then the real `MeetingFinalizer` runs on the real
+// Parakeet, real draft storage); Stop follows `AppModel.stopMeeting` (drain capture, then finish the live draft); then the real `MeetingFinalizer` runs on the real
 // `InferenceScheduler` with the pinned Parakeet and Sortformer weights.
 //
 // Opt-in only: `LV_REPRO=1 LV_MODELS_DIR=<models root>`; trials from `LV_REPRO_TRIALS`
@@ -233,6 +232,7 @@ struct TrialReport: Codable {
     var liveCancelledAtStop = false
     var draftRevision: Int?
     var draftSegments: Int?
+    var draftStats: TranscriptStats?
     var draftCoveredSeconds: Double?
     var draftError: String?
     var draftIncomplete: Bool?
@@ -247,8 +247,26 @@ struct TrialReport: Codable {
     var outcome = "not run"
     var failure: String?
     var publishedSegments: Int?
+    var publishedStats: TranscriptStats?
     var derivedPublished = false
     var draftKeptAfterFinalize: Bool?
+}
+
+struct TranscriptStats: Codable {
+    let shortSegments: Int
+    let unknownLabels: Int
+    let overlapLabels: Int
+    let turns: Int
+    let lastSegmentEnd: Double?
+
+    init(model: MeetingDocumentModel) {
+        let segments = model.segments
+        shortSegments = segments.count { $0.text.split(whereSeparator: \.isWhitespace).count <= 2 }
+        unknownLabels = segments.count { if case .unknown = $0.attribution { true } else { false } }
+        overlapLabels = segments.count { if case .overlap = $0.attribution { true } else { false } }
+        turns = model.turns.count
+        lastSegmentEnd = segments.map(\.end).max()
+    }
 }
 
 @Suite("Live transcription vs finalize (synthetic, real pipeline)", .serialized)
@@ -339,16 +357,16 @@ struct LiveFinalizeReproTests {
             }
         }
 
-        // App-equivalent Stop (AppModel.stopMeeting): live transcription first, then the session.
+        // App-equivalent Stop: capture closes and flushes its writers before live transcription finishes.
         report.liveInFlightAtStop = await scheduler.liveInFlight
         let clock = ContinuousClock()
         var started = clock.now
+        let summary = try await session.stop()
+        report.sessionStopSeconds = (clock.now - started).seconds
+        started = clock.now
         if let rolling { _ = await rolling.stop() }
         report.rollingStopSeconds = (clock.now - started).seconds
         report.liveCancelledAtStop = await scheduler.cancelledLiveInFlight()
-        started = clock.now
-        let summary = try await session.stop()
-        report.sessionStopSeconds = (clock.now - started).seconds
         report.sessionIssues = summary.issues.count
         report.headerEnded = summary.header.endedAt != nil
         report.lockHeldAfterStop = await store.isActiveLockHeld(id)
@@ -362,6 +380,7 @@ struct LiveFinalizeReproTests {
         if let draft = try await store.loadRolling(id) {
             report.draftRevision = draft.revision
             report.draftSegments = draft.segments.count
+            report.draftStats = TranscriptStats(model: MeetingDocumentModel(document: try await store.loadDocument(id)))
             report.draftCoveredSeconds = draft.coveredSeconds
             report.draftError = draft.errorMessage
             report.draftIncomplete = draft.isIncomplete
@@ -380,6 +399,7 @@ struct LiveFinalizeReproTests {
             let transcript = try await finalizer.finalize(id)
             report.outcome = "published"
             report.publishedSegments = transcript.segments.count
+            report.publishedStats = TranscriptStats(model: MeetingDocumentModel(document: try await store.loadDocument(id)))
         } catch {
             report.outcome = "failed"
             report.failure = Sanitize.error(error)

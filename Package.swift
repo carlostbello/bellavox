@@ -23,7 +23,7 @@ let package = Package(
 
         // Agent A: foundation and release
         .target(name: "LVModelAssets", dependencies: ["LVCore"], swiftSettings: strict),
-        .target(name: "LVStorage", dependencies: ["LVCore"], swiftSettings: strict),
+        .target(name: "LVStorage", dependencies: ["LVCore", "LVMeetings"], swiftSettings: strict),
 
         // Agent B: inference
         .target(name: "LVDSP", dependencies: ["LVCore"], swiftSettings: strict),

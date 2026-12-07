@@ -376,12 +376,14 @@ public actor MeetingSession {
 
     /// Stores live meeting intelligence (provisional notes, chapters) on the recording's header
     /// and persists it. A `nil` argument leaves that field unchanged.
-    public func updateIntelligence(notes: MeetingNotes? = nil, chapters: [MeetingChapter]? = nil) async throws {
+    @discardableResult
+    public func updateIntelligence(notes: MeetingNotes? = nil, chapters: [MeetingChapter]? = nil) async throws -> MeetingHeader {
         guard var current = header else { throw MeetingSessionError.notRecording }
         if let notes { current.notes = notes }
         if let chapters { current.chapters = chapters }
         header = current
         try await store.updateHeader(current)
+        return current
     }
 
     /// Mutes or unmutes the microphone track of the current recording; the system-audio track

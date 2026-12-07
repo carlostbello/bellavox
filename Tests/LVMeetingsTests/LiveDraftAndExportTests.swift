@@ -36,10 +36,27 @@ enum LiveFixtures {
         #expect(model.coveredSeconds == 6.0)
         #expect(model.rollingError == RollingTranscriber.Message.catchingUp)
         #expect(model.segments == LiveFixtures.rollingSegments)
-        #expect(model.rows.map(\.speakerLabel) == ["Mic (live)", "System (live)"])
-        #expect(model.rows.allSatisfy { $0.isUnknown })
+        #expect(model.rows.map(\.speakerLabel) == ["You", "Them"])
+        #expect(model.rows.map(\.isUnknown) == [false, true])
         #expect(model.visibleTranscriptLines.map(\.text) == ["Good morning everyone.", "Morning, can you hear me?"])
-        #expect(TranscriptExporter.plainText(model).contains("Mic (live) (Mic): Good morning everyone."))
+        #expect(TranscriptExporter.plainText(model).contains("You (Mic): Good morning everyone."))
+    }
+
+    @Test func aLiveDeltaAppliesOnlyToItsMeetingAndCannotRollBackTheDraft() {
+        let header = LiveFixtures.header()
+        let first = LiveFixtures.rolling
+        var model = MeetingDocumentModel(header: header, derived: nil, edits: MeetingEdits(), rolling: first, isRecordingActive: true)
+        var second = first
+        second.revision += 1
+        let delayed = DocumentFixtures.segment("late", .systemAudio, .unknown(.systemAudio), 2.5, 2.9, "A reply.")
+        second.segments.insert(delayed, at: 1)
+        let delta = RollingTranscriber.Update.Delta(baseRevision: first.revision, retainedCount: 1)
+        model.applyRollingUpdate(.init(meetingID: MeetingID(), transcript: second, delta: delta))
+        #expect(model.rolling == first)
+        model.applyRollingUpdate(.init(meetingID: header.id, transcript: second, delta: delta))
+        model.applyRollingUpdate(.init(meetingID: header.id, transcript: first))
+        #expect(model.rolling == second)
+        #expect(model.turns.map(\.segmentIDs) == [[first.segments[0].id], [delayed.id, first.segments[1].id]])
     }
 
     @Test func liveDraftIsReadOnly() {
@@ -68,8 +85,8 @@ enum LiveFixtures {
         #expect(model.rollingError == nil)
         #expect(model.segments == DocumentFixtures.segments)
         #expect(model.coveredSeconds == 7.5)
-        // Finalized unknown rows keep their honest label.
-        #expect(model.rows.last?.speakerLabel == "Unknown speaker")
+        // Legacy unknown mic rows still display as the local speaker.
+        #expect(model.rows.last?.speakerLabel == "You")
     }
 
     @Test func existingCallSitesDefaultToNoDraft() {
@@ -89,7 +106,7 @@ enum LiveFixtures {
 
         let live = try await editor.load()
         #expect(live.isLiveDraft && live.isRecordingActive)
-        #expect(live.rows.map(\.speakerLabel) == ["Mic (live)", "System (live)"])
+        #expect(live.rows.map(\.speakerLabel) == ["You", "Them"])
         #expect(try await store.loadDocument(header.id).transcriptState == .inProgress)
 
         await lock.release()
@@ -120,10 +137,10 @@ enum LiveFixtures {
     @Test func vttFormatsCuesWithSpeakerVoices() throws {
         let vtt = TranscriptExporter.vtt(DocumentFixtures.model())
         #expect(vtt.hasPrefix("WEBVTT\n\n"))
-        #expect(vtt.contains("1\n00:00:00.000 --> 00:00:01.500\n<v Speaker 1>Good morning.\n\n"))
-        #expect(vtt.contains("00:00:02.000 --> 00:00:03.250\n<v Speaker 2>Morning, can you hear me?"))
-        #expect(vtt.contains("<v Overlap: Speaker 2 &amp; Speaker 1>Great"))
-        #expect(vtt.contains("<v Unknown speaker>Hmm."))
+        #expect(vtt.contains("1\n00:00:00.000 --> 00:00:01.500\n<v You>Good morning.\n\n"))
+        #expect(vtt.contains("00:00:02.000 --> 00:00:03.250\n<v Speaker 1>Morning, can you hear me?"))
+        #expect(vtt.contains("<v Speaker 2>Great"))
+        #expect(vtt.contains("<v You>Hmm."))
         let data = try TranscriptExporter.export(DocumentFixtures.model(), as: .vtt)
         #expect(String(decoding: data, as: UTF8.self) == vtt)
         #expect(TranscriptExportFormat.vtt.fileExtension == "vtt")
@@ -135,7 +152,7 @@ enum LiveFixtures {
         var model = DocumentFixtures.model()
         model.apply(.editText(segmentID: "microphone-0", text: "a <b> --> c & d\nnext"))
         let vtt = TranscriptExporter.vtt(model)
-        #expect(vtt.contains("<v Speaker 1>a &lt;b&gt; --&gt; c &amp; d next\n"))
+        #expect(vtt.contains("<v You>a &lt;b&gt; --&gt; c &amp; d next\n"))
     }
 
     @Test func sectionMarkdownSlicesRowsByChapter() {
@@ -143,7 +160,7 @@ enum LiveFixtures {
         let chapters = model.header.chapters ?? []
         let first = TranscriptExporter.sectionMarkdown(model, chapter: chapters[0])
         #expect(first.hasPrefix("## Greetings\n\nEveryone joins.\n\n"))
-        #expect(first.contains("**Speaker 1** · Mic · 00:00:00\n\nGood morning.\n\n"))
+        #expect(first.contains("**You** · Mic · 00:00:00\n\nGood morning.\n\n"))
         #expect(first.contains("Morning, can you hear me?"))
         #expect(!first.contains("Yes we can."))
 
@@ -197,7 +214,7 @@ enum LiveFixtures {
 
     @Test func fullInlinePromptIsUnchanged() {
         let prompt = TranscriptExporter.agentPrompt(DocumentFixtures.model())
-        #expect(prompt.contains("<transcript>\n[00:00:00] Speaker 1 (Mic): Good morning."))
+        #expect(prompt.contains("<transcript>\n[00:00:00] You (Mic): Good morning."))
     }
 }
 
@@ -247,7 +264,7 @@ enum LiveFixtures {
         let markdown = MarkdownAutoExporter.markdown(draft)
         #expect(markdown.contains("- Status: Live draft (provisional, still recording)"))
         #expect(markdown.contains("- Duration: 6s so far"))
-        #expect(markdown.contains("**Mic (live)** · Mic · 00:00:00"))
+        #expect(markdown.contains("**You** · Mic · 00:00:00"))
     }
 
     @Test func exportNeverClobbersUnrelatedFilesAndUpdatesItsOwnInPlace() throws {
