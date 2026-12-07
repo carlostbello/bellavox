@@ -33,15 +33,34 @@ cd bellavox
 
 ### 2. Build and sign the app
 
+First, once per Mac, create a local signing identity:
+
 ```sh
+Scripts/create-dev-identity.sh
+```
+
+This adds a self-signed **BellaVox Dev** code-signing certificate to your login keychain. It needs no administrator rights, no Apple developer account, and no change to system trust settings. Each Mac needs its own, so run it again on every Mac you build on. The script does nothing if the identity already exists.
+
+Then build:
+
+```sh
+Scripts/make-app.sh release
+```
+
+`make-app.sh` signs with **BellaVox Dev** automatically when it is in your keychain. macOS ties the Accessibility grant to the app's signature. With a stable identity, you grant Accessibility once and the grant survives every rebuild. You don't need to re-grant, or ask IT for admin approval, after each build.
+
+Other signing options:
+
+```sh
+# A different keychain identity (for example, a Developer ID)
+LV_SIGNING_IDENTITY="Your Signing Identity" Scripts/make-app.sh release
+
+# Ad-hoc: the signature changes on every build, so remove the stale BellaVox entry in
+# System Settings › Privacy & Security › Accessibility and grant it again after each rebuild
 Scripts/make-app.sh release --adhoc
 ```
 
-This builds `build/BellaVox.app` with an ad-hoc signature. macOS ties Accessibility grants to the signed app, so remove the stale BellaVox entry and grant access again after an ad-hoc rebuild. To keep the grant across rebuilds, sign with the same code-signing identity in your keychain each time. A trusted self-signed code-signing certificate works for local builds.
-
-```sh
-LV_SIGNING_IDENTITY="Your Signing Identity" Scripts/make-app.sh release
-```
+If you previously granted Accessibility to an ad-hoc build, remove that BellaVox entry once (select it and click **−**), then grant access again after your first signed build.
 
 ### 3. Install in ~/Applications
 

@@ -54,7 +54,7 @@ if [ -z "$IDENTITY" ]; then
         # Local self-signed identity: its leaf certificate keeps TCC grants stable across rebuilds.
         IDENTITY="BellaVox Dev"
     else
-        echo "error: pass a signing identity, set LV_SIGNING_IDENTITY, or pass --adhoc." >&2
+        echo "error: run Scripts/create-dev-identity.sh once, pass a signing identity, set LV_SIGNING_IDENTITY, or pass --adhoc." >&2
         exit 64
     fi
 fi
