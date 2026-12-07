@@ -157,12 +157,16 @@ public struct ModelAssetStore: ModelAssetProviding {
     // MARK: - ModelAssetProviding
 
     public func verify(_ kind: ModelKind) throws -> VerifiedComponent {
+        try verify(kind, useReceipt: true)
+    }
+
+    public func verify(_ kind: ModelKind, useReceipt: Bool) throws -> VerifiedComponent {
         try checkApproval()
         let component = try self.component(kind)
         guard let directory = locate(component) else {
             throw ModelError.notProvisioned(component: component.id)
         }
-        try ComponentVerifier.verify(directory, component: component)
+        try ComponentVerifier.verify(directory, component: component, useReceipt: useReceipt)
         return VerifiedComponent(assetSetId: manifest.assetSetId, component: component, directory: directory)
     }
 
