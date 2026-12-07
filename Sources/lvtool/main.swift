@@ -16,6 +16,7 @@ commands:
   assets list   [--manifest <path>]
   assets verify [--kind asr|diarizer] [--manifest <path>]
   assets status [--manifest <path>]
+  assets download [--kind asr|diarizer|all] [--into <root>] [--manifest <path>]
   assets import <folder> --kind asr|diarizer [--into <root>] [--manifest <path>]
   transcribe    <audio> [options]      (see `lvtool transcribe --help`)
   diarize       <audio> [options]      (see `lvtool diarize --help`)
@@ -26,6 +27,7 @@ commands:
 
 environment:
   LV_MODELS_DIR  model root searched first (then ~/Library/Application Support/LocalVoice/Models)
+  HF_ENDPOINT    optional HTTPS mirror for model downloads
   LV_MANIFEST    manifest path when --manifest is not given (default ./Support/ModelManifest.json)
   LV_DATA_DIR    data root for search / meetings / mcp (default ~/Library/Application Support/LocalVoice)
 

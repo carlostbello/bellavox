@@ -6,7 +6,7 @@
 
 <p align="center"><strong>Private dictation and meeting notes for Mac.</strong></p>
 
-BellaVox is a menu bar app for Apple Silicon Macs. It turns speech into text and records meetings with speaker-labelled transcripts. Everything runs on your Mac. It has no account, no cloud service, no telemetry and no network access.
+BellaVox is a menu bar app for Apple Silicon Macs. It turns speech into text and records meetings with speaker-labelled transcripts. Speech processing and storage stay on your Mac. BellaVox has no account or telemetry and goes online only to fetch model files during first-run setup or when you choose Download.
 
 Speech recognition (NVIDIA Parakeet TDT 0.6B v2) and speaker diarization (NVIDIA Streaming Sortformer 4spk v2) run locally through first-party Swift adapters over Apple Core ML. The app is a single signed macOS bundle written in Swift with zero third-party package dependencies. Model weights stay outside Git and outside the app, and each file is checked against a pinned size and SHA-256 before use.
 
@@ -54,15 +54,17 @@ Keep one installed copy. To install a newer build later, quit BellaVox from its 
 
 ### 4. Add the speech models
 
-Get the BellaVox model folder from the person who gave you access to BellaVox, for example on a drive or a shared folder. In step 6 the setup assistant asks for it. Choose **Import Models Folder…** and select the folder. BellaVox copies each file and checks its size and SHA-256 before using it.
+The first-run Setup step downloads Parakeet and Sortformer as needed (about 720 MB total). You can cancel and resume a download or manage each model in **Settings › Speech Models**. On an offline Mac, choose **Import Models Folder…** and select your local copy.
 
-On a machine approved to fetch model weights, the provisioning script downloads the pinned files and checks them into `~/Library/Application Support/LocalVoice/Models`. The app then finds them on its own:
+For headless provisioning, use the same downloader through the script or `lvtool`:
 
 ```sh
 Scripts/provision-models.sh --i-am-approved
+# Or run from the checkout
+swift run -c release lvtool assets download --kind all
 ```
 
-This script is the only part of the repository that uses the network. The app never runs it.
+The downloader starts with pinned HTTPS resolve URLs from the [model manifest](Support/ModelManifest.json) on `huggingface.co` or an optional HTTPS `HF_ENDPOINT` mirror. It follows up to five HTTPS redirects on the original host, and the Hugging Face origin may also redirect to `hf.co` and its subdomains. BellaVox checks every file’s byte count and SHA-256 before installing the whole component in `~/Library/Application Support/LocalVoice/Models`.
 
 ### 5. Launch
 
@@ -80,7 +82,7 @@ BellaVox lives in the menu bar and does not show a Dock icon. Look for the wavef
 
 The setup assistant opens on first launch. You can reopen it from **Settings › General › Setup Assistant**.
 
-1. In **Setup**, allow the microphone and import the Parakeet files if needed. Click **Allow Accessibility…** for automatic paste and push-to-talk, or choose **Continue in Copy Mode**.
+1. In **Setup**, allow the microphone while BellaVox prepares Parakeet and Sortformer. Click **Allow Accessibility…** for automatic paste and push-to-talk, or choose **Continue in Copy Mode**.
 2. In **Try It**, dictate the sample line. Select **Open BellaVox** to finish.
 3. In the **Meetings** pane, open Meeting Settings to grant optional Calendar access or test System Audio Recording.
 
@@ -124,7 +126,7 @@ Enhanced Mode adds a push-to-talk hotkey and automatic paste. In Setup or **Sett
 - **Meeting capsule & live timer** — Floating pill with recording dot, live `MM:SS` and level bars that expands to Mute Mic / Stop / Open. BellaVox offers to record after about 2 s of mic use by a known call app or 20 s by a browser such as Chrome. It identifies the browser without reading its tabs or asking for Accessibility or Automation. A single ongoing calendar event with a recognized call link can be shown as a hint if Calendar access is already granted. Use **Record Meeting** from the menu bar if no offer appears. After stopping, the "Call ended" / "Meeting saved" card offers Copy Transcript / Copy Agent Prompt when ready. The menu shows the current recording and its elapsed time.
 - **Screen sharing & Demo Mode** — BellaVox asks macOS to exclude floating overlays by default, but some sharing apps ignore that request. Enable **Demo Mode** from the BellaVox menu bar or Settings to allow overlays in a display share. It resets when you quit. You can share the regular Meetings or Settings window either way.
 - **Dictation history & styles** — History window with stemmed, typo-tolerant BM25 search and a stats strip (dictations, words, average WPM, streak, top app), raw-vs-final inspector and multi-select delete; Polished / Casual / Notes / Verbatim styles, filler-word removal, spoken "new line" / "new paragraph", "Spell as" / "Misheard as" vocabulary, and a second-`Esc` confirmation before discarding long dictations. Meeting segments can be deleted (restorable edits overlay) and exported as an AI agent prompt. Audio/video files can be imported as meetings (Meetings › Import Audio/Video…), and finalized meetings get an on-device title and summary when Apple Intelligence is enabled.
-- **Zero-dependency, offline-first design** — No SwiftPM dependencies, no embedded downloader, no telemetry, and no local HTTP server. Model assets are verified file-by-file (byte size + SHA-256) against [`Support/ModelManifest.json`](Support/ModelManifest.json) before loading.
+- **Zero-dependency, offline-first design** — No SwiftPM dependencies, telemetry, or local HTTP server. The pinned downloader verifies model assets file by file (byte size + SHA-256) against [`Support/ModelManifest.json`](Support/ModelManifest.json) before loading. Verification receipts let later launches skip hashing unchanged files.
 
 ## Developer Guide
 
@@ -208,7 +210,7 @@ BellaVox is structured as a single SwiftPM package ([`Package.swift`](Package.sw
 ## Dependencies & Privacy
 
 - **Third-party packages:** None. Links exclusively to Apple system frameworks (`/System/Library` and `/usr/lib`).
-- **Network:** Zero network usage in the app or test suites (enforced by [`Scripts/check-no-network.sh`](Scripts/check-no-network.sh)).
+- **Network:** BellaVox and `lvtool` share one Foundation downloader limited to the pinned model files. Unit tests use fake responses with no real network. [`Scripts/check-no-network.sh`](Scripts/check-no-network.sh) checks the source and shipped binaries.
 - **Storage:** Plain versioned JSON and CAF files under `~/Library/Application Support/LocalVoice/` with `0700`/`0600` permissions. Dictation audio is not retained by default, and transcript/audio/clipboard content is never written to diagnostic logs.
 - **Model provenance:** See [`Support/ThirdPartyNotices.md`](Support/ThirdPartyNotices.md) for upstream attributions and the open license review gate on the Sortformer Core ML export.
 
