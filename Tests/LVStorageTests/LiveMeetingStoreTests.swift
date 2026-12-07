@@ -80,6 +80,7 @@ struct LiveMeetingStoreTests {
         let trackBefore = try Data(contentsOf: root.paths.trackFile(header.id, source: .microphone))
 
         let first = sampleRolling(revision: 1)
+        #expect(first.completeBySource == nil)
         try await store.saveRolling(first, for: header.id)
         #expect(try await store.loadRolling(header.id) == first)
         #expect(posixPermissions(root.paths.rollingFile(header.id)) == 0o600)
@@ -88,6 +89,8 @@ struct LiveMeetingStoreTests {
         second.revision = 2
         second.segments.append(rollingSegment("microphone-64000", 4, 6, "Third line."))
         second.coveredSeconds = 6
+        second.coveredSecondsBySource[.microphone] = 6
+        second.completeBySource = [.microphone: true, .systemAudio: false]
         try await store.saveRolling(second, for: header.id)
         #expect(try await store.loadRolling(header.id) == second)
 

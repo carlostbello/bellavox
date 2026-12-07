@@ -175,12 +175,17 @@ import Testing
 
         try await finalizer.finalize(header.id)
         let ranges = await store.rangedReads
-        #expect(await store.fullReads == 1)               // one whole read, for diarization/planning
-        #expect(ranges == ASRUnitPlanner.units(samples: samples))
-        #expect(ranges.count >= 3)
-        #expect(ranges.allSatisfy { $0.count <= 30 * CanonicalAudio.sampleRateInt })
-        let transcribed = await scheduler.transcribed.map(\.1.samples.count)
-        #expect(transcribed == ranges.map(\.count))
+        #expect(await store.fullReads == 0)
+        #expect(ranges.first?.lowerBound == 0 && ranges.last?.upperBound == samples.count)
+        #expect(ranges.allSatisfy { $0.count <= CanonicalAudio.sampleRateInt })
+        for (left, right) in zip(ranges, ranges.dropFirst()) {
+            #expect(left.upperBound == right.lowerBound)
+        }
+        let transcribed = await scheduler.transcribed.map(\.1)
+        #expect(transcribed.count > 2)
+        #expect(transcribed.allSatisfy { $0.duration <= 16 })
+        #expect(transcribed.last.map { $0.start.seconds(since: header.origin) + $0.duration } == 70)
+
     }
 
     @Test func cancellationKeepsPreviousDerived() async throws {
@@ -201,6 +206,17 @@ import Testing
         #expect(throws: (any Error).self) { try result.get() }
         #expect(await store.publishCount == 0)
         #expect(await store.derived[id] == previous)
+    }
+
+    @Test func missingAudioDoesNotReplaceThePreviousRun() async {
+        let store = MemoryMeetingStore()
+        let header = MeetingFixtures.header(sources: [.microphone])
+        let previous = DerivedTranscript(asrModel: MeetingFixtures.asrModel, diarizerModel: nil, segments: [], saturatedSources: [])
+        await store.seed(header: header, tracks: [:], derived: previous)
+        await #expect(throws: MeetingFinalizeError.noTracks) {
+            try await MeetingFinalizer(scheduler: FakeScheduler(), store: store).finalize(header.id)
+        }
+        #expect(await store.derived[header.id] == previous)
     }
 
     @Test func noTracksIsAnError() async {
@@ -300,6 +316,23 @@ import Testing
             }
             try await Task.sleep(for: .milliseconds(5))
         }
+    }
+
+    @Test func systemHandoffsAreStoredAsMeetingSampleOffsets() async throws {
+        let origin = MeetingFixtures.origin
+        let handoff = origin.adding(seconds: 3.95)
+        let events = [
+            SourcedCaptureEvent(source: .systemAudio, event: .audio(PCMChunk(samples: [0.1], start: origin))),
+            SourcedCaptureEvent(source: .systemAudio, event: .remoteFloorHandoff(handoff)),
+            SourcedCaptureEvent(source: .systemAudio, event: .remoteFloorHandoff(handoff)),
+            SourcedCaptureEvent(source: .microphone, event: .remoteFloorHandoff(origin.adding(seconds: 5))),
+        ]
+        let store = MemoryMeetingStore()
+        let session = MeetingSession(store: store, capture: ScriptedMeetingCapture(events: events), clock: ManualClock(start: origin))
+        let id = try await session.start(title: "Floor test")
+        let stopped = try await session.stop()
+        #expect(stopped.header.systemFloorHandoffs == [63_200])
+        #expect(await store.headers[id]?.systemFloorHandoffs == [63_200])
     }
 
     @Test func doubleStartIsRejected() async throws {

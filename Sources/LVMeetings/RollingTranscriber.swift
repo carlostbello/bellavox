@@ -6,50 +6,20 @@ import os
 /// Live rolling transcription of a recording meeting into a durable local draft
 /// (`RollingTranscript`), strictly decoupled from capture.
 ///
-/// Each pass tails every track through `MeetingStoring.trackFrameCount` and bounded
-/// `readTrack(_:source:frames:)` windows (aligned to 80 ms Parakeet frames), so memory never
-/// depends on meeting length:
-///
-/// - **Windowing**: a track is processed once at least `minNewSeconds` of new audio exist. The
-///   window re-reads `contextSeconds` before the cursor and takes up to `targetWindowSeconds`
-///   of new audio (`catchupWindowSeconds` in total while catching up), cut at the quietest
-///   pause when more audio is waiting.
-/// - **Backlog shedding**: more than `maxBacklogSeconds` behind live audio, the cursor jumps to
-///   `available - catchupWindowSeconds`, the stale tail is dropped and the draft is marked
-///   `isIncomplete` (finalize after Stop still recovers 100% from the tracks).
-/// - **Silence**: a window whose new audio is silent (`MeetingChunkLevel`) skips ASR but still
-///   advances the coverage watermark.
-/// - **Scheduler fairness**: at most one ASR unit is in flight, always at `.meeting` priority
-///   with `allowLongForm: false`, so dictation preempts at the next unit boundary.
-/// - **Settling**: windows are merged with `RollingSeamMerger`; only closed sentences that end
-///   at least `seamMarginSeconds` before the decoded edge are published. Words are never split.
-/// - **Echo**: microphone sentences wait while system capture advances. Once published,
-///   a microphone sentence stays in the draft even if more system audio arrives.
-/// - **Publishing**: `saveRolling` is atomic; it runs at once for the first settled segments,
-///   on an error-state change and whenever caught up, otherwise at most every
-///   `publishThrottleSeconds`.
-/// - **Failure isolation**: model, queue, cancellation and storage errors never throw out of
-///   this actor; they set a content-free `errorMessage` and back off. Capture is never touched.
+/// Tails bounded CAF reads, keeping one meeting chunk and scheduler job in flight per pass.
+/// Commits sentences once their seam settles and saves an atomic snapshot. Model, queue and
+/// storage failures never interrupt capture. Stop drains the closed tracks before marking coverage.
 public actor RollingTranscriber {
     public struct Configuration: Sendable, Equatable {
         public var pollInterval: Duration
-        public var minNewSeconds: Double
-        public var targetWindowSeconds: Double
-        public var contextSeconds: Double
-        public var seamMarginSeconds: Double
         public var maxBacklogSeconds: Double
         public var catchupWindowSeconds: Double
         public var systemStallSeconds: Double
         public var echoHistorySeconds: Double
         public var publishThrottleSeconds: Double
-        public var frameSamples: Int
         public var echoSuppression: EchoSuppression
         public var provisionalTitleMinChars: Int
         public var provisionalTitleMinSeconds: Double
-        /// Inter-word pause that closes a sentence.
-        public var minPauseSeconds: Double
-        /// A sentence longer than this is closed even without punctuation or a pause.
-        public var maxSegmentSeconds: Double
         /// Upper bound of the exponential back-off after a model or queue failure, in passes.
         public var maxBackoffPasses: Int
         /// Live chapter window (`MeetingChapterDetector.Configuration.windowSeconds`).
@@ -57,40 +27,26 @@ public actor RollingTranscriber {
 
         public init(
             pollInterval: Duration = .milliseconds(500),
-            minNewSeconds: Double = 3.2,
-            targetWindowSeconds: Double = 11.2,
-            contextSeconds: Double = 1.6,
-            seamMarginSeconds: Double = 1.6,
             maxBacklogSeconds: Double = 120.0,
             catchupWindowSeconds: Double = 14.4,
             systemStallSeconds: Double = 5.0,
             echoHistorySeconds: Double = 180.0,
             publishThrottleSeconds: Double = 2.0,
-            frameSamples: Int = 1_280,
             echoSuppression: EchoSuppression = EchoSuppression(),
             provisionalTitleMinChars: Int = 80,
             provisionalTitleMinSeconds: Double = 60.0,
-            minPauseSeconds: Double = 0.6,
-            maxSegmentSeconds: Double = 30,
             maxBackoffPasses: Int = 20,
             chapterWindowSeconds: Double = 180
         ) {
             self.pollInterval = pollInterval
-            self.minNewSeconds = minNewSeconds
-            self.targetWindowSeconds = targetWindowSeconds
-            self.contextSeconds = contextSeconds
-            self.seamMarginSeconds = seamMarginSeconds
             self.maxBacklogSeconds = maxBacklogSeconds
             self.catchupWindowSeconds = catchupWindowSeconds
             self.systemStallSeconds = systemStallSeconds
             self.echoHistorySeconds = echoHistorySeconds
             self.publishThrottleSeconds = publishThrottleSeconds
-            self.frameSamples = max(1, frameSamples)
             self.echoSuppression = echoSuppression
             self.provisionalTitleMinChars = provisionalTitleMinChars
             self.provisionalTitleMinSeconds = provisionalTitleMinSeconds
-            self.minPauseSeconds = minPauseSeconds
-            self.maxSegmentSeconds = maxSegmentSeconds
             self.maxBackoffPasses = max(1, maxBackoffPasses)
             self.chapterWindowSeconds = chapterWindowSeconds
         }
@@ -121,17 +77,22 @@ public actor RollingTranscriber {
     }
 
     private struct TrackState {
-        /// Samples already transcribed or skipped (always a multiple of `frameSamples`).
+        var chunker: MeetingChunker
+        var transcript: MeetingTrackTranscript
+        var chunks: [MeetingChunk] = []
         var cursor = 0
         var available = 0
-        var level = MeetingChunkLevel.TrackLevel()
+        var handoffsRead = 0
         var unavailable = false
-        /// Decoded words after the settled watermark, in meeting seconds.
-        var tail: [TimedWord] = []
-        /// End of the last settled word.
-        var settledThrough: Double = 0
-        /// Cursor value at the end of the last decoded (not skipped) window, for seam ownership.
-        var lastDecodedThrough: Int?
+        var incomplete = false
+        var sealed = false
+
+        init(source: CaptureSourceID) {
+            chunker = MeetingChunker(source: source)
+            transcript = MeetingTrackTranscript(source: source)
+        }
+
+        var complete: Bool { sealed && chunks.isEmpty && !incomplete && !unavailable }
         /// Sliding echo energy history: frame index of `decibels[0]` and the 20 ms levels.
         var energyBase = 0
         var decibels: [Float] = []
@@ -151,7 +112,6 @@ public actor RollingTranscriber {
     private let chapterJudge: (any MeetingTopicJudging)?
     public nonisolated let configuration: Configuration
     private let onUpdate: (@Sendable (Update) -> Void)?
-    private let merger = RollingSeamMerger()
     private static let sampleRate = CanonicalAudio.sampleRate
 
     // Session state
@@ -166,11 +126,9 @@ public actor RollingTranscriber {
     private var inFlightJob: JobID?
     private var tracks: [CaptureSourceID: TrackState] = [:]
     private var published: [TranscriptSegment] = []
-    private var usedIDs: Set<String> = []
     private var pendingMic: [TranscriptSegment] = []
     private var sessionID = UUID()
     private var revision = 0
-    private var isIncomplete = false
     private var errorMessage: String?
     private var publishedErrorMessage: String?
     private var publishedIncomplete = false
@@ -244,13 +202,11 @@ public actor RollingTranscriber {
         self.origin = origin
         let requested = Set(sources)
         self.sources = CaptureSourceID.allCases.filter(requested.contains)
-        tracks = Dictionary(uniqueKeysWithValues: self.sources.map { ($0, TrackState()) })
+        tracks = Dictionary(uniqueKeysWithValues: self.sources.map { ($0, TrackState(source: $0)) })
         published = []
-        usedIDs = []
         pendingMic = []
         sessionID = UUID()
         revision = 0
-        isIncomplete = false
         errorMessage = nil
         publishedErrorMessage = nil
         publishedIncomplete = false
@@ -278,7 +234,7 @@ public actor RollingTranscriber {
         LVLog.meetings.info("rolling transcription prepared sources=\(self.sources.count, privacy: .public)")
     }
 
-    /// One bounded processing pass: at most one window per active source (system audio first,
+    /// One bounded processing pass: at most one chunk per active source (system audio first,
     /// so microphone sentences find their echo reference), then echo reconciliation, publish and
     /// live intelligence. A no-op while another pass is running or when not prepared.
     public func processOnce() async {
@@ -321,8 +277,8 @@ public actor RollingTranscriber {
         guard passEpoch == epoch else { return latestTranscript }
         for source in sources {
             guard var track = tracks[source] else { continue }
-            if track.cursor < track.available || track.unavailable { isIncomplete = true }
-            settle(&track, source: source, finishing: true)
+            if !track.sealed || !track.chunks.isEmpty || track.unavailable { track.incomplete = true }
+            enqueue(track.transcript.finish(), source: source)
             tracks[source] = track
         }
         reconcileEcho(finishing: true)
@@ -403,8 +359,8 @@ public actor RollingTranscriber {
             backoffLevel = 0
         }
 
-        if draining { return more }
         reconcileEcho()
+        if draining { return more }
         let didPublish = await publishIfNeeded(id: id, epoch: passEpoch, caughtUp: !more)
         guard passEpoch == epoch else { return false }
         if didPublish, let latestTranscript {
@@ -417,200 +373,122 @@ public actor RollingTranscriber {
     // MARK: - One track
 
     private func step(_ source: CaptureSourceID, id: MeetingID, epoch passEpoch: Int, draining: Bool) async -> StepOutcome {
-        let sr = Self.sampleRate
-        let frame = configuration.frameSamples
-        let available: Int
+        guard var track = tracks[source] else { return .idle }
         do {
-            available = Int(clamping: try await store.trackFrameCount(id, source: source))
+            track.available = Int(clamping: try await store.trackFrameCount(id, source: source))
         } catch StorageError.notFound {
-            available = 0
+            track.available = 0
         } catch {
             if passEpoch == epoch { tracks[source]?.unavailable = true }
             return .failed(message: Message.audioUnavailable, backoff: false)
         }
-        guard passEpoch == epoch, var track = tracks[source] else { return .idle }
-        track.available = available
+        guard passEpoch == epoch else { return .idle }
         track.unavailable = false
 
-        // Backlog shedding: never fall more than `maxBacklogSeconds` behind live audio.
-        if !draining, Double(available - track.cursor) > configuration.maxBacklogSeconds * sr {
-            let target = Self.align(available - Int(configuration.catchupWindowSeconds * sr), frame)
-            if target > track.cursor {
-                appendFloorEnergies(&track, throughSample: target)
-                if target - track.cursor >= Int(60 * sr) { track.level = MeetingChunkLevel.TrackLevel() }
+        if !draining, Double(track.available - track.cursor) > configuration.maxBacklogSeconds * Self.sampleRate {
+            let target = Self.align(track.available - Int(configuration.catchupWindowSeconds * Self.sampleRate), MeetingChunker.frame)
+            if target > track.chunker.fedThrough {
+                enqueue(track.transcript.finish(), source: source)
+                track.chunks = []
+                track.chunker = MeetingChunker(source: source, origin: target)
                 track.cursor = target
-                track.tail = []
-                track.lastDecodedThrough = nil
-                track.settledThrough = max(track.settledThrough, Double(target) / sr)
-                isIncomplete = true
+                track.incomplete = true
                 LVLog.meetings.info("rolling backlog shed source=\(source.rawValue, privacy: .public)")
             }
         }
-        tracks[source] = track
 
-        let minNew = max(frame, Self.align(Int(configuration.minNewSeconds * sr), frame))
-        let pending = available - track.cursor
-        guard pending >= (draining ? 1 : minNew) else { return .idle }
-
-        let catchingUp = Double(pending) > configuration.catchupWindowSeconds * sr
-        let maxNewSeconds = catchingUp
-            ? max(configuration.targetWindowSeconds, configuration.catchupWindowSeconds - configuration.contextSeconds)
-            : configuration.targetWindowSeconds
-        let maxNew = max(minNew, Self.align(Int(maxNewSeconds * sr), frame))
-        let newEnd = track.cursor + min(draining ? pending : Self.align(pending, frame), maxNew)
-        let contextSamples = Self.align(Int(configuration.contextSeconds * sr), frame)
-        let windowStart = max(0, track.cursor - contextSamples)
-
-        let samples: [Float]
-        do {
-            samples = try await store.readTrack(id, source: source, frames: windowStart..<newEnd)
-        } catch {
-            if passEpoch == epoch { tracks[source]?.unavailable = true }
-            return .failed(message: Message.audioUnavailable, backoff: false)
-        }
-        guard passEpoch == epoch, var track = tracks[source] else { return .idle }
-        let cursorBefore = track.cursor
-
-        var cutEnd = min(newEnd, windowStart + samples.count)
-        if !draining { cutEnd = cursorBefore + Self.align(cutEnd - cursorBefore, frame) }
-        guard cutEnd > cursorBefore else { return .idle }
-        // More audio is waiting: end the window in the quietest pause of its last stretch.
-        if cutEnd == newEnd, newEnd < available {
-            let searchLower = max(cursorBefore + minNew, newEnd - contextSamples)
-            let pauseWindow = Int(0.1 * sr)
-            if newEnd - searchLower >= pauseWindow {
-                let quiet = windowStart + PauseFinder.quietestPoint(
-                    in: samples, range: (searchLower - windowStart)..<(newEnd - windowStart),
-                    windowSamples: pauseWindow, hopSamples: 160
-                )
-                let aligned = ((quiet + frame / 2) / frame) * frame
-                cutEnd = min(newEnd, max(cursorBefore + minNew, aligned))
+        if let header = try? await store.meetingHeader(id) {
+            track.transcript.gaps = SegmentBuilder.gaps(header, source: source)
+            if source == .systemAudio, let handoffs = header.systemFloorHandoffs {
+                for sample in handoffs.dropFirst(track.handoffsRead) { track.chunker.noteFloorHandoff(at: sample) }
+                track.handoffsRead = handoffs.count
             }
         }
-        var window = Array(samples[0..<(cutEnd - windowStart)])
-        let newRegion = window[(cursorBefore - windowStart)...]
-        if echoEnabled { appendEnergies(&track, region: newRegion, startSample: cursorBefore) }
-        let waiting = available - cutEnd >= (draining ? 1 : minNew)
-        var level = track.level
-        if source == .microphone { level.hear(newRegion) }
-
-        if MeetingChunkLevel.isSilent(newRegion) {
-            track.level = level
-            track.cursor = cutEnd
-            settle(&track, source: source)
-            tracks[source] = track
-            return .advanced(more: waiting)
-        }
-
-        tracks[source] = track
-        let job = JobID()
-        inFlightJob = job
-        if source == .microphone { MeetingChunkLevel.raise(&window, gain: level.gain) }
-        let span = AudioSpan(samples: window, start: origin.adding(seconds: Double(windowStart) / sr))
-        let result: ASRResult
-        do {
-            result = try await scheduler.transcribe(
-                span, job: job, priority: .meeting,
-                options: ASROptions(allowLongForm: false, silenceRMSThreshold: 0)
-            )
-        } catch {
-            if inFlightJob == job { inFlightJob = nil }
+        guard passEpoch == epoch else { return .idle }
+        if track.chunks.isEmpty { track.chunks = track.chunker.push([]) }
+        let readableEnd = draining ? track.available : Self.align(track.available, MeetingChunker.frame)
+        while track.chunks.isEmpty, track.chunker.fedThrough < readableEnd, !track.sealed {
+            let start = track.chunker.fedThrough
+            let end = min(readableEnd, start + MeetingChunker.readBlock)
+            let samples: [Float]
+            do {
+                samples = try await store.readTrack(id, source: source, frames: start..<end)
+            } catch {
+                guard passEpoch == epoch else { return .idle }
+                track.unavailable = true
+                tracks[source] = track
+                return .failed(message: Message.audioUnavailable, backoff: false)
+            }
             guard passEpoch == epoch else { return .idle }
-            return handleASRFailure(error, source: source, skipTo: cutEnd, waiting: waiting, level: level)
+            guard samples.count == end - start else {
+                track.unavailable = true
+                tracks[source] = track
+                return .failed(message: Message.audioUnavailable, backoff: false)
+            }
+            if echoEnabled { appendEnergies(&track, region: samples[...], startSample: start) }
+            track.chunks = track.chunker.push(samples)
         }
-        if inFlightJob == job { inFlightJob = nil }
-        guard passEpoch == epoch, var track = tracks[source] else { return .idle }
 
-        let offset = Double(windowStart) / sr
-        let decoded = result.words.map {
-            TimedWord(text: $0.text, start: $0.start + offset, end: $0.end + offset, confidence: $0.confidence)
+        if draining, track.chunks.isEmpty, !track.sealed {
+            track.sealed = track.chunker.fedThrough == track.available
+            if track.sealed {
+                if let final = track.chunker.finish() {
+                    track.chunks.append(final)
+                } else {
+                    // Hex deliberately ignores a tail shorter than 300 ms.
+                    track.cursor = track.available
+                }
+            }
         }
-        let settledThrough = track.settledThrough
-        let fresh = decoded.filter { ($0.start + $0.end) / 2 >= settledThrough }
-        // Seam ownership: the overlap's midpoint when the previous window ended at this cursor,
-        // otherwise (first window, after silence or a backlog jump) the new window owns it all.
-        let boundary = track.lastDecodedThrough == cursorBefore
-            ? (Double(windowStart) + Double(cursorBefore - windowStart) / 2) / sr
-            : Double(windowStart) / sr
-        track.tail = merger.merge([
-            RollingSeamWindow(ownStart: -.infinity, ownEnd: boundary, words: track.tail),
-            RollingSeamWindow(ownStart: boundary, ownEnd: .infinity, words: fresh),
-        ])
-        track.cursor = cutEnd
-        track.level = level
-        track.lastDecodedThrough = cutEnd
-        settle(&track, source: source)
+        tracks[source] = track
+        guard let chunk = track.chunks.first else { return .idle }
+        let waiting = track.chunks.count > 1 || (!track.sealed && track.chunker.fedThrough < readableEnd)
+            || (draining && !track.sealed)
+
+        let result: ASRResult
+        if chunk.isSilent {
+            result = .silence
+        } else {
+            let job = JobID()
+            inFlightJob = job
+            defer { if inFlightJob == job { inFlightJob = nil } }
+            do {
+                result = try await scheduler.transcribe(
+                    AudioSpan(samples: chunk.samples, start: origin.adding(seconds: Double(chunk.start) / Self.sampleRate)),
+                    job: job, priority: .meeting, options: ASROptions(silenceRMSThreshold: 0)
+                )
+            } catch {
+                guard passEpoch == epoch else { return .idle }
+                switch error {
+                case is CancellationError, InferenceError.cancelled:
+                    return .failed(message: nil, backoff: false)
+                case is ModelError, InferenceError.schedulerShutDown:
+                    return .failed(message: Message.modelUnavailable, backoff: true)
+                case InferenceError.queueFull:
+                    return .failed(message: Message.catchingUp, backoff: true)
+                default:
+                    LVLog.meetings.error("rolling ASR chunk failed; skipped")
+                    track.incomplete = true
+                    enqueue(track.transcript.finish(), source: source)
+                    result = .silence
+                }
+            }
+        }
+        guard passEpoch == epoch else { return .idle }
+
+        track.chunks.removeFirst()
+        track.cursor = chunk.end
+        enqueue(track.transcript.accept(result, chunk: chunk), source: source)
         tracks[source] = track
         return .advanced(more: waiting)
     }
 
-    private func handleASRFailure(_ error: any Error, source: CaptureSourceID, skipTo end: Int, waiting: Bool, level: MeetingChunkLevel.TrackLevel) -> StepOutcome {
-        switch error {
-        case is CancellationError, InferenceError.cancelled:
-            // Retry the same window on the next pass.
-            return .failed(message: nil, backoff: false)
-        case is ModelError, InferenceError.schedulerShutDown:
-            LVLog.meetings.error("rolling ASR unavailable; backing off")
-            return .failed(message: Message.modelUnavailable, backoff: true)
-        case InferenceError.queueFull:
-            LVLog.meetings.info("rolling ASR queue full; backing off")
-            return .failed(message: Message.catchingUp, backoff: true)
-        case InferenceError.audioTooShort:
-            tracks[source]?.level = level
-            skipWindow(source: source, to: end, incomplete: false)
-            return .advanced(more: waiting)
-        default:
-            // Undecodable window: skip it (finalize recovers it) and keep going.
-            LVLog.meetings.error("rolling ASR window failed; skipped")
-            tracks[source]?.level = level
-            skipWindow(source: source, to: end, incomplete: true)
-            return .advanced(more: waiting)
+    private func enqueue(_ segments: [TranscriptSegment], source: CaptureSourceID) {
+        if source == .microphone && echoEnabled {
+            pendingMic += segments
+        } else {
+            segments.forEach(commit)
         }
-    }
-
-    private func skipWindow(source: CaptureSourceID, to end: Int, incomplete: Bool) {
-        guard var track = tracks[source] else { return }
-        track.cursor = max(track.cursor, end)
-        track.lastDecodedThrough = nil
-        settle(&track, source: source)
-        tracks[source] = track
-        if incomplete { isIncomplete = true }
-    }
-
-    /// Moves closed sentences that ended before the seam margin out of the tail.
-    private func settle(_ track: inout TrackState, source: CaptureSourceID, finishing: Bool = false) {
-        let watermark = finishing ? .infinity : Double(track.cursor) / Self.sampleRate - configuration.seamMarginSeconds
-        let split = RollingSeamMerger.splitSettled(
-            words: track.tail, settledWatermark: watermark,
-            minPauseSeconds: configuration.minPauseSeconds, maxSegmentSeconds: configuration.maxSegmentSeconds
-        )
-        track.tail = split.tail
-        for sentence in split.settled {
-            guard let last = sentence.last else { continue }
-            track.settledThrough = max(track.settledThrough, last.end)
-            let segment = makeSegment(sentence, source: source)
-            if source == .microphone && echoEnabled {
-                pendingMic.append(segment)
-            } else {
-                commit(segment)
-            }
-        }
-    }
-
-    private func makeSegment(_ words: [TimedWord], source: CaptureSourceID) -> TranscriptSegment {
-        let first = words.first?.start ?? 0
-        let last = words.last?.end ?? first
-        var id = SegmentBuilder.segmentID(source: source, start: first)
-        if usedIDs.contains(id) {
-            var k = 1
-            while usedIDs.contains("\(id)~\(k)") { k += 1 }
-            id = "\(id)~\(k)"
-        }
-        usedIDs.insert(id)
-        return TranscriptSegment(
-            id: id, source: source, attribution: source == .microphone ? DiarizationAlignment.microphone : .unknown(source), start: first, end: max(first, last),
-            text: words.map(\.text).joined(separator: " "), words: words
-        )
     }
 
     private func commit(_ segment: TranscriptSegment) {
@@ -635,16 +513,6 @@ public actor RollingTranscriber {
         let energies = EchoFrameEnergies.compute(samples: Array(region), sampleRate: Self.sampleRate, parameters: parameters)
         let startFrame = startSample / frameSamples
         placeEnergies(&track, startFrame: startFrame, decibels: energies.decibels, floor: parameters.floorDB)
-    }
-
-    private func appendFloorEnergies(_ track: inout TrackState, throughSample end: Int) {
-        guard echoEnabled else { return }
-        let parameters = configuration.echoSuppression.parameters
-        let frameSamples = max(1, Int((parameters.frameSeconds * Self.sampleRate).rounded()))
-        let endFrame = end / frameSamples
-        let current = track.energyBase + track.decibels.count
-        guard endFrame > current else { return }
-        placeEnergies(&track, startFrame: current, decibels: [Float](repeating: parameters.floorDB, count: endFrame - current), floor: parameters.floorDB)
     }
 
     /// Writes `decibels` at `startFrame` into the sliding history and trims it to the cap.
@@ -688,7 +556,7 @@ public actor RollingTranscriber {
         let systemAdvancing = !finishing && !system.unavailable
             && Double(mic.available - system.available) <= configuration.systemStallSeconds * Self.sampleRate
         let systemCursor = Double(system.cursor) / Self.sampleRate
-        let systemSettled = min(systemCursor, system.tail.first?.start ?? systemCursor)
+        let systemSettled = min(systemCursor, system.transcript.pending.first?.start ?? systemCursor)
         let systemCovered = energyEndSeconds(system)
         var analysis: (EchoBleedAnalysis, Double)?
         var stillPending: [TranscriptSegment] = []
@@ -700,8 +568,8 @@ public actor RollingTranscriber {
             // A stalled reference cannot explain future mic speech.
             if segment.end <= systemCovered {
                 if analysis == nil { analysis = buildAnalysis(mic: mic, system: system) }
-                if let (echo, offset) = analysis, segment.start >= offset,
-                   echo.classify(start: segment.start - offset, end: segment.end - offset).isBleed {
+                if let (echo, offset) = analysis,
+                   EchoSuppression.isBleed(segment, analysis: echo, offset: offset, covered: systemCovered) {
                     bleedDropped += 1
                     continue
                 }
@@ -740,7 +608,7 @@ public actor RollingTranscriber {
         for source in sources {
             guard var track = tracks[source] else { continue }
             let cursorSeconds = Double(track.cursor) / sr
-            var value = min(cursorSeconds, track.tail.first?.start ?? cursorSeconds)
+            var value = min(cursorSeconds, track.transcript.pending.first?.start ?? cursorSeconds)
             if source == .microphone, let earliestPendingMic { value = min(value, earliestPendingMic) }
             track.covered = max(track.covered, max(0, value))
             tracks[source] = track
@@ -754,6 +622,12 @@ public actor RollingTranscriber {
         let candidates = live.isEmpty ? states : live
         let overall = candidates.map(\.covered).min() ?? 0
         coveredOverall = max(coveredOverall, overall)
+    }
+
+    private var isIncomplete: Bool { tracks.values.contains(where: \.incomplete) }
+
+    private var completeness: [CaptureSourceID: Bool] {
+        tracks.mapValues(\.complete)
     }
 
     private var coverageBySource: [CaptureSourceID: Double] {
@@ -776,6 +650,7 @@ public actor RollingTranscriber {
             rewriteHistory: rewriteHistory,
             rewriteHistoryBaseRevision: rewriteHistoryBase,
             isIncomplete: isIncomplete,
+            completeBySource: completeness,
             errorMessage: errorMessage
         )
     }
@@ -786,7 +661,7 @@ public actor RollingTranscriber {
         let coverage = coverageBySource
         let coverageChanged = coverage != publishedCoverage
         let statusChanged = errorMessage != publishedErrorMessage || isIncomplete != publishedIncomplete
-        guard segmentsDirty || coverageChanged || statusChanged || pendingRewriteFrom != nil else { return false }
+        guard force || segmentsDirty || coverageChanged || statusChanged || pendingRewriteFrom != nil else { return false }
 
         let now = ContinuousClock.now
         let throttleElapsed = lastPublishAt.map { now - $0 >= .seconds(configuration.publishThrottleSeconds) } ?? true
@@ -821,6 +696,7 @@ public actor RollingTranscriber {
             rewriteHistory: nextHistory,
             rewriteHistoryBaseRevision: nextHistoryBase,
             isIncomplete: isIncomplete,
+            completeBySource: completeness,
             errorMessage: errorMessage
         )
         do {

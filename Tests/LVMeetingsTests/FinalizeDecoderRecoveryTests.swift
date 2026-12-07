@@ -76,21 +76,22 @@ actor DecodeLoopScheduler: InferenceScheduling {
 
     @Test func aDecoderBudgetFailureInOneUnitIsRecoveredBySplittingThatUnit() async throws {
         let (store, header) = await Self.seededMeeting()
-        // The 30 s unit holding 40 s loops at full length; its halves decode.
-        let scheduler = DecodeLoopScheduler(origin: header.origin, poison: [.microphone: 40], failAboveSeconds: 20)
+        // 35 s is in the new audio of an overlapped hard-cut chunk. Splitting that chunk recovers it.
+        let scheduler = DecodeLoopScheduler(origin: header.origin, poison: [.microphone: 35], failAboveSeconds: 12)
         let transcript = try await Self.finalizer(scheduler, store).finalize(header.id)
 
         let spans = await scheduler.spans
         #expect(spans.filter(\.failed).count == 1)
-        // Every microphone sample was transcribed exactly once by a successful call.
+        // Successful retries and neighboring chunks cover the track, with the two-second overlap.
         let mic = Self.covered(spans, .microphone)
         #expect(abs(mic.first!.0) < 1e-9)
         #expect(abs(mic.last!.1 - Self.seconds) < 1e-6)
-        for (a, b) in zip(mic, mic.dropFirst()) { #expect(abs(a.1 - b.0) < 1e-9) }
-        #expect(mic.allSatisfy { $0.1 - $0.0 <= 30 + 1e-9 })
-        // One word per successful span, at that span's offset.
+        for (a, b) in zip(mic, mic.dropFirst()) { #expect((0...2).contains(a.1 - b.0)) }
+        #expect(mic.allSatisfy { $0.1 - $0.0 <= 16 + 1e-9 })
+        // Retried words keep their original timeline positions.
+        let recovery = try #require(mic.first { $0.0 > 26 && $0.0 < 42 })
         let micWords = transcript.segments.filter { $0.source == .microphone }.flatMap(\.words)
-        #expect(micWords.map(\.start).sorted() == mic.map { $0.0 + 0.1 })
+        #expect(micWords.contains { abs($0.start - (recovery.0 + 0.1)) < 1e-9 })
         #expect(transcript.diarizerModel == MeetingFixtures.diarizerModel)
         #expect(await store.publishCount == 1)
         #expect(await store.tracks[header.id]?[.microphone]?.count == Int(Self.seconds * CanonicalAudio.sampleRate))
@@ -117,7 +118,8 @@ actor DecodeLoopScheduler: InferenceScheduling {
             #expect(!transcript.segments.contains { $0.source == .systemAudio && $0.start < hole.0 && $0.end > hole.1 })
         }
         // The microphone track is untouched by the system track's trouble.
-        #expect(Self.covered(spans, .microphone).count == 4)
+        #expect(Self.covered(spans, .microphone).last?.1 == Self.seconds)
+        #expect(!spans.contains { $0.source == .microphone && $0.failed })
         #expect(await store.publishCount == 1)
     }
 
@@ -155,24 +157,6 @@ actor AlwaysLoopingScheduler: InferenceScheduling {
 }
 
 @Suite struct ASRUnitSplitTests {
-    /// The shortest unit the planner can emit is the remainder after a cut at the latest
-    /// candidate frame centre (`hardEnd - 800`): 801 samples (50 ms) for a track one sample longer
-    /// than 30 s. `ParakeetLongMeetingTests` decodes that size (and every window-plan edge) with
-    /// the real model without throwing (below one 80 ms frame it is reported as silence).
-    @Test func shortestTrailingUnitIsAboutFiftyMilliseconds() {
-        let maxLen = 16_000 * 30
-        var shortest = Int.max
-        for extra in [1, 2, 160, 799, 800, 801, 1_279, 1_280, 1_281, 16_000] {
-            // Loud everywhere except a silent last 100 ms before the hard cut.
-            var samples = [Float](repeating: 0.5, count: maxLen + extra)
-            for i in (maxLen - 1_600)..<maxLen { samples[i] = 0 }
-            let units = ASRUnitPlanner.units(samples: samples)
-            #expect(units.last?.upperBound == samples.count)
-            shortest = min(shortest, units.map(\.count).min() ?? 0)
-        }
-        #expect(shortest == 801)
-    }
-
     @Test func splitCutsAtTheQuietestPointInTheMiddleHalf() {
         var samples = [Float](repeating: 0.5, count: 16_000 * 20)
         for i in (16_000 * 12)..<(16_000 * 12 + 3_200) { samples[i] = 0 }
