@@ -64,3 +64,52 @@ public enum PauseFinder {
         return bestStart + window / 2
     }
 }
+
+/// Dictation level gate from Hex’s src/dictation.rs. Measures the actual recording before
+/// model padding, using DC-removed 30 ms windows and a relative noise floor.
+public struct LevelGate: Sendable {
+    public static let windowSamples = 480
+    private static let levelFloor: Float = -120
+    public let loudestDBFS: Float
+    public let noiseFloorDBFS: Float?
+    public let sustainedWindows: Int
+
+    public var passes: Bool { loudestDBFS >= -50 || sustainedWindows >= 6 }
+
+    public init(_ samples: [Float]) {
+        let levels = stride(from: 0, to: samples.count, by: Self.windowSamples).map { start -> Float in
+            let window = samples[start..<min(start + Self.windowSamples, samples.count)]
+            let count = Double(window.count)
+            let mean = window.reduce(0) { $0 + Double($1) } / count
+            let variance = window.reduce(0) { sum, sample in
+                let centered = Double(sample) - mean
+                return sum + centered * centered
+            } / count
+            guard variance.isFinite else { return Self.levelFloor }
+            return Float(20 * log10(max(1e-6, variance.squareRoot())))
+        }
+        loudestDBFS = levels.max() ?? Self.levelFloor
+        let audible = levels.filter { $0 > Self.levelFloor }.sorted()
+        noiseFloorDBFS = audible.isEmpty ? nil : audible[(audible.count - 1) / 10]
+        sustainedWindows = noiseFloorDBFS.map { Self.longestRun(levels, threshold: max($0 + 12, -66)) } ?? 0
+    }
+
+    private static func longestRun(_ levels: [Float], threshold: Float) -> Int {
+        var run = 0
+        var longest = 0
+        var bridged = false
+        for level in levels {
+            if level >= threshold {
+                run += 1
+                longest = max(run, longest)
+                bridged = false
+            } else if run == 0 || bridged {
+                run = 0
+                bridged = false
+            } else {
+                bridged = true
+            }
+        }
+        return longest
+    }
+}

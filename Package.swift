@@ -32,14 +32,14 @@ let package = Package(
         .target(name: "LVDiarization", dependencies: ["LVCore", "LVDSP"], swiftSettings: strict),
 
         // Agent C: system I/O
-        .target(name: "LVCapture", dependencies: ["LVCore"], swiftSettings: strict),
+        .target(name: "LVCapture", dependencies: ["LVCore", "LVDSP"], swiftSettings: strict),
         .target(name: "LVInput", dependencies: ["LVCore"], swiftSettings: strict),
         .target(name: "LVDelivery", dependencies: ["LVCore"], swiftSettings: strict),
 
         // Agent D: product
         .target(name: "LVText", dependencies: ["LVCore"], swiftSettings: strict),
         .target(name: "LVCleanup", dependencies: ["LVCore", "LVText"], swiftSettings: strict),
-        .target(name: "LVDictation", dependencies: ["LVCore", "LVText"], swiftSettings: strict),
+        .target(name: "LVDictation", dependencies: ["LVCore", "LVText", "LVDSP"], swiftSettings: strict),
         .target(name: "LVMeetings", dependencies: ["LVCore", "LVText", "LVDSP", "LVDiarization"], swiftSettings: strict),
         .target(name: "LVBrandAssets", resources: [.copy("Artwork")], swiftSettings: strict),
         // Pure overlay geometry/hover policy (meeting capsule), testable without AppKit.

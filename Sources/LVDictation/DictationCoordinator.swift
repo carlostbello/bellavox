@@ -1,5 +1,6 @@
 import Foundation
 import LVCore
+import LVDSP
 import LVText
 import os
 
@@ -332,7 +333,7 @@ public actor DictationCoordinator {
         recording = nil
         setState(.transcribing)
 
-        // `finish` waits for the release tail (~200 ms). It runs inside the pipeline task so a
+        // `finish` waits for the adaptive release tail. It runs inside the pipeline task so a
         // following `.cancel` or rapid-repeat `.start` is handled immediately by `run`.
         let job = active.job
         let sequence = active.sequence
@@ -418,10 +419,29 @@ public actor DictationCoordinator {
     private func process(job: JobID, sequence: Int, span: AudioSpan, target: DeliveryTarget?) async {
         defer { endPipeline(job) }
 
-        // 1. Transcribe.
+        // Measure the unpadded clip; pauses and the silence added for short clips should
+        // never lower a whole-clip RMS enough to reject a quiet utterance.
+        guard LevelGate(span.samples).passes else {
+            if isCurrent(job) { setState(.noSpeech, transient: configuration.transientStateDuration) }
+            return
+        }
+        let vocabulary = await dictionary()
+        guard !tombstones.contains(job), !Task.isCancelled else { return }
+        let minimumSamples = CanonicalAudio.sampleRateInt * 3 / 2  // Hex src/dictation.rs.
+        let input: AudioSpan
+        if span.samples.count < minimumSamples {
+            let padded = span.samples + Array(repeating: Float.zero, count: minimumSamples - span.samples.count)
+            input = AudioSpan(samples: padded, start: span.start, gaps: span.gaps, muteRanges: span.muteRanges)
+        } else {
+            input = span
+        }
+
+        // Every pause piece reaches the decoder, including a soft final word the detector
+        // might miss (Hex src/transcription/engine/pause_chunks.rs, #3502).
+        let options = ASROptions(silenceRMSThreshold: 0, seamTerms: vocabulary.map(\.replacement))
         let result: ASRResult
         do {
-            result = try await scheduler.transcribe(span, job: job, priority: .dictation, options: ASROptions(allowLongForm: true))
+            result = try await scheduler.transcribe(input, job: job, priority: .dictation, options: options)
         } catch {
             guard !tombstones.contains(job), isCurrent(job) else { return }
             if Self.isCancellation(error) {
@@ -446,7 +466,7 @@ public actor DictationCoordinator {
 
         // 3. Deterministic rules (pure).
         let currentSettings = await settings()
-        var ruleContext = RuleContext(dictionary: await dictionary(), targetBundleID: target?.bundleID, output: currentSettings.output)
+        var ruleContext = RuleContext(dictionary: vocabulary, targetBundleID: target?.bundleID, output: currentSettings.output)
         let resolved = OutputRules.resolve(ruleContext)
         let usesClipboard = OutputTransforms.containsPhrase(result.text, phrase: resolved.clipboardPhrase)
         if usesClipboard { ruleContext.clipboardText = await clipboardText() }
