@@ -128,3 +128,27 @@ The anti-patterns behind most of the jank:
 - W9 onboarding
 
 Each phase needs on-device checks that this host can't do: there are no Screen Recording, Accessibility or event-post grants. Phase 1 can be verified with the `LV_REPRO` harness and the `say` TTS tracks, plus a real `derived.json`.
+
+## Status (2026-12-07)
+
+Everything in sections 1–4 landed on `work/hex-parity`. Each workstream was implemented by a delegate, then reviewed and merged with these review fixes:
+
+| Workstream | Audit IDs | Merge | Review fixes |
+|---|---|---|---|
+| A: dictation | D1–D8 | `b3312af` | `f1a92d0` adds seam casing in turns and the newline rule |
+| A2: Hex test fixtures | D1, D4, D6, D7 | `9a8beb2` | `81132e9` drops the Spanish commands (English-only model) |
+| B1: meetings | M1–M3, M5, M7–M11 | `07ced70` | `f1a92d0` drops the no-op live delta |
+| B2: one pipeline | M4, M6 | `e114a76` | `7456739` drops the Slack huddle watcher and hand-off cuts |
+| C: HUD and capsule | U1–U10 | `10ad9ed` | — |
+| D: menus, windows, Accessibility | W1–W10 | `fb2a487` | `1f1c1b0` puts turn controls on one row |
+
+Deliberate deviations from Hex:
+- No Spanish spoken commands.
+- No remote-speaker hand-off cuts, because BellaVox has no call-app watcher.
+- Speakers on the system track still come from Sortformer, applied per sentence. Hex labels the whole system track "Them".
+
+Not verified on this host:
+- physical pointer hover and drag;
+- granting Accessibility;
+- a real Teams call;
+- switching Spaces.
