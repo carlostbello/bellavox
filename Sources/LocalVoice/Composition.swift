@@ -43,8 +43,10 @@ final class AppServices {
     let historyStore: any HistoryStoring
     let meetingStore: any MeetingStoring
     let scheduler: InferenceScheduler
-    let recorder: any DictationRecording
-    let meetingCapture: any MeetingCapturing
+    let recorder: MicrophoneRecorder
+    let meetingCapture: MeetingCaptureEngine
+    let soundPlayer: DictationSoundPlayer
+    private var settingsGeneration = 0
     let hotkeys: any HotkeyMonitoring
     let copyHotkeys: any CopyShortcutMonitoring
     let delivery: any TextDelivering
@@ -108,7 +110,9 @@ final class AppServices {
         self.assetStore = assets
 
         let scheduler = InferenceScheduler(factory: CoreMLEngineFactory(assets: assets))
-        let recorder = MicrophoneRecorder(config: CaptureConfig())
+        let soundPlayer = DictationSoundPlayer()
+        self.soundPlayer = soundPlayer
+        let recorder = MicrophoneRecorder(config: CaptureConfig(), feedback: soundPlayer)
         let meetingCapture = MeetingCaptureEngine()
         let hotkeys = EventTapHotkeyMonitor()
         let copyHotkeys = CarbonCopyShortcutMonitor()
@@ -150,6 +154,7 @@ final class AppServices {
             modelAvailable: { assetsForStatus?.quickStatus(.asr) == .ready },
             onSessionEnded: { hotkeys.sessionEnded() },
             onPipelineEnded: { hotkeys.finalizingEnded() },
+            configuration: .init(recorderIdleDelay: nil),
             clipboardText: { await SystemPasteboard.currentPlainText() },
             // Auto-paste only in the opt-in enhanced mode *and* while Accessibility is trusted
             // (re-checked per dictation, so a revoked grant falls back to copying). The setting
@@ -157,7 +162,8 @@ final class AppServices {
             autoPasteAllowed: { [permissions] in
                 guard await settingsStore.loadSettings().accessibilityEnhancedMode else { return false }
                 return permissions.accessibility() == .granted
-            }
+            },
+            feedback: soundPlayer
         )
         self.meetingSession = MeetingSession(store: meetingStore, capture: meetingCapture)
         // Never treat this app's own capture as a call, whatever its bundle identifier.
@@ -191,8 +197,16 @@ final class AppServices {
 
     /// Pushes settings to services that hold a settings snapshot.
     func applySettings(_ settings: AppSettings) async {
-        await pasteboardDelivery.update(settings: settings)
+        settingsGeneration &+= 1
+        let generation = settingsGeneration
+        soundPlayer.configure(enabled: settings.soundEffects, set: settings.soundTheme)
         hotkeys.update(settings.hotkey)
+        await pasteboardDelivery.update(settings: settings)
+        guard generation == settingsGeneration else { return }
+        let selection = MicrophoneSelection(settings)
+        await meetingCapture.configureMicrophone(selection)
+        guard generation == settingsGeneration else { return }
+        await recorder.configure(selection: selection, releaseWhileIdle: settings.releaseMicrophoneWhileIdle)
     }
 
     /// Explicit, user-initiated import of a local model folder. Copies to staging,

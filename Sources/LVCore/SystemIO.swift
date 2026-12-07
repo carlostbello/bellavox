@@ -9,6 +9,8 @@ public protocol DictationRecording: Sendable {
     /// Release the input device when idle (privacy indicator off).
     func idle() async
     func begin(_ job: JobID, pressedAt: HostTime) async throws
+    func begin(_ job: JobID, pressedAt: HostTime, provisional: Bool) async throws
+    func markIntentional(_ job: JobID) async
     /// Muted samples between `at(true)` and `at(false)` are dropped before any consumer.
     func setMuted(_ muted: Bool, at: HostTime, job: JobID) async
     /// Returns post-excision canonical audio for `[pressedAt - preRoll, releasedAt + tail]`.
@@ -17,6 +19,14 @@ public protocol DictationRecording: Sendable {
     func cancel(_ job: JobID) async
     /// Latest post-excision RMS (0...1) for the HUD meter. Cheap, lock-free read.
     func currentLevel() -> Float
+}
+
+public extension DictationRecording {
+    func begin(_ job: JobID, pressedAt: HostTime, provisional: Bool) async throws {
+        try await begin(job, pressedAt: pressedAt)
+    }
+
+    func markIntentional(_ job: JobID) async {}
 }
 
 /// Meeting capture: independent microphone and system-audio tracks on one host-time timeline.

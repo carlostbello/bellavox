@@ -1,6 +1,7 @@
 import Foundation
 import LVCore
 import LVTestSupport
+import Synchronization
 import Testing
 @testable import LVDictation
 
@@ -30,6 +31,18 @@ final class SessionEndCounter: @unchecked Sendable {
     var count: Int { lock.lock(); defer { lock.unlock() }; return value }
 }
 
+private final class CueLog: DictationFeedback {
+    private let log = Mutex<[DictationCue]>([])
+    var cues: [DictationCue] { log.withLock { $0 } }
+
+    func play(_ cue: DictationCue, job: JobID?) { log.withLock { $0.append(cue) } }
+
+    func playCaptureCue(_ cue: DictationCue, job: JobID, provisional: Bool,
+                        willPlay: @escaping @Sendable (Range<HostTime>) -> Void) {}
+
+    func retractStart(for job: JobID) {}
+}
+
 struct Harness {
     let recorder: FakeDictationRecorder
     let sessionEnds = SessionEndCounter()
@@ -57,7 +70,8 @@ struct Harness {
         clipboard: String? = nil,
         autoPaste: @escaping @Sendable () async -> Bool = { true },
         copySucceeds: Bool = true,
-        samples: [Float] = Signals.sine(frequency: 220, seconds: 1)
+        samples: [Float] = Signals.sine(frequency: 220, seconds: 1),
+        feedback: (any DictationFeedback)? = nil
     ) {
         recorder = FakeDictationRecorder(samples: samples)
         scheduler = FakeScheduler(asrResult: asr, delayNanoseconds: delayMilliseconds * 1_000_000)
@@ -85,7 +99,8 @@ struct Harness {
                 clipboardReads.increment()
                 return clipboard
             },
-            autoPasteAllowed: autoPaste
+            autoPasteAllowed: autoPaste,
+            feedback: feedback
         )
     }
 
@@ -98,6 +113,22 @@ struct Harness {
 }
 
 @Suite struct DictationCoordinatorTests {
+    @Test func onlyExplicitCancellationPlaysTheCancelCue() async {
+        let feedback = CueLog()
+        let h = Harness(feedback: feedback)
+        await h.coordinator.handle(.start(at: h.at(1)))
+        await h.coordinator.handle(.cancel(at: h.at(1.01), discard: true))
+        #expect(feedback.cues.isEmpty)
+
+        await h.coordinator.handle(.start(at: h.at(2)))
+        await h.coordinator.handle(.cancel(at: h.at(3), discard: false))
+        #expect(feedback.cues == [.cancel])
+
+        await h.coordinator.toggleManual()
+        await h.coordinator.cancelManual()
+        #expect(feedback.cues == [.cancel, .cancel])
+    }
+
     @Test func quietSpeechReachesTheSchedulerAndGetsOneAndAHalfSecondsOfInput() async throws {
         let room = Signals.sine(frequency: 200, seconds: 0.3, amplitude: 0.000_15)
         let speech = Signals.sine(frequency: 240, seconds: 0.3, amplitude: 0.001_4)

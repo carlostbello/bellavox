@@ -121,6 +121,10 @@ enum UIQA {
                 try? data?.write(to: out.appendingPathComponent("report.json"))
                 return
             }
+            if ProcessInfo.processInfo.environment["LV_UI_QA_ONLY"] == "audio-settings" {
+                await checkAudioSettings()
+                return
+            }
             if ProcessInfo.processInfo.environment["LV_UI_QA_ONLY"] == "model-downloads" {
                 await checkModelDownloads()
                 return
@@ -205,6 +209,41 @@ enum UIQA {
             model.hud?.update(.idle)
             model.windows.close(id: setupID)
             model.windows.close(id: WindowManager.mainID)
+        }
+
+        func checkAudioSettings() async {
+            await pump(1)
+            model.windows.close(id: AppModel.onboardingWindowID)
+            model.openSettings()
+            await pump()
+            guard let window = model.windows.window(id: WindowManager.mainID) else { return }
+            window.setContentSize(NSSize(width: 1160, height: 720))
+            window.center()
+            model.windows.navigation.select(.general, anchor: "Microphone input")
+            await pump(0.35)
+            snapshot(window, "settings-microphone-ready")
+
+            let original = model.settings
+            model.settings.releaseMicrophoneWhileIdle = true
+            model.settings.microphoneUID = "uiqa-disconnected"
+            model.settings.microphoneName = "Studio Display Microphone"
+            await pump(0.35)
+            snapshot(window, "settings-microphone-released")
+
+            model.settings.soundEffects = false
+            model.settings.soundTheme = .soft
+            model.windows.navigation.select(.general, anchor: "Sound effects")
+            await pump(0.35)
+            snapshot(window, "settings-sounds")
+
+            let realDevices = model.microphoneDevices
+            model.settings = original
+            model.setMicrophoneDevicesForQA(.bluetoothFixture)
+            model.windows.navigation.select(.general, anchor: "Microphone input")
+            await pump(0.35)
+            snapshot(window, "settings-microphone-bluetooth")
+            model.setMicrophoneDevicesForQA(realDevices)
+            await model.flushSettingsWrites()
         }
 
         func checkDesktop() async {

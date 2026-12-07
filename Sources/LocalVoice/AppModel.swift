@@ -112,6 +112,8 @@ final class AppModel {
     }
     var hasLastResult = false
     var microphonePermission: PermissionState = .unknown
+    private(set) var microphoneDevices = MicrophoneDevices.current()
+    @ObservationIgnored private var microphoneDeviceObserver: MicrophoneDeviceObserver?
     var accessibilityPermission: PermissionState = .unknown
     /// Optional calendar access for meeting titles and attendees.
     var calendarAccess: CalendarAccess = .notDetermined
@@ -317,6 +319,7 @@ final class AppModel {
         observeActivation()
         Task {
             await loadSettings()
+            observeMicrophoneDevices()
             await refreshPermissions()
             await runRetention()
             if !settings.onboardingCompleted {
@@ -330,6 +333,26 @@ final class AppModel {
             Task { await self.recoverInterruptedMeetings() }
         }
     }
+
+    private func observeMicrophoneDevices() {
+        microphoneDeviceObserver = MicrophoneDeviceObserver { [weak self] devices in
+            Task { @MainActor in await self?.updateMicrophoneDevices(devices) }
+        }
+    }
+
+    private func updateMicrophoneDevices(_ devices: MicrophoneDevices) async {
+        microphoneDevices = devices
+        guard settingsLoaded else { return }
+        async let dictation: Void = services.recorder.routeChanged(devices)
+        async let meeting: Void = services.meetingCapture.microphoneRouteChanged(devices)
+        _ = await (dictation, meeting)
+    }
+
+    #if DEBUG
+    func setMicrophoneDevicesForQA(_ devices: MicrophoneDevices) {
+        microphoneDevices = devices
+    }
+    #endif
 
     /// For the app's lifetime: whenever BellaVox becomes active again (typically after the
     /// user granted Accessibility in System Settings), refresh permissions and reconcile active
@@ -504,6 +527,7 @@ final class AppModel {
 
     func refreshPermissions() async {
         microphonePermission = await services.permissions.microphone()
+        await updateMicrophoneDevices(.current())
         accessibilityPermission = readAccessibilityTrust()
         if accessibilityPermission == .granted, settingsLoaded {
             awaitingAccessibility = false
@@ -620,6 +644,7 @@ final class AppModel {
 
     func requestMicrophone() async {
         microphonePermission = await services.permissions.requestMicrophone()
+        if settingsLoaded { await services.recorder.refreshIdleMicrophone() }
     }
 
     // Hex src/rune_ui/settings/grants.rs. Request only from the Allow Accessibility button.

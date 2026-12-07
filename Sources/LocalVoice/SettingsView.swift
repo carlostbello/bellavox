@@ -109,11 +109,16 @@ struct SettingsView: View {
                     rowToggle("Paste Last shortcut", $model.settings.hotkey.pasteLastPickerShortcut)
                 }
                 .id("Paste Last shortcut")
+                MicrophoneSettingsRows(model: model)
             }
-            SettingsGroup(title: "Interface") {
+            SettingsGroup(title: "Dictation") {
+                BluetoothMicrophoneSettingsRow(model: model)
+            }
+            SettingsGroup(title: "Application") {
                 SettingsRow("Show Dock icon") { rowToggle("Show Dock icon", $dockVisible) }
                     .onChange(of: dockVisible) { _, visible in model.windows.showDockIcon = visible }
                     .id("Show Dock icon")
+                SoundSettingsRows(model: model)
                 SettingsRow("Hide overlays from screen sharing") {
                     rowToggle("Hide overlays from screen sharing", $model.settings.hideOverlaysFromScreenSharing)
                         .disabled(model.demoMode)

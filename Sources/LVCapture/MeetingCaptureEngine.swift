@@ -44,6 +44,8 @@ public actor MeetingCaptureEngine: MeetingCapturing, MeetingMicrophoneMuting {
     public nonisolated let eventBufferCapacity: Int
     public static let defaultEventBufferCapacity = MeetingEventSink.defaultCapacity
     private var micHost: MicrophoneEngineHost?
+    private var microphoneSelection = MicrophoneSelection()
+    private var meetingMicrophoneSelection = MicrophoneSelection()
     private var micPipeline: MeetingSourcePipeline?
     private var micObserver: (any NSObjectProtocol)?
     private var systemTap: SystemAudioTap?
@@ -84,6 +86,15 @@ public actor MeetingCaptureEngine: MeetingCapturing, MeetingMicrophoneMuting {
         self.eventBufferCapacity = max(1, eventBufferCapacity)
     }
 
+    public func configureMicrophone(_ selection: MicrophoneSelection) {
+        microphoneSelection = selection
+    }
+
+    public func microphoneRouteChanged(_ devices: MicrophoneDevices) async {
+        guard let host = micHost, host.device != devices.resolve(meetingMicrophoneSelection).input else { return }
+        await restartMicrophone(hostID: ObjectIdentifier(host))
+    }
+
     public func start(sources: Set<CaptureSourceID>) async throws -> AsyncStream<SourcedCaptureEvent> {
         // Claim the session first (synchronously), then drain whatever was running. Any start()
         // or stop() that runs while we are suspended bumps `generation` and wins.
@@ -96,6 +107,7 @@ public actor MeetingCaptureEngine: MeetingCapturing, MeetingMicrophoneMuting {
             return stream
         }
         self.sink = sink
+        meetingMicrophoneSelection = microphoneSelection
         micMuteGate.reset() // every meeting starts unmuted
         systemTapRefreshCount = 0
         // Every step re-checks `gen` after suspending: a stop() or newer start() that ran meanwhile
@@ -195,7 +207,7 @@ public actor MeetingCaptureEngine: MeetingCapturing, MeetingMicrophoneMuting {
             try await MicrophoneEngineHost.ensureMicrophonePermission()
             guard gen == generation else { return }
             let host = MicrophoneEngineHost()
-            let ring = try host.start()
+            let ring = try host.start(device: MicrophoneDevices.current().resolve(meetingMicrophoneSelection).input)
             let pipeline = MeetingSourcePipeline(source: .microphone, sink: sink, clock: clock, muteGate: micMuteGate)
             await pipeline.attach(ring)
             guard gen == generation, micHost == nil else {
@@ -217,34 +229,35 @@ public actor MeetingCaptureEngine: MeetingCapturing, MeetingMicrophoneMuting {
     }
 
     private func observeMicConfiguration(_ host: MicrophoneEngineHost) {
+        let identity = ObjectIdentifier(host)
         micObserver = NotificationCenter.default.addObserver(
             forName: .AVAudioEngineConfigurationChange,
             object: host.engine,
             queue: nil
         ) { [weak self] _ in
             guard let self else { return }
-            Task { await self.restartMicrophone() }
+            Task { await self.restartMicrophone(hostID: identity) }
         }
     }
 
-    private func restartMicrophone() async {
-        guard let pipeline = micPipeline, micHost != nil else { return }
+    private func restartMicrophone(hostID: ObjectIdentifier) async {
+        guard let pipeline = micPipeline, let micHost, ObjectIdentifier(micHost) == hostID else { return }
         LVLog.capture.info("meeting microphone configuration changed; restarting")
         if let micObserver { NotificationCenter.default.removeObserver(micObserver) }
         micObserver = nil
-        micHost?.stop()
-        micHost = nil
+        micHost.stop()
+        self.micHost = nil
         pipeline.emit(.deviceChanged)
         let gen = generation
         do {
             let host = MicrophoneEngineHost()
-            let ring = try host.start()
+            let ring = try host.start(device: MicrophoneDevices.current().resolve(meetingMicrophoneSelection).input)
             await pipeline.attach(ring) // the assembler records the host-time gap
-            guard gen == generation, micPipeline === pipeline, micHost == nil else {
+            guard gen == generation, micPipeline === pipeline, self.micHost == nil else {
                 host.stop() // stop()/start() ran meanwhile, or another restart won: never leak a live engine
                 return
             }
-            micHost = host
+            self.micHost = host
             observeMicConfiguration(host)
         } catch {
             let captureError = (error as? CaptureError) ?? .engineStartFailed(status: -1)
