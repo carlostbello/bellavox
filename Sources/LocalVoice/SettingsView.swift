@@ -535,6 +535,7 @@ struct MeetingSettingsSheet: View {
                                 if RetentionChoices.shortensAudio(from: model.settings.meetingAudioRetentionDays, to: days, meetingDays: model.settings.meetingRetentionDays) {
                                     pendingAudioDays = days
                                 } else {
+                                    pendingAudioDays = nil
                                     model.updateAudioRetentionDays(days)
                                 }
                             }

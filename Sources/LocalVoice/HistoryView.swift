@@ -89,6 +89,7 @@ struct HistoryView: View {
         if days > 0, old == 0 || days < old, !model.history.isEmpty {
             pendingRetention = days
         } else {
+            pendingRetention = nil
             applyRetention(days)
         }
     }
