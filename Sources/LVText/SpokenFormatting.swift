@@ -10,7 +10,9 @@ import Foundation
 /// ends a sentence or line is capitalized.
 public enum SpokenFormatting {
     public static func apply(_ text: String) -> String {
-        TextPieces.render(TextPieces.tidy(apply(TextPieces.tokenize(text))))
+        let input = TextPieces.tokenize(text)
+        let formatted = apply(input)
+        return formatted == input ? text : TextPieces.render(TextPieces.tidy(formatted))
     }
 
     // MARK: - Commands
@@ -18,7 +20,7 @@ public enum SpokenFormatting {
     enum Output: Equatable {
         /// Pieces to emit. `endsSentence` capitalizes the next word.
         case pieces([Piece], endsSentence: Bool)
-        case lineBreaks(Int)
+        case lineBreaks(Int, preservesCase: Bool = false)
         case bullet
     }
 
@@ -29,12 +31,24 @@ public enum SpokenFormatting {
         let blockedAfter: Set<String>
         /// Next words that make this a plain word rather than a command.
         let blockedBefore: Set<String>
+        let spanish: Bool
 
-        init(_ phrase: String, _ output: Output, blockedAfter: Set<String> = [], blockedBefore: Set<String> = []) {
+        init(_ phrase: String, _ output: Output, blockedAfter: Set<String> = [], blockedBefore: Set<String> = [], spanish: Bool = false) {
             self.words = phrase.split(separator: " ").map(String.init)
             self.output = output
             self.blockedAfter = blockedAfter
             self.blockedBefore = blockedBefore
+            self.spanish = spanish
+        }
+
+        func end(in input: [Piece], at start: Int) -> Int? {
+            guard spanish else { return TextPieces.matchWords(input, at: start, keys: words) }
+            let end = start + words.count
+            guard end <= input.count,
+                  zip(input[start..<end], words).allSatisfy({ piece, word in
+                      piece.isWord && piece.key.folding(options: .diacriticInsensitive, locale: nil) == word
+                  }) else { return nil }
+            return end
         }
 
         /// Whether this command is itself a sentence mark that replaces recognizer punctuation on
@@ -108,8 +122,6 @@ public enum SpokenFormatting {
             Command("close brace", closing("}")),
             Command("open quote", .pieces([.opening("\"")], endsSentence: false)),
             Command("close quote", closing("\"")),
-            Command("end quote", closing("\"")),
-            Command("unquote", closing("\"")),
 
             Command("em dash", .pieces([.joining("—")], endsSentence: false)),
             Command("dash", .pieces([.spaced("-")], endsSentence: false), blockedAfter: ["dot", "cam", "dash"], blockedBefore: ["board", "cam"]),
@@ -129,6 +141,19 @@ public enum SpokenFormatting {
             Command("asterisk", .pieces([.spaced("*")], endsSentence: false)),
             Command("plus sign", .pieces([.spaced("+")], endsSentence: false)),
             Command("equals sign", .pieces([.spaced("=")], endsSentence: false)),
+            Command("nuevo parrafo", .lineBreaks(2, preservesCase: true), spanish: true),
+            Command("nueva linea", .lineBreaks(1, preservesCase: true), spanish: true),
+            Command("salto de linea", .lineBreaks(1, preservesCase: true), spanish: true),
+            Command("abrir comillas", .pieces([.opening("\"")], endsSentence: false), spanish: true),
+            Command("abre comillas", .pieces([.opening("\"")], endsSentence: false), spanish: true),
+            Command("cerrar comillas", closing("\""), spanish: true),
+            Command("cierra comillas", closing("\""), spanish: true),
+            Command("arroba", .pieces([.opening("@")], endsSentence: false), spanish: true),
+            Command("guion bajo", .pieces([.joining("_")], endsSentence: false), spanish: true),
+            Command("guion", .pieces([.joining("-")], endsSentence: false), spanish: true),
+            Command("punto y coma", closing(";"), spanish: true),
+            Command("coma", closing(","), spanish: true),
+            Command("dos puntos", closing(":"), spanish: true),
             Command("dot com", closing(".com")),
             Command("dot org", closing(".org")),
             Command("dot net", closing(".net")),
@@ -150,7 +175,26 @@ public enum SpokenFormatting {
         var capitalizeNext = false
         var decapitalizeNext = false
         var i = 0
+        var previousCommandEnd: Int?
+        var pairedClose: (start: Int, end: Int)?
         while i < input.count {
+            if let close = pairedClose, i == close.start {
+                if out.last?.isComma == true { out.removeLast() }
+                let hasTerminal = out.last?.isTerminal == true
+                out.append(.closing("\""))
+                i = close.end
+                if hasTerminal, i < input.count, input[i].isTerminal { i += 1 }
+                pairedClose = nil
+                continue
+            }
+            if pairedClose == nil, input[i].isWord, input[i].key == "quote",
+               let close = pairedQuoteClose(input, after: i) {
+                out.append(.opening("\""))
+                pairedClose = close
+                i += 1
+                while i < close.start, [",", ".", ":"].contains(input[i].text) { i += 1 }
+                continue
+            }
             guard input[i].isWord, let (command, end) = match(input, at: i, out: out) else {
                 var piece = input[i]
                 if piece.isWord {
@@ -174,10 +218,24 @@ public enum SpokenFormatting {
 
             switch command.output {
             case .pieces(let pieces, let endsSentence):
-                if command.replacesLeftPunctuation {
-                    while let last = out.last, isReplaceableMark(last) { out.removeLast() }
+                if pieces == [.opening("\"")] {
+                    while next < input.count, [",", ".", ":"].contains(input[next].text) { next += 1 }
+                } else if pieces == [.closing("\"")], out.last?.isComma == true {
+                    out.removeLast()
                 }
-                out.append(contentsOf: pieces)
+                if pieces == [.closing(",")], previousCommandEnd == i,
+                   let last = out.last, last.text.allSatisfy({ $0 == "," }) {
+                    out[out.count - 1].text += ","
+                } else {
+                    if command.replacesLeftPunctuation {
+                        while let last = out.last, isReplaceableMark(last) { out.removeLast() }
+                    }
+                    if pieces == [.joining("@")], !hasSpokenDomain(input, after: end) {
+                        out.append(.opening("@"))
+                    } else {
+                        out.append(contentsOf: pieces)
+                    }
+                }
                 if endsSentence {
                     capitalizeNext = true
                     decapitalizeNext = false
@@ -185,9 +243,13 @@ public enum SpokenFormatting {
                     // The recognizer may have capitalized a word after a mark it guessed.
                     decapitalizeNext = !capitalizeNext
                 }
-            case .lineBreaks(let count):
+            case .lineBreaks(let count, let preservesCase):
+                let followsBreak = out.last?.isNewline == true
+                let followsClause = out.last.map { [",", ";"].contains($0.text) } == true
+                while let last = out.last, [",", ";"].contains(last.text) { out.removeLast() }
                 for _ in 0..<count { out.append(.newline) }
-                capitalizeNext = true
+                capitalizeNext = !preservesCase && !followsBreak && !followsClause
+                decapitalizeNext = false
             case .bullet:
                 // A bullet inside a sentence ends the line; the previous item keeps its text.
                 while let last = out.last, last.isComma { out.removeLast() }
@@ -195,6 +257,7 @@ public enum SpokenFormatting {
                 out.append(.bullet)
                 capitalizeNext = true
             }
+            previousCommandEnd = next
             i = next
         }
         return out
@@ -204,10 +267,58 @@ public enum SpokenFormatting {
     static func match(_ input: [Piece], at index: Int, out: [Piece]) -> (Command, Int)? {
         let previousWord: String? = out.last.flatMap { $0.isWord ? $0.key : nil }
         for command in commands {
-            guard let end = TextPieces.matchWords(input, at: index, keys: command.words) else { continue }
-            if let prev = previousWord, determiners.contains(prev) || command.blockedAfter.contains(prev) { continue }
+            guard let end = command.end(in: input, at: index) else { continue }
+            if let prev = previousWord, command.blockedAfter.contains(prev) { continue }
+            if let prev = previousWord, determiners.contains(prev), !command.spanish {
+                switch command.output {
+                case .lineBreaks where command.words.count > 1:
+                    break
+                case .pieces(let pieces, _) where pieces == [.joining("_")] || command.words.last == "quote":
+                    break
+                case .pieces(let pieces, _) where pieces == [.closing(",")]
+                    && TextPieces.matchWords(input, at: end, keys: command.words) != nil:
+                    break
+                default:
+                    continue
+                }
+            }
             if end < input.count, input[end].isWord, command.blockedBefore.contains(input[end].key) { continue }
             return (command, end)
+        }
+        return nil
+    }
+
+    private static func hasSpokenDomain(_ input: [Piece], after index: Int) -> Bool {
+        guard index < input.count, input[index].isWord else { return false }
+        if input[index].text.contains(".") { return true }
+        return ["com", "org", "net"].contains { suffix in
+            TextPieces.matchWords(input, at: index + 1, keys: ["dot", suffix]) != nil
+        }
+    }
+
+    /// A standalone "quote" must close within twelve words on the same line.
+    private static func pairedQuoteClose(_ input: [Piece], after opening: Int) -> (start: Int, end: Int)? {
+        var words = 0
+        var lastWord: String?
+        var terminal = false
+        for index in input.indices.dropFirst(opening + 1) {
+            let piece = input[index]
+            if piece.isNewline { return nil }
+            if piece.isWord {
+                let key = piece.key
+                if key == "unquote" { return words > 0 ? (index, index + 1) : nil }
+                if let end = TextPieces.matchWords(input, at: index, keys: ["end", "quote"]) {
+                    return words > 0 && lastWord != "the" ? (index, end) : nil
+                }
+                if terminal || key == "quote" || words == 12 { return nil }
+                words += 1
+                lastWord = key
+            } else if piece.isTerminal {
+                if terminal || words == 0 { return nil }
+                terminal = true
+            } else if terminal {
+                return nil
+            }
         }
         return nil
     }

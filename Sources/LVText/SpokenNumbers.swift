@@ -148,14 +148,14 @@ public enum SpokenNumbers {
 
         // A numeric literal from the recognizer only gains a suffix ("25 percent" -> "25%").
         if let literal = key(i), isNumericLiteral(literal) {
-            if let suffixed = applySuffix(p[i].text, at: i + 1, p: p) { return suffixed }
+            if let suffixed = applySuffix(p[i].text, at: i + 1, p: p, standalone: i == 0) { return suffixed }
             return nil
         }
 
         guard let number = parseCardinal(p, at: i) else { return nil }
         var text = number.formatted
         let end = number.end
-        if !number.ordinal, let suffixed = applySuffix(text, at: end, p: p) {
+        if !number.ordinal, let suffixed = applySuffix(text, at: end, p: p, standalone: i == 0) {
             if number.usedArticle, number.wordCount == 1, !options.convertAHundredPercent, key(end) == "percent" {
                 return nil
             }
@@ -288,11 +288,18 @@ public enum SpokenNumbers {
     // MARK: - Suffixes
 
     /// Percent and currency after a number at `index`.
-    static func applySuffix(_ text: String, at index: Int, p: [Piece]) -> (String, Int)? {
+    static func applySuffix(_ text: String, at index: Int, p: [Piece], standalone: Bool) -> (String, Int)? {
         func key(_ j: Int) -> String? { j < p.count && p[j].isWord ? p[j].key : nil }
         if key(index) == "percent" { return (text + "%", index + 1) }
         if key(index) == "per", key(index + 1) == "cent" { return (text + "%", index + 2) }
-        if let w = key(index), let symbol = currencies[w] {
+        if key(index) == "k", !text.contains(".") { return (text + "k", index + 1) }
+        // In prose, "pounds" can be a weight. A standalone amount can be written as currency.
+        let symbol = key(index).flatMap { unit in
+            if standalone, key(index + 1) == nil, unit == "pounds" { return "£" }
+            return currencies[unit]
+        }
+        if let symbol {
+            if !text.contains("."), UInt128(text.replacingOccurrences(of: ",", with: "")) == nil { return nil }
             var end = index + 1
             var amount = text
             // "twenty dollars and fifty cents" -> "$20.50"
@@ -330,6 +337,7 @@ public enum SpokenNumbers {
         default: return nil
         }
         var j = i + 1
+        if key(j) == "o'clock" { return ("\(hour):00", j + 1) }
         var minutes: String?
         if key(j) == "oh", let m = key(j + 1), case .unit(let v)? = cardinals[m], v > 0 {
             minutes = "0\(v)"
@@ -375,6 +383,11 @@ public enum SpokenNumbers {
             let calendarTail = ["was", "is", "will", "and", "to", "through"].contains(next)
             let standalone = i == 0 && next.isEmpty
             return (standalone || (yearContext && (next.isEmpty || calendarTail)) ? year : nil, end)
+        }
+        // Keep a repeated single-digit prefix before a bare "hundred" intact.
+        if i + 2 < p.count, p[i + 1].key == p[i].key, p[i + 2].key == "hundred",
+           case .unit? = cardinals[p[i].key], i + 3 == p.count || !p[i + 3].isWord {
+            return (nil, i + 3)
         }
         if let (digits, end) = parseDigitRun(p, at: i) {
             let knownIdentifier = ["call", "phone", "dial", "code", "pin", "extension", "number"].contains(previous)
