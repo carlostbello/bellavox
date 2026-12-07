@@ -130,7 +130,7 @@ public struct ModelAssetStore: ModelAssetProviding {
         case Self.candidateStatus where allowCandidate:
             return
         case Self.candidateStatus:
-            throw ModelError.unavailable(component: manifest.assetSetId, reason: "candidate assets are not allowed in this build")
+            throw ModelError.unavailable(component: manifest.assetSetId, reason: "This build only loads approved speech models. Use a debug build or launch with LV_ALLOW_CANDIDATE_ASSETS=1 to try unapproved ones.")
         default:
             throw ModelError.manifestInvalid("unknown approvalStatus \(manifest.approvalStatus)")
         }
