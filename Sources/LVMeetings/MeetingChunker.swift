@@ -25,14 +25,6 @@ struct MeetingChunker {
 
     private static let valleyFrames = 8
     private static let valleyDropDB: Float = 10
-    private static let handoffMinimum = rate * 9 / 5
-    private static let handoffLookback = rate * 4 / 5
-    private static let handoffLookahead = rate / 10
-    private static let handoffDebounce = rate * 4 / 5
-    private static let handoffStep = rate / 100
-    private static let handoffValleySteps = 8
-    private static let handoffValleySamples = handoffStep * handoffValleySteps
-    private static let handoffHalfValley = handoffValleySamples / 2
 
     let source: CaptureSourceID
     private let origin: Int
@@ -42,8 +34,6 @@ struct MeetingChunker {
     private var leadingOverlap = 0
     private var segmenter = PauseSegmenter.forMeeting()
     private var pauses: [Int] = []
-    private var handoffs: [(sample: Int, flickered: Bool)] = []
-    private var lastHandoff: Int?
     private var level = MeetingChunkLevel.TrackLevel()
 
     init(source: CaptureSourceID, origin: Int = 0) {
@@ -53,18 +43,6 @@ struct MeetingChunker {
 
     private var end: Int { bufferStart + buffer.count }
     var fedThrough: Int { origin + end }
-
-    mutating func noteFloorHandoff(at absoluteSample: Int) {
-        let sample = absoluteSample - origin
-        guard source == .systemAudio, sample >= chunkStart,
-              lastHandoff.map({ sample >= $0 }) ?? true else { return }
-        let flickered = lastHandoff.map { sample - $0 < Self.handoffDebounce } ?? false
-        if flickered, let last = handoffs.indices.last, sample - handoffs[last].sample < Self.handoffDebounce {
-            handoffs[last].flickered = true
-        }
-        lastHandoff = sample
-        handoffs.append((sample, flickered))
-    }
 
     mutating func push(_ samples: [Float]) -> [MeetingChunk] {
         var chunks: [MeetingChunk] = []
@@ -110,7 +88,7 @@ struct MeetingChunker {
         let preferred = pauses.first { $0 >= chunkStart + Self.target && $0 <= min(limit, end) }
         let cut: Int
         let tail: Int
-        if let boundary = nextHandoffCut(limit: limit) ?? preferred {
+        if let boundary = preferred {
             cut = boundary
             tail = 0
         } else if end >= limit {
@@ -134,52 +112,6 @@ struct MeetingChunker {
         return result
     }
 
-    private mutating func nextHandoffCut(limit: Int) -> Int? {
-        guard source == .systemAudio else { return nil }
-        while let handoff = handoffs.first {
-            if handoff.flickered || handoff.sample < chunkStart + Self.handoffMinimum {
-                handoffs.removeFirst()
-                continue
-            }
-            guard handoff.sample <= limit else { break }
-            let searchEnd = min(handoff.sample + Self.handoffLookahead, limit)
-            guard end >= searchEnd else { break }
-            handoffs.removeFirst()
-            if let cut = handoffValleyCut(at: handoff.sample, searchEnd: searchEnd) { return cut }
-        }
-        return nil
-    }
-
-    private func handoffValleyCut(at transition: Int, searchEnd: Int) -> Int? {
-        let start = max(transition - Self.handoffLookback,
-                        chunkStart + Self.handoffMinimum - Self.handoffHalfValley, bufferStart)
-        let finish = min(searchEnd, end)
-        let step = Self.handoffStep
-        let width = Self.handoffValleySteps
-        guard finish - start >= Self.handoffValleySamples else { return nil }
-        let energies = frameLevels(from: start, to: finish, size: step, measure: Self.energy)
-        let dbs = energies.map(Self.decibels)
-        let piece = frameLevels(from: chunkStart, to: finish, size: Self.frame) { Self.decibels(Self.energy($0)) }
-        if let speechDB = Self.speechDB(piece), let quiet = Self.quietRuns(dbs, from: 0, below: speechDB - Self.valleyDropDB)
-            .filter({ $0.count >= width })
-            .min(by: { left, right in
-                let a = Self.valleyScore(left, width: width, levels: energies, asEnergy: true)
-                let b = Self.valleyScore(right, width: width, levels: energies, asEnergy: true)
-                return a < b
-            }) {
-            return start + (quiet.lowerBound + quiet.upperBound) * step / 2
-        }
-        let offset = transition - start
-        let best = (0...(energies.count - width)).min { left, right in
-            func score(_ index: Int) -> (Int, Int) {
-                let db = Self.decibels(energies[index..<(index + width)].reduce(0, +) / Float(width))
-                return (Int((max(-65, db) * 10).rounded()), abs(index * step + Self.handoffHalfValley - offset))
-            }
-            return score(left) < score(right)
-        }
-        return best.map { start + $0 * step + Self.handoffHalfValley }
-    }
-
     private func quietCut(limit: Int) -> Int? {
         let dbs = frameLevels(from: chunkStart, to: limit, size: Self.frame) { Self.decibels(Self.energy($0)) }
         guard let speechDB = Self.speechDB(dbs) else { return nil }
@@ -187,8 +119,8 @@ struct MeetingChunker {
         let best = Self.quietRuns(dbs, from: Self.target / Self.frame, below: speechDB - Self.valleyDropDB)
             .filter { $0.count >= width }
             .min {
-                Self.valleyScore($0, width: width, levels: dbs, asEnergy: false)
-                    < Self.valleyScore($1, width: width, levels: dbs, asEnergy: false)
+                Self.valleyScore($0, width: width, levels: dbs)
+                    < Self.valleyScore($1, width: width, levels: dbs)
             }
         return best.map { chunkStart + ($0.lowerBound + $0.count / 2) * Self.frame }
     }
@@ -214,13 +146,11 @@ struct MeetingChunker {
         return runs
     }
 
-    private static func valleyScore(_ run: Range<Int>, width: Int, levels: [Float], asEnergy: Bool) -> (Int, Int) {
+    private static func valleyScore(_ run: Range<Int>, width: Int, levels: [Float]) -> (Int, Int) {
         let midpoint = run.lowerBound + run.count / 2
         let start = min(max(run.lowerBound, midpoint - width / 2), run.upperBound - width)
-        let window = levels[start..<(start + width)]
-        let mean = window.reduce(0) { $0 + (asEnergy ? $1 : max(-80, $1)) } / Float(width)
-        let score = asEnergy ? max(-65, decibels(mean)) * 2 : mean * 10
-        return (Int(score.rounded()), -run.count)
+        let mean = levels[start..<(start + width)].reduce(0) { $0 + max(-80, $1) } / Float(width)
+        return (Int((mean * 10).rounded()), -run.count)
     }
 
     private static func speechDB(_ levels: [Float]) -> Float? {

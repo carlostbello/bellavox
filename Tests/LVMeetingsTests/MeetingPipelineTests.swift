@@ -318,23 +318,6 @@ import Testing
         }
     }
 
-    @Test func systemHandoffsAreStoredAsMeetingSampleOffsets() async throws {
-        let origin = MeetingFixtures.origin
-        let handoff = origin.adding(seconds: 3.95)
-        let events = [
-            SourcedCaptureEvent(source: .systemAudio, event: .audio(PCMChunk(samples: [0.1], start: origin))),
-            SourcedCaptureEvent(source: .systemAudio, event: .remoteFloorHandoff(handoff)),
-            SourcedCaptureEvent(source: .systemAudio, event: .remoteFloorHandoff(handoff)),
-            SourcedCaptureEvent(source: .microphone, event: .remoteFloorHandoff(origin.adding(seconds: 5))),
-        ]
-        let store = MemoryMeetingStore()
-        let session = MeetingSession(store: store, capture: ScriptedMeetingCapture(events: events), clock: ManualClock(start: origin))
-        let id = try await session.start(title: "Floor test")
-        let stopped = try await session.stop()
-        #expect(stopped.header.systemFloorHandoffs == [63_200])
-        #expect(await store.headers[id]?.systemFloorHandoffs == [63_200])
-    }
-
     @Test func doubleStartIsRejected() async throws {
         let session = MeetingSession(store: MemoryMeetingStore(), capture: ScriptedMeetingCapture(events: []))
         try await session.start(title: "A", sources: [.microphone])

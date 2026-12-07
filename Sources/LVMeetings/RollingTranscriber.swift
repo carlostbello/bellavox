@@ -82,7 +82,6 @@ public actor RollingTranscriber {
         var chunks: [MeetingChunk] = []
         var cursor = 0
         var available = 0
-        var handoffsRead = 0
         var unavailable = false
         var incomplete = false
         var sealed = false
@@ -399,10 +398,6 @@ public actor RollingTranscriber {
 
         if let header = try? await store.meetingHeader(id) {
             track.transcript.gaps = SegmentBuilder.gaps(header, source: source)
-            if source == .systemAudio, let handoffs = header.systemFloorHandoffs {
-                for sample in handoffs.dropFirst(track.handoffsRead) { track.chunker.noteFloorHandoff(at: sample) }
-                track.handoffsRead = handoffs.count
-            }
         }
         guard passEpoch == epoch else { return .idle }
         if track.chunks.isEmpty { track.chunks = track.chunker.push([]) }

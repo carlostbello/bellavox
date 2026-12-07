@@ -256,8 +256,6 @@ public struct MeetingHeader: Sendable, Codable, Equatable {
     /// Number of automatic launch recovery attempts made for an interrupted recording (max 2).
     /// Optional so headers written before recovery existed decode with `nil`.
     public var recoveryAttempts: Int?
-    /// Confirmed remote speaker transitions, as canonical system-track sample offsets.
-    public var systemFloorHandoffs: [Int]?
     public init(id: MeetingID = MeetingID(), title: String, createdAt: Date = Date(), origin: HostTime, sources: [CaptureSourceID], gaps: [CaptureSourceID: [TimelineGap]] = [:], endedAt: Date? = nil, calendar: MeetingCalendarContext? = nil, notes: MeetingNotes? = nil, chapters: [MeetingChapter]? = nil, recoveryAttempts: Int? = nil) {
         self.id = id
         self.title = title

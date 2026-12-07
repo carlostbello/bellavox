@@ -89,25 +89,4 @@ import Testing
         #expect(result.map(\.start) == [0])
         #expect(result.first?.samples == audio)
     }
-
-    @Test func onlySystemHandoffsCutAndFlickerIsIgnored() {
-        var seed: UInt32 = 7
-        let audio = noise(3_500, -20, &seed) + noise(120, -70, &seed) + noise(5_000, -20, &seed)
-        let handoff = 3_950 * rate / 1_000
-        var system = MeetingChunker(source: .systemAudio)
-        system.noteFloorHandoff(at: handoff)
-        let result = chunks(audio, block: 1_024, using: &system)
-        #expect(result.count == 2)
-        #expect(result.first?.end == 3_560 * rate / 1_000)
-        #expect(result.first?.tail == 0)
-        #expect(result.last?.overlap == 0)
-
-        system.noteFloorHandoff(at: handoff)
-        system.noteFloorHandoff(at: handoff + rate / 2)
-        #expect(chunks(audio, block: 1_024, using: &system).count == 1)
-
-        var mic = MeetingChunker(source: .microphone)
-        mic.noteFloorHandoff(at: handoff)
-        #expect(chunks(audio, block: 1_024, using: &mic).count == 1)
-    }
 }

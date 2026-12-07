@@ -224,7 +224,6 @@ public struct MeetingFinalizer: Sendable {
         progress: (Double) -> Void
     ) async throws -> [TranscriptSegment] {
         var chunker = MeetingChunker(source: source)
-        for handoff in header.systemFloorHandoffs ?? [] { chunker.noteFloorHandoff(at: handoff) }
         var transcript = MeetingTrackTranscript(source: source)
         transcript.gaps = SegmentBuilder.gaps(header, source: source)
         var segments: [TranscriptSegment] = []

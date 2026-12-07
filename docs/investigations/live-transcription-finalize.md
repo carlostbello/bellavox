@@ -174,9 +174,9 @@ The baseline's window boundaries vary slightly with the rolling poll timing.
 The 28m42s synthetic recording was finalized from CAF with no live draft. The
 production offline finalizer made 192 real Parakeet calls in 27.5 seconds, with no
 decoder-limit failures, and published the derived transcript. Unit tests exercise
-decoder retries, draft recovery and Slack floor-switch timing. The Slack Accessibility
-adapter was built and tested at its capture and chunking boundaries. A live Slack
-huddle was outside this replay.
+decoder retries and draft recovery. Hex's remote-speaker hand-off cuts (fed by its Labs
+call-app speaker watchers, e.g. Slack huddle tiles) were not kept: BellaVox has no
+call-app watcher, so the chunker cuts on pauses, breath valleys and hard cuts only.
 
 Reproduce on macOS with the three named voices and the provisioned models. Use the
 same generated fixture for both builds. To measure a pre-B2 revision, copy the test
