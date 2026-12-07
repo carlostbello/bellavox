@@ -25,7 +25,14 @@ final class StatusItemController: NSObject, NSMenuDelegate {
     private var refresh: Task<Void, Never>?
     private var tracking = false
     private var icon: BrandMenuState?
-    private var shownModels: [String] = []
+    private struct ModelMenuRows {
+        let status: NSMenuItem
+        let download: NSMenuItem
+        let retry: NSMenuItem
+        let cancel: NSMenuItem
+        let delete: NSMenuItem
+    }
+    private var modelRows: [ModelKind: ModelMenuRows] = [:]
     private var shownTerms: [String]?
     private var shownChapters: (id: MeetingID, chapters: [MeetingChapter])?
 
@@ -54,6 +61,8 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         updateIcon()
         updateRows()
         observeMenuSources()
+        buildModelRows()
+        observeModels()
     }
 
     var isAvailable: Bool { statusItem.button != nil && statusItem.isVisible }
@@ -113,7 +122,8 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         state.warning = warning?.title
         state.meeting = meetingStatus
         state.dictation = model.isDictating ? .recording : model.dictationState.isBusy ? .processing : .idle
-        state.speechReady = model.asrStatus == .ready
+        state.speechReady = model.asrStatus == .ready && !model.removingModels.contains(.asr)
+        state.modelDownloadPercent = modelDownloadPercent
         state.hasResult = model.hasLastResult || !model.history.isEmpty
         state.hasHistory = !model.history.isEmpty
         state.hasMeetingTranscript = lastTranscript != nil
@@ -244,21 +254,61 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         _ = add("Manage Vocabulary…", to: vocabulary) { [model] in model.openVocabulary() }
     }
 
-    private func updateModels() {
-        let speech = model.services.assetStore?.manifest.components.filter { $0.kind == .asr } ?? []
-        let titles = speech.map { $0.id.localizedCaseInsensitiveContains("parakeet") ? "Parakeet" : $0.id }
-        let available = titles.isEmpty ? ["Parakeet"] : titles
-        if available != shownModels {
-            shownModels = available
-            clear(models)
-            for title in available {
-                _ = add(title, to: models) { [model] in model.openDesktop(.models) }
-            }
-            models.addItem(.separator())
-            _ = add("Manage Models…", to: models) { [model] in model.openDesktop(.models) }
+    private var modelDownloadPercent: Int? {
+        guard let progress = model.modelPreparation.progress, progress.overallTotal > 0 else { return nil }
+        return progress.overallPercent
+    }
+
+    private func observeModels() {
+        withObservationTracking {
+            updateModels()
+            var state = StatusMenu()
+            state.modelDownloadPercent = modelDownloadPercent
+            apply(state[.speechModel], to: .speechModel)
+        } onChange: { [weak self] in
+            Task { @MainActor in self?.observeModels() }
         }
-        let state: NSControl.StateValue = model.asrStatus == .ready ? .on : .off
-        if let active = models.items.first, active.state != state { active.state = state }
+    }
+
+    private func buildModelRows() {
+        for kind in ModelKind.allCases {
+            let status = NSMenuItem(title: AppModel.componentName(kind), action: nil, keyEquivalent: "")
+            status.isEnabled = false
+            models.addItem(status)
+            let download = add("Download", to: models) { [model] in model.downloadModels([kind]) }
+            let retry = add("Retry", to: models) { [model] in model.downloadModels([kind]) }
+            let cancel = add("Cancel", to: models) { [model] in model.modelPreparation.cancel() }
+            let delete = add("Delete…", to: models) { [model] in model.confirmDeleteModel(kind) }
+            for item in [download, retry, cancel, delete] { item.indentationLevel = 1 }
+            modelRows[kind] = ModelMenuRows(status: status, download: download, retry: retry, cancel: cancel, delete: delete)
+            models.addItem(.separator())
+        }
+        _ = add("Manage Models…", to: models) { [model] in model.openDesktop(.models) }
+    }
+
+    private func updateModels() {
+        for (kind, rows) in modelRows {
+            let state = model.modelState(kind)
+            let title = "\(AppModel.componentName(kind)) · \(state.label)"
+            if rows.status.title != title { rows.status.title = title }
+            rows.download.isHidden = state != .missing
+            // Include the download's size in the menu before starting it.
+            let downloadTitle = "Download (\(model.modelSize(kind)))"
+            if rows.download.title != downloadTitle { rows.download.title = downloadTitle }
+            rows.download.isEnabled = model.canModifyModels
+            rows.retry.isEnabled = model.canModifyModels
+            if case .error(let message) = state {
+                rows.retry.isHidden = false
+                rows.status.toolTip = message
+            } else {
+                rows.retry.isHidden = true
+                rows.status.toolTip = nil
+            }
+            let active = model.modelPreparation.progress?.kind ?? model.modelPreparation.requested.first
+            rows.cancel.isHidden = kind != active || !model.modelPreparation.requested.contains(kind)
+            rows.delete.isHidden = !model.canDelete(kind)
+            rows.delete.isEnabled = model.canRemoveModel
+        }
     }
 
     private func rebuildSections() {

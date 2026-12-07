@@ -37,8 +37,29 @@ final class EngineHost {
 
     /// Loads the requested engines; failures are reported through status only.
     func prewarm(_ kinds: Set<ModelKind>) {
-        if kinds.contains(.asr) { _ = try? loadedASR() }
-        if kinds.contains(.diarizer) { _ = try? loadedDiarizer() }
+        for kind in ModelKind.allCases where kinds.contains(kind) { try? prewarmModel(kind) }
+    }
+
+    func unload(_ kind: ModelKind) {
+        switch kind {
+        case .asr: unloadASR()
+        case .diarizer: unloadDiarizer()
+        }
+    }
+
+    func prewarmModel(_ kind: ModelKind) throws {
+        switch kind {
+        case .asr: _ = try loadedASR()
+        case .diarizer: _ = try loadedDiarizer()
+        }
+    }
+
+    private func unloadASR() {
+        guard let engine = asr else { return }
+        engine.unload()
+        asr = nil
+        LVLog.inference.info("asr engine unloaded")
+        if diarizer == nil { status.publish(.cold) }
     }
 
     /// Whether a diarizer engine is currently resident (worker thread only).

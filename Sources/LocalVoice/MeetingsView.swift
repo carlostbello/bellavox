@@ -479,7 +479,7 @@ struct MeetingEditorView: View {
             notices.append(("person.3", "The \(names) track used all four speaker slots. Some speakers may share a label."))
         }
         if model.diarizerStatus != .ready {
-            notices.append(("person.2.slash", "Import Sortformer in Speech Models for speaker labels."))
+            notices.append(("person.2.slash", "Download Sortformer in Speech Models for speaker labels."))
         }
         return notices
     }

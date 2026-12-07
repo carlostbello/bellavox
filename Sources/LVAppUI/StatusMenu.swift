@@ -48,6 +48,7 @@ public struct StatusMenu {
     public var meeting: Meeting = .idle
     public var dictation: Dictation = .idle
     public var speechReady = true
+    public var modelDownloadPercent: Int?
     public var hasResult = false
     public var hasHistory = false
     public var hasMeetingTranscript = false
@@ -107,7 +108,7 @@ public struct StatusMenu {
         case .browseHistory:
             return Item(shortcuts.enhanced ? "Paste from History…" : "Copy from History…", visible: hasHistory)
         case .copyMeeting: return Item("Copy Last Meeting Transcript", visible: hasMeetingTranscript)
-        case .speechModel: return Item("Speech Model")
+        case .speechModel: return Item(modelDownloadPercent.map { "Speech Model · \($0)%" } ?? "Speech Model")
         case .vocabulary: return Item("Vocabulary")
         case .history: return Item("History…")
         case .meetings: return Item("Meetings…")

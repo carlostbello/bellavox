@@ -1,6 +1,7 @@
 import AppKit
 import LVAppUI
 import LVCore
+import LVModelAssets
 import Observation
 import SwiftUI
 
@@ -42,7 +43,15 @@ struct OnboardingView: View {
     @FocusState private var practiceFocused: Bool
 
     private var flow: OnboardingNavigation { model.onboarding }
-    private var speechReady: Bool { model.asrStatus == .ready && model.modelVerification[.asr] == .verified }
+    private var speechReady: Bool {
+        #if DEBUG
+        if let state = model.modelStatesForQA?[.asr] {
+            if case .installed = state { return true }
+            return false
+        }
+        #endif
+        return model.asrStatus == .ready && model.speechModelLoaded
+    }
     private var essentialsReady: Bool { model.microphonePermission == .granted && speechReady }
     private var setupReady: Bool {
         #if DEBUG
@@ -90,6 +99,8 @@ struct OnboardingView: View {
         .background(Color(nsColor: .windowBackgroundColor))
         .task(id: flow.step) {
             if flow.step == .setup {
+                model.startSetupDownload()
+                model.prewarmIfReady()
                 await model.refreshSetupStatus()
                 model.verifyModels()
             }
@@ -140,17 +151,22 @@ struct OnboardingView: View {
                 setupRow("Speech model", icon: "waveform", detail: "Transcribe offline with Parakeet.") {
                     if speechReady {
                         checkmark
-                    } else if model.modelVerification[.asr] == .verifying || model.importing.contains(.asr) {
-                        ProgressView().controlSize(.small).accessibilityLabel("Verifying speech model")
-                    } else {
-                        Button("Import Models…") { model.importModelsFolder() }.disabled(!model.importing.isEmpty)
+                    } else if !model.modelStatesAreSimulated && model.loadingModels.contains(.asr) {
+                        ProgressView().controlSize(.small).accessibilityLabel("Loading speech model")
                     }
                 }
             }
             .padding(.horizontal, 12)
             .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 10))
+            downloadStatus
             if let message = model.importMessage, !speechReady {
                 Text(message).font(.caption).foregroundStyle(.secondary).lineLimit(2).help(message)
+            }
+            HStack {
+                Button("Import Models Folder…") { model.importModelsFolder() }
+                    .buttonStyle(.link)
+                    .disabled(model.modelPreparation.isBusy || !model.canModifyModels)
+                Spacer()
             }
             Spacer(minLength: 4)
             HStack {
@@ -162,6 +178,59 @@ struct OnboardingView: View {
                     Button("Continue in Copy Mode") { flow.copyModeAccepted = true }
                 } else {
                     Button("Finish Later") { model.windows.close(id: AppModel.onboardingWindowID) }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder private var downloadStatus: some View {
+        let states = ModelKind.allCases.map { ($0, model.modelState($0)) }
+        if let (kind, state) = states.first(where: {
+            switch $0.1 {
+            case .downloading, .verifying, .queued: true
+            case .working, .installed, .missing, .error: false
+            }
+        }) {
+            VStack(alignment: .leading, spacing: 5) {
+                HStack {
+                    let name = AppModel.componentName(kind)
+                    if case .downloading(let progress) = state {
+                        Text("Downloading \(name) · \(progress.overallPercent)% overall").font(.callout)
+                    } else {
+                        Text("\(name) · \(state.label)").font(.callout)
+                    }
+                    Spacer()
+                    if model.modelPreparation.requested.contains(kind) || model.modelStatesAreSimulated {
+                        Button("Cancel") { model.modelPreparation.cancel() }.controlSize(.small)
+                    }
+                }
+                if case .downloading(let progress) = state {
+                    ModelDownloadMeter(progress: progress, overall: true)
+                }
+            }
+        } else if let (kind, state) = states.first(where: { if case .error = $0.1 { true } else { false } }),
+                  case .error(let message) = state {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("\(AppModel.componentName(kind)) · Error").font(.callout)
+                    Text(message).font(.caption).foregroundStyle(.secondary).lineLimit(2).help(message)
+                }
+                Spacer()
+                Button("Retry") { model.downloadSetupModels() }.controlSize(.small)
+                    .disabled(!model.canModifyModels)
+            }
+        } else {
+            let missing = states.filter { $0.1 == .missing }.map(\.0)
+            if !missing.isEmpty {
+                HStack {
+                    let sizes = missing.map { model.modelSize($0) }.joined(separator: " + ")
+                    Text("Model downloads · \(sizes)").font(.caption).foregroundStyle(.secondary)
+                    Spacer()
+                    Button(missing.count == 1 ? "Download \(AppModel.componentName(missing[0]))" : "Download Models") {
+                        model.downloadSetupModels()
+                    }
+                    .controlSize(.small)
+                    .disabled(!model.canModifyModels)
                 }
             }
         }
@@ -262,50 +331,69 @@ struct OnboardingView: View {
     }
 }
 
-// Hex src/rune_ui/models.rs.
+struct ModelDownloadMeter: View {
+    let progress: ModelDownloader.Progress
+    var overall = false
+
+    var body: some View {
+        let bytes = overall ? progress.overallBytes : progress.bytes
+        let total = overall ? progress.overallTotal : progress.total
+        ProgressView(value: Double(bytes), total: Double(max(1, total))) {
+            Text("\(AppModel.byteCount(bytes)) of \(AppModel.byteCount(total))")
+                .font(.caption).foregroundStyle(.secondary).monospacedDigit()
+        }
+        .accessibilityLabel(overall ? "Total model download" : "Model download")
+    }
+}
+
+// Hex src/rune_ui/picker/list.rs.
 struct SpeechModelSettings: View {
     let model: AppModel
 
     var body: some View {
         SettingsGroup(title: "Local Models") {
-            SettingsRow("Parakeet", detail: "Speech recognition for dictation and meetings.") {
-                status(model.asrStatus, kind: .asr)
-            }
-            SettingsRow("Sortformer", detail: "Speaker labels in meeting transcripts.") {
-                status(model.diarizerStatus, kind: .diarizer)
-            }
+            component(.asr, detail: "Speech recognition for dictation and meetings.")
+            component(.diarizer, detail: "Speaker labels in meeting transcripts.")
             HStack {
                 Button("Import Models Folder…") { model.importModelsFolder() }
-                    .disabled(!model.importing.isEmpty)
-                Button("Verify Integrity") {
-                    model.refreshModelStatus()
-                    model.verifyModels(force: true)
-                }
-                .disabled(!model.importing.isEmpty || model.modelVerification.values.contains(.verifying))
-                if !model.importing.isEmpty { ProgressView().controlSize(.small) }
+                    .buttonStyle(.link)
+                    .disabled(model.modelPreparation.isBusy || !model.canModifyModels)
+                Button("Verify Integrity") { model.verifyModels(force: true) }
+                    .disabled(model.modelPreparation.isBusy || !model.canModifyModels || model.modelVerification.values.contains(.verifying))
             }
             .padding(.vertical, 10)
             if let message = model.importMessage {
                 Text(message).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
             }
-            Text("Import the model files from a local folder.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
         }
-        .task {
-            model.refreshModelStatus()
-            model.verifyModels()
-        }
+        .task { model.verifyModels() }
     }
 
-    private func status(_ status: ModelAssetStatus, kind: ModelKind) -> some View {
-        let label = switch (status, model.modelVerification[kind]) {
-        case (.notProvisioned, _): "Missing"
-        case (.invalid, _), (_, .failed): "Invalid"
-        case (_, .verifying): "Verifying…"
-        case (_, .verified): "Verified"
-        case (.ready, _): "Installed"
+    @ViewBuilder private func component(_ kind: ModelKind, detail: String) -> some View {
+        let state = model.modelState(kind)
+        SettingsRow(AppModel.componentName(kind), detail: detail) {
+            Text(state.label).foregroundStyle(.secondary).font(.callout).monospacedDigit()
+            switch state {
+            case .missing:
+                Button("Download") { model.downloadModels([kind]) }.disabled(!model.canModifyModels)
+            case .error:
+                Button("Retry") { model.downloadModels([kind]) }.disabled(!model.canModifyModels)
+            case .downloading:
+                Button("Cancel") { model.modelPreparation.cancel() }
+            case .verifying where model.modelPreparation.requested.contains(kind) || model.modelStatesAreSimulated:
+                Button("Cancel") { model.modelPreparation.cancel() }
+            case .installed, .verifying, .working, .queued: EmptyView()
+            }
+            if model.canDelete(kind) || (model.modelStatesAreSimulated && state == .installed(model.modelSize(kind))) {
+                Button("Delete…") { model.confirmDeleteModel(kind) }.disabled(!model.canRemoveModel)
+            }
         }
-        return Text(label).foregroundStyle(.secondary).font(.callout)
+        if case .downloading(let progress) = state {
+            ModelDownloadMeter(progress: progress).padding(.vertical, 7)
+        }
+        if case .error(let message) = state {
+            Text(message).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+                .padding(.vertical, 7)
+        }
     }
 }

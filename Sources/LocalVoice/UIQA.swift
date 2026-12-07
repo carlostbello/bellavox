@@ -2,6 +2,7 @@
 import AppKit
 import LVCore
 import LVDictation
+import LVModelAssets
 import LVOverlay
 import SwiftUI
 
@@ -120,6 +121,10 @@ enum UIQA {
                 try? data?.write(to: out.appendingPathComponent("report.json"))
                 return
             }
+            if ProcessInfo.processInfo.environment["LV_UI_QA_ONLY"] == "model-downloads" {
+                await checkModelDownloads()
+                return
+            }
             await UIQA.seed(model)
             await model.reloadHistory()
             await pump(1)
@@ -138,6 +143,7 @@ enum UIQA {
 
             await checkDesktop()
             await checkOnboarding()
+            await checkModelDownloads()
             model.windows.close(id: WindowManager.mainID)
             await pump()
             await checkOverlays()
@@ -258,6 +264,45 @@ enum UIQA {
             ])
             model.windows.close(id: AppModel.onboardingWindowID)
             model.onboarding.setupReadyForQA = nil
+        }
+
+        func checkModelDownloads() async {
+            await pump()
+            model.onboarding.setupReadyForQA = false
+            let installed = SpeechModelState.installed(model.modelSize(.asr))
+            let asrBytes: Int64 = 464_413_247
+            let allBytes: Int64 = 719_663_541
+            let transferring = ModelDownloader.Progress(
+                kind: .asr, stage: .downloading, bytes: 173_400_000, total: asrBytes,
+                overallBytes: 173_400_000, overallTotal: allBytes
+            )
+            let scenarios: [(String, SpeechModelState, SpeechModelState)] = [
+                ("available", .missing, .missing),
+                ("downloading", .downloading(transferring), .queued),
+                ("verifying", .verifying, .queued),
+                ("error", .error("Could not reach the model server. Check your connection, then retry. Download progress is kept."), .missing),
+                ("installed", installed, .installed(model.modelSize(.diarizer))),
+            ]
+            model.openOnboarding()
+            model.onboarding.step = .setup
+            for (name, asr, diarizer) in scenarios {
+                model.modelStatesForQA = [.asr: asr, .diarizer: diarizer]
+                await pump(0.35)
+                if let window = model.windows.window(id: AppModel.onboardingWindowID) {
+                    snapshot(window, "onboarding-model-\(name)")
+                }
+            }
+            model.windows.close(id: AppModel.onboardingWindowID)
+            model.openDesktop(.models)
+            for (name, asr, diarizer) in scenarios {
+                model.modelStatesForQA = [.asr: asr, .diarizer: diarizer]
+                await pump(0.35)
+                if let window = model.windows.window(id: WindowManager.mainID) {
+                    snapshot(window, "speech-models-\(name)")
+                }
+            }
+            model.onboarding.setupReadyForQA = nil
+            model.modelStatesForQA = nil
         }
 
         func checkWindow(_ id: String, name: String, open: () -> Void) async {

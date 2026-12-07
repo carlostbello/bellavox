@@ -1,16 +1,18 @@
 import Foundation
 import LVCore
 import LVModelAssets
+import Synchronization
 
 enum AssetsCommand {
     static func run(_ args: [String]) async -> Int32 {
         switch args.first {
         case "list": return list(Array(args.dropFirst()))
         case "verify": return verify(Array(args.dropFirst()))
+        case "download": return await download(Array(args.dropFirst()))
         case "status": return status(Array(args.dropFirst()))
         case "import": return importFolder(Array(args.dropFirst()))
         default:
-            printError("usage: lvtool assets list|verify|status|import (see `lvtool help`)")
+            printError("usage: lvtool assets list|verify|status|download|import (see `lvtool help`)")
             return 64
         }
     }
@@ -73,7 +75,7 @@ enum AssetsCommand {
             print("\(kind.rawValue): verifying \(component.files.count) files, \(total) bytes in \(location)")
             let started = Date()
             do {
-                let verified = try store.verify(kind)
+                let verified = try store.verify(kind, useReceipt: false)
                 let seconds = Date().timeIntervalSince(started)
                 print("\(kind.rawValue): OK \(verified.component.source.repo)@\(verified.component.source.revision) (\(String(format: "%.1f", seconds)) s)")
             } catch {
@@ -100,6 +102,74 @@ enum AssetsCommand {
             }
         }
         return firstFailure
+    }
+
+    static func download(_ args: [String]) async -> Int32 {
+        let usage = "usage: lvtool assets download [--kind asr|diarizer|all] [--into <root>] [--manifest <path>]"
+        if args.contains("--help") || args.contains("-h") {
+            print(usage)
+            return 0
+        }
+        let flags: Set<String> = ["--kind", "--into", "--manifest"]
+        let valid = args.filter { $0.hasPrefix("--") }.allSatisfy { argument in
+            let flag = String(argument.prefix(while: { $0 != "=" }))
+            guard flags.contains(flag), let value = argValue(args, flag) else { return false }
+            return !value.isEmpty && !value.hasPrefix("--")
+        }
+        guard valid, positionalArgs(args, valueFlags: flags).isEmpty else {
+            printError(usage)
+            return 64
+        }
+        let kinds: [ModelKind]
+        switch argValue(args, "--kind") {
+        case nil where !hasFlag(args, "--kind"), "all": kinds = ModelKind.allCases
+        case "asr": kinds = [.asr]
+        case "diarizer": kinds = [.diarizer]
+        default:
+            printError("error: --kind must be asr, diarizer or all")
+            return 64
+        }
+        guard let manifestStore = loadStore(args) else { return 6 }
+        let path = argValue(args, "--into") ?? ProcessInfo.processInfo.environment["LV_MODELS_DIR"]
+        let root = path.flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0, isDirectory: true) }
+            ?? ModelAssetStore.userModelsDirectory()
+        let store = ModelAssetStore(manifest: manifestStore.manifest, searchRoots: [root], allowCandidate: true)
+        let downloader = ModelDownloader(store: store)
+        let last = Mutex("")
+        signal(SIGINT, SIG_IGN)
+        let interrupt = DispatchSource.makeSignalSource(signal: SIGINT)
+        let task = Task {
+            try await downloader.download(kinds) { progress in
+                let label = progress.stage == .verifying ? "verifying" : "downloading \(progress.percent)%"
+                let key = "\(progress.kind.rawValue): \(label)"
+                last.withLock { previous in
+                    if progress.resumedBytes > 0 {
+                        printError("\(progress.kind.rawValue): HTTP 206, resumed file from \(progress.resumedBytes) bytes")
+                    }
+                    guard previous != key else { return }
+                    previous = key
+                    printError("\(key) (\(progress.overallBytes)/\(progress.overallTotal) bytes overall)")
+                }
+            } installed: { component in
+                print("installed and verified \(component.component.kind.rawValue) at \(component.directory.path)")
+            }
+        }
+        interrupt.setEventHandler { task.cancel() }
+        interrupt.resume()
+        defer {
+            interrupt.cancel()
+            signal(SIGINT, SIG_DFL)
+        }
+        do {
+            try await task.value
+            return 0
+        } catch is CancellationError {
+            printError("Download canceled. Retry to resume.")
+            return 130
+        } catch {
+            printError(ModelDownloader.message(for: error))
+            return exitCode(for: error)
+        }
     }
 
     static func importFolder(_ args: [String]) -> Int32 {
