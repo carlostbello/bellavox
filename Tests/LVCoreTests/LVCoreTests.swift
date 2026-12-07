@@ -122,7 +122,7 @@ struct ContractTypeTests {
         #expect(settings.hotkey.pasteLastPickerShortcut)
         #expect(settings.appleIntelligenceCleanup && settings.historyRetentionDays == 7 && !settings.restoreClipboard)
         #expect(settings.dictationStyle == .polished)
-        #expect(settings.removeFillerWords && settings.spokenFormatting)
+        #expect(!settings.removeFillerWords && !settings.spokenFormatting && !settings.output.spokenNumbers)
         #expect(settings.hideOverlaysFromScreenSharing && settings.offerToRecordCalls)
         #expect(!settings.onboardingCompleted)
         #expect(settings.copyShortcut == CopyShortcutConfiguration())

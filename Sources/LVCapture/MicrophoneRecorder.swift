@@ -68,23 +68,25 @@ public actor MicrophoneRecorder: DictationRecording {
 
     public func finish(_ job: JobID, releasedAt: HostTime) async throws -> AudioSpan {
         guard currentJob == job, let pressedAt = jobPressedAt else { throw CaptureError.jobMismatch }
-        let end = min(
-            releasedAt.adding(seconds: config.releaseTailSeconds),
-            pressedAt.adding(seconds: config.maxDictationSeconds)
-        )
-        // Wait (bounded) until the release tail has actually been captured.
-        let deadline = clock.now().adding(seconds: config.releaseTailSeconds + 0.5)
-        var iterations = 0
-        while host != nil, iterations < 200, currentJob == job, !Task.isCancelled {
-            iterations += 1
-            let latest = await processor.run { p -> HostTime? in
+        let limit = pressedAt.adding(seconds: config.maxDictationSeconds)
+        let base = config.releaseTailSeconds
+        var tail = base
+        let started = ContinuousClock.now
+        while host != nil, currentJob == job, !Task.isCancelled {
+            let decision = await processor.run { p in
                 p.drain()
-                return p.latestTime
+                return p.releaseTail(at: releasedAt, baseSeconds: base)
             }
-            if let latest, latest >= end { break }
-            if clock.now() >= deadline { break }
-            try? await Task.sleep(for: .milliseconds(10))
+            switch decision {
+            case .through(let seconds): tail = seconds
+            case .waiting(let bound): tail = bound
+            }
+            if case .through = decision { break }
+            let elapsed = started.duration(to: .now)
+            if elapsed >= .seconds(tail + 0.1) { break }
+            try await Task.sleep(for: .milliseconds(10))
         }
+        let end = min(releasedAt.adding(seconds: tail), limit)
         // The actor may have been re-entered (cancel / a new begin) while waiting.
         guard currentJob == job else { throw CaptureError.jobMismatch }
         try Task.checkCancellation()
@@ -177,6 +179,7 @@ final class DictationProcessor: @unchecked Sendable {
 
     init(config: CaptureConfig, clock: any HostClock, meter: LevelMeter) {
         self.timeline = DictationTimeline(config: config)
+        assembler.discontinuityTolerance = 0.002
         self.clock = clock
         self.meter = meter
     }
@@ -199,7 +202,9 @@ final class DictationProcessor: @unchecked Sendable {
 
     // MARK: On `queue`
 
-    var latestTime: HostTime? { timeline.latestTime }
+    func releaseTail(at time: HostTime, baseSeconds: Double) -> ReleaseVoiceTrack.Decision {
+        timeline.releaseTail(at: time, baseSeconds: baseSeconds)
+    }
     var reachedMaximum: Bool { timeline.reachedMaximum }
 
     func attach(_ newRing: StampedSampleRing) {

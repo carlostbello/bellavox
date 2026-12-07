@@ -36,9 +36,12 @@ public struct ASROptions: Sendable, Equatable {
     public var allowLongForm: Bool
     /// RMS (linear) below which the whole span is treated as silence and not sent to the model.
     public var silenceRMSThreshold: Float
-    public init(allowLongForm: Bool = true, silenceRMSThreshold: Float = 0.003) {
+    /// Active vocabulary terms whose casing is protected at pause boundaries.
+    public var seamTerms: [String]
+    public init(allowLongForm: Bool = true, silenceRMSThreshold: Float = 0.003, seamTerms: [String] = []) {
         self.allowLongForm = allowLongForm
         self.silenceRMSThreshold = silenceRMSThreshold
+        self.seamTerms = seamTerms
     }
 }
 

@@ -159,3 +159,73 @@ import Testing
         #expect(span.gaps == [TimelineGap(start: at(1), end: at(1.5), reason: .deviceChanged)])
     }
 }
+
+@Suite struct DictationDropoutAndTailTests {
+    let origin = HostTime(nanos: 10_000_000_000)
+    func at(_ seconds: Double) -> HostTime { origin.adding(seconds: seconds) }
+
+    @Test(arguments: [0.01, 0.15, 0.25])
+    func padsShortGapsAndTrimsOverlappingBlocks(gap: Double) throws {
+        var timeline = DictationTimeline(preRollSeconds: 0, maxDictationSeconds: 3)
+        let job = JobID()
+        timeline.begin(job, pressedAt: origin)
+        timeline.append(Array(repeating: 1, count: 1_600), start: origin, startsSegment: false)
+        let resume = at(0.1 + gap)
+        timeline.append(Array(repeating: 2, count: 1_600), start: resume, startsSegment: true)
+        timeline.append(Array(repeating: 3, count: 1_600), start: at(0.15 + gap), startsSegment: true)
+        let span = try timeline.finish(job, end: at(1))
+        let padding = Int((gap * 16_000).rounded())
+        let expected: [Float] = Array(repeating: 1, count: 1_600) + Array(repeating: 0, count: padding)
+            + Array(repeating: 2, count: 1_600) + Array(repeating: 3, count: 800)
+        #expect(span.samples == expected)
+        #expect(span.gaps == [TimelineGap(start: at(0.1), end: resume, reason: .interrupted)])
+    }
+
+    @Test func overlapWhollyContainedInThePreviousBlockDoesNotAdvanceTheTimeline() throws {
+        var timeline = DictationTimeline(preRollSeconds: 0, maxDictationSeconds: 3)
+        let job = JobID()
+        timeline.begin(job, pressedAt: origin)
+        let original: [Float] = Array(repeating: 1, count: 2_000)
+        timeline.append(original, start: origin, startsSegment: false)
+        timeline.append(Array(repeating: 2, count: 800), start: at(0.025), startsSegment: true)
+        #expect(timeline.latestTime == at(0.125))
+        #expect(try timeline.finish(job, end: at(1)).samples == original)
+    }
+
+    @Test func voiceThroughReleaseKeepsTheLastWordAndFinishesAfterSilence() throws {
+        var timeline = DictationTimeline(preRollSeconds: 0, maxDictationSeconds: 3)
+        let job = JobID()
+        timeline.begin(job, pressedAt: origin)
+        timeline.append(Signals.silence(seconds: 0.2), start: origin, startsSegment: false)
+        timeline.append(Signals.sine(frequency: 200, seconds: 1.02, amplitude: 0.05), start: at(0.2), startsSegment: false)
+        #expect(timeline.releaseTail(at: at(1), baseSeconds: 0.2) == .waiting(0.6))
+        timeline.append(Signals.sine(frequency: 200, seconds: 0.14, amplitude: 0.005), start: at(1.22), startsSegment: false)
+        timeline.append(Signals.silence(seconds: 0.18), start: at(1.36), startsSegment: false)
+        let decision = timeline.releaseTail(at: at(1), baseSeconds: 0.2)
+        guard case .through(let tail) = decision else {
+            Issue.record("The tail did not settle after 160 ms of quiet")
+            return
+        }
+        #expect(abs(tail - 0.52) < 0.000_01)
+        #expect(try timeline.finish(job, end: at(1 + tail)).samples.count == 24_320)
+    }
+
+    @Test func quietTailShortensOnlyAfterFreshFramesHaveArrived() {
+        var timeline = DictationTimeline(preRollSeconds: 0, maxDictationSeconds: 3)
+        timeline.begin(JobID(), pressedAt: origin)
+        timeline.append(Signals.silence(seconds: 0.2), start: origin, startsSegment: false)
+        timeline.append(Signals.sine(frequency: 200, seconds: 0.4), start: at(0.2), startsSegment: false)
+        timeline.append(Signals.silence(seconds: 0.44), start: at(0.6), startsSegment: false)
+        #expect(timeline.releaseTail(at: at(1), baseSeconds: 0.2) == .waiting(0.2))
+        timeline.append(Signals.silence(seconds: 0.02), start: at(1.04), startsSegment: false)
+        #expect(timeline.releaseTail(at: at(1), baseSeconds: 0.2) == .through(0.04))
+    }
+
+    @Test func continuousSpeechCapsAtSixHundredMilliseconds() {
+        var timeline = DictationTimeline(preRollSeconds: 0, maxDictationSeconds: 3)
+        timeline.begin(JobID(), pressedAt: origin)
+        timeline.append(Signals.silence(seconds: 0.2), start: origin, startsSegment: false)
+        timeline.append(Signals.sine(frequency: 200, seconds: 1.4), start: at(0.2), startsSegment: false)
+        #expect(timeline.releaseTail(at: at(1), baseSeconds: 0.2) == .through(0.6))
+    }
+}

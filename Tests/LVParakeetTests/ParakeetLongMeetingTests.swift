@@ -16,13 +16,12 @@ struct ParakeetLongMeetingTests {
     }
 
     /// Unit lengths at every window-plan edge: below / at / above one 80 ms frame (the shortest
-    /// trailing unit the planner can emit is ~801 samples), the single-window limit (14.4 s),
-    /// the model input (15 s), ownership multiples plus one sample, and the 30 s unit maximum.
+    /// trailing unit the planner can emit is ~801 samples), the 15 s model window,
+    /// the overlapping hard-cut edges and the 30 s unit maximum.
     static let edgeLengths: [Int] = [
         801, 1_279, 1_280, 1_281, 1_600, 2_559, 2_560, 2_561, 4_000, 8_000, 16_000,
         25_600, 25_601, 230_399, 230_400, 230_401, 231_680, 239_999, 240_000, 240_001,
-        179_200 + 25_600 + 1, 358_400, 358_401, 358_400 + 1_280, 383_999, 384_000, 409_600, 409_601,
-        479_999, 480_000,
+        358_400, 358_401, 383_999, 384_000, 409_600, 409_601, 469_760, 469_761, 479_999, 480_000,
     ]
 
     @Test(.enabled(if: IntegrationEnvironment.hasModels))
@@ -80,11 +79,9 @@ struct ParakeetLongMeetingTests {
     /// One whole synthetic 28 min 42 s track, cut into ≤ 30 s units by the same rule as
     /// `ASRUnitPlanner.units` (quietest 100 ms frame in the last 5 s), every unit decoded.
     ///
-    /// On this host the real export hits `decodeLimitExceeded` on one unit (a zero-duration
-    /// symbol loop on one encoder frame near the end of its last window), which used to fail a
-    /// whole meeting finalize. The test applies `MeetingFinalizer`'s recovery rule (split at the
-    /// quietest frame in the middle half, recurse, skip pieces ≤ 4 s) and requires that only
-    /// that typed error ever occurs and that recovery leaves at most a few seconds untranscribed.
+    /// A zero-duration symbol burst previously failed one unit on this host. The decoder now
+    /// advances that frame, and the test still applies `MeetingFinalizer`'s split-and-retry rule
+    /// if the total iteration safety budget ever trips.
     /// Opt-in (`LV_LONG_TESTS=1`): about 30 s of model time.
     @Test(.enabled(if: IntegrationEnvironment.hasModels && ProcessInfo.processInfo.environment["LV_LONG_TESTS"] != nil))
     func everyUnitOfA28Minute42SecondSyntheticTrackDecodesOrRecoversBySplitting() throws {

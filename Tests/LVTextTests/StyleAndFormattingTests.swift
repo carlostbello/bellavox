@@ -16,12 +16,12 @@ import Testing
         #expect(apply("so, um, I think we should, uh, ship it") == "So, I think we should, ship it")
         #expect(apply("um hello there") == "Hello there")
         #expect(apply("we are done, uh.") == "We are done.")
-        #expect(apply("Umm, erm, hmm let's go") == "Let's go")
+        #expect(apply("Umm, erm, hmm let's go") == "Hmm let's go")
     }
 
     @Test func keepsWordsThatOnlyLookLikeFillers() {
         #expect(apply("the umbrella and uh-huh and summer") == "The umbrella and uh-huh and summer")
-        #expect(apply("hmmm") == "")
+        #expect(apply("hmmm") == "Hmmm")
     }
 
     @Test func fillersStayWhenDisabled() {
@@ -64,10 +64,10 @@ import Testing
 
     // MARK: Vocabulary
 
-    @Test func spellAsWithoutMisheardFixesCasing() {
+    @Test func spellAsWithoutMisheardKeepsExistingCase() {
         let dict = [DictionaryEntry(heard: "", replacement: "iPhone"), DictionaryEntry(heard: "  ", replacement: "macOS")]
-        #expect(apply("my iphone runs MACOS", dict) == "My iPhone runs macOS")
-        #expect(apply("iphone first", dict) == "iPhone first")
+        #expect(apply("my iphone runs MACOS", dict) == "My iphone runs MACOS")
+        #expect(apply("iphone first", dict) == "iphone first")
     }
 
     @Test func totalOnOddInput() {

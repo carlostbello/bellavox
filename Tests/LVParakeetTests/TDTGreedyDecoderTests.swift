@@ -52,24 +52,24 @@ final class CallCounter {
         #expect(model.jointFrames == [0, 0, 0])
     }
 
-    @Test func perFrameSymbolCapIsATypedError() throws {
-        let tenThenBlank = ScriptedStepModel(Array(repeating: (7, Float(0.9), 0), count: 10) + [(1024, 0.9, 1)])
-        let ok = try decoder.decode(tenThenBlank, validFrames: 1, window: 3) { false }
-        #expect(ok.count == 10)
-
-        let eleven = ScriptedStepModel(Array(repeating: (7, Float(0.9), 0), count: 11))
-        #expect(throws: InferenceError.decodeLimitExceeded(window: 3)) {
-            try decoder.decode(eleven, validFrames: 1, window: 3) { false }
-        }
-        #expect(eleven.predictorTokens.count == 10)
+    @Test func perFrameSymbolCapAdvancesAndResetsWithoutDiscardingTheWindow() throws {
+        let burst = Array(repeating: (7, Float(0.9), 0), count: 10)
+        let model = ScriptedStepModel(burst + burst + [(8, 0.9, 1)])
+        let out = try decoder.decode(model, validFrames: 3, window: 3) { false }
+        let frames = Array(repeating: 0, count: 10) + Array(repeating: 1, count: 10) + [2]
+        #expect(model.jointFrames == frames)
+        #expect(out.map(\.frame) == frames)
+        #expect(out.last?.token == 8)
+        #expect(model.predictorTokens.count == 21)
     }
 
-    @Test func windowTokenBudgetIsATypedError() throws {
+    @Test func windowIterationBudgetCountsBlankDecisions() throws {
         let small = TDTGreedyDecoder(config: TDTDecoderConfig(maxTokensPerWindow: 3))
-        let model = ScriptedStepModel(Array(repeating: (7, Float(0.9), 1), count: 4))
+        let model = ScriptedStepModel([(7, 0.9, 1)])
         #expect(throws: InferenceError.decodeLimitExceeded(window: 9)) {
             try small.decode(model, validFrames: 10, window: 9) { false }
         }
+        #expect(model.jointFrames == [0, 1, 2])
     }
 
     @Test func allBlankDecodesToNothing() throws {

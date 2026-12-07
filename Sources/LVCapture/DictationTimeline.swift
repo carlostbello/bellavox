@@ -1,4 +1,5 @@
 import LVCore
+import LVDSP
 
 /// Pure dictation buffer over the canonical (16 kHz) host-time timeline: rolling pre-roll,
 /// job window, mute intervals, max-length clipping, gaps, and post-excision slicing.
@@ -31,6 +32,8 @@ public struct DictationTimeline: Sendable {
     public private(set) var mutes: [MuteInterval] = []
     /// True once audio beyond `pressedAt + maxDictationSeconds` was dropped for the active job.
     public private(set) var reachedMaximum = false
+    private var voice = ReleaseVoiceTrack()
+    private var missingReleaseAudio = false
 
     public init(preRollSeconds: Double, maxDictationSeconds: Double) {
         self.preRollSeconds = max(0, preRollSeconds)
@@ -55,9 +58,38 @@ public struct DictationTimeline: Sendable {
     @discardableResult
     public mutating func append(_ samples: [Float], start: HostTime, startsSegment: Bool) -> Float {
         guard !samples.isEmpty else { return 0 }
+        let limit = pressedAt.map { $0.adding(seconds: maxDictationSeconds) }
+        var start = start
         var chunk = samples
-        if let pressedAt, activeJob != nil {
-            let limit = pressedAt.adding(seconds: maxDictationSeconds)
+        if let lastEnd = latestTime {
+            if start < lastEnd {
+                let discard = SampleClock.clampedIndex(of: lastEnd, origin: start, count: chunk.count)
+                guard discard < chunk.count else { return 0 }
+                start = SampleClock.time(ofIndex: discard, origin: start)
+                chunk.removeFirst(discard)
+            }
+            let gap = start.seconds(since: lastEnd)
+            if gap <= contiguityToleranceSeconds {
+                start = lastEnd
+            } else {
+                // Hex src/dictation.rs pads short Bluetooth/input dropouts but keeps timing honest.
+                if !gaps.contains(where: { $0.start <= lastEnd && $0.end >= start }) {
+                    recordGap(TimelineGap(start: lastEnd, end: start, reason: .interrupted))
+                }
+                if gap <= 0.250 {
+                    let count = SampleClock.index(of: min(start, limit ?? start), origin: lastEnd)
+                    let silence = Array(repeating: Float.zero, count: count)
+                    segments[segments.count - 1].samples.append(contentsOf: silence)
+                    track(silence, start: lastEnd)
+                    if limit.map({ start < $0 }) ?? true {
+                        start = SampleClock.time(ofIndex: count, origin: lastEnd)
+                    }
+                } else {
+                    voice = ReleaseVoiceTrack()
+                }
+            }
+        }
+        if let limit {
             let keep = SampleClock.clampedIndex(of: limit, origin: start, count: chunk.count)
             if keep < chunk.count {
                 reachedMaximum = true
@@ -73,8 +105,8 @@ public struct DictationTimeline: Sendable {
             level = LevelMeter.rms(chunk)
         }
 
-        if !startsSegment, let last = segments.last,
-           abs(start.seconds(since: last.end)) <= contiguityToleranceSeconds {
+        track(chunk, start: start)
+        if !startsSegment, let lastEnd = latestTime, start == lastEnd {
             segments[segments.count - 1].samples.append(contentsOf: chunk)
         } else {
             segments.append(Segment(start: start, samples: chunk))
@@ -85,6 +117,31 @@ public struct DictationTimeline: Sendable {
 
     public mutating func recordGap(_ gap: TimelineGap) {
         gaps.append(gap)
+        if activeJob != nil, gap.end.seconds(since: gap.start) > 0.050 { missingReleaseAudio = true }
+    }
+
+    private mutating func track(_ samples: [Float], start: HostTime) {
+        guard activeJob != nil else { return }
+        if mutes.isEmpty {
+            voice.append(samples, start: start)
+        } else {
+            // Keep release frame times through mute intervals without letting muted audio grow the tail.
+            var audible = samples
+            for interval in mutes {
+                let lo = SampleClock.clampedIndex(of: interval.start, origin: start, count: audible.count)
+                let hi = interval.end.map { SampleClock.clampedIndex(of: $0, origin: start, count: audible.count) } ?? audible.count
+                if hi > lo { audible.replaceSubrange(lo..<hi, with: repeatElement(0, count: hi - lo)) }
+            }
+            voice.append(audible, start: start)
+        }
+    }
+
+    /// Capture tail status. The wait bound includes only audio, before delivery grace.
+    func releaseTail(at release: HostTime, baseSeconds: Double) -> ReleaseVoiceTrack.Decision {
+        if reachedMaximum { return .through(0) }
+        if baseSeconds <= 0 { return .through(0) }
+        return voice.releaseTail(at: release, capturedThrough: latestTime ?? release, base: baseSeconds,
+                                 missingAudio: missingReleaseAudio)
     }
 
     // MARK: Job lifecycle
@@ -102,6 +159,10 @@ public struct DictationTimeline: Sendable {
         mutes = []
         reachedMaximum = false
         trim()
+        voice = ReleaseVoiceTrack()
+        missingReleaseAudio = gaps.contains { $0.end.seconds(since: $0.start) > 0.050 }
+        // The most recent contiguous segment carries the pre-roll and its floor.
+        if let last = segments.last { voice.append(last.samples, start: last.start) }
     }
 
     /// Opens or closes a mute interval at the event time. Returns false when ignored
@@ -152,6 +213,7 @@ public struct DictationTimeline: Sendable {
         self.pressedAt = nil
         mutes = []
         reachedMaximum = false
+        voice = ReleaseVoiceTrack()
         discard(before: to)
         trim()
         return span
@@ -178,6 +240,7 @@ public struct DictationTimeline: Sendable {
         pressedAt = nil
         mutes = []
         reachedMaximum = false
+        voice = ReleaseVoiceTrack()
     }
 
     // MARK: Retention
@@ -208,5 +271,114 @@ public struct DictationTimeline: Sendable {
             break
         }
         gaps.removeAll { $0.end <= cutoff }
+    }
+}
+
+/// Release-tail tracking from Hex’s src/dictation/release_tail.rs. BellaVox has no stop tone.
+struct ReleaseVoiceTrack: Sendable {
+    enum Decision: Sendable, Equatable {
+        case waiting(Double)
+        case through(Double)
+    }
+
+    private static let frameSamples = SpeechFrames.frameSamples
+    private static let frameSeconds = 0.020
+    private static let historyFrames = 150
+    private static let speechFrames = 5
+    private static let speechGap = 2
+    private static let quietFrames = 8
+    private static let quietBeforeRelease = 3
+    private static let minimumTail = 0.040
+    private static let maximumTail = 0.600
+
+    private var origin: HostTime?
+    private var speech = SpeechFrames()
+    private var frame: [Float] = []
+    private var flags: [SpeechFrames.Level] = []
+    private var first = 0
+    private var heardSpeech = false
+
+    mutating func append(_ samples: [Float], start: HostTime) {
+        if origin == nil { origin = start }
+        var remaining = samples[...]
+        while !remaining.isEmpty {
+            let take = min(remaining.count, Self.frameSamples - frame.count)
+            frame.append(contentsOf: remaining.prefix(take))
+            remaining = remaining.dropFirst(take)
+            if frame.count == Self.frameSamples {
+                let level = speech.classify(frame)
+                flags.append(level)
+                heardSpeech = heardSpeech || level.speech
+                frame.removeAll(keepingCapacity: true)
+                if flags.count > Self.historyFrames {
+                    flags.removeFirst()
+                    first += 1
+                }
+            }
+        }
+    }
+
+    func releaseTail(at release: HostTime, capturedThrough through: HostTime, base: Double, missingAudio: Bool) -> Decision {
+        guard let origin else { return .waiting(base) }
+        let heard = first + flags.count
+        let maximum = max(base, Self.maximumTail)
+        let releasedFrame = frameIndex(release, origin: origin)
+        let baseFrame = min(frameIndex(release.adding(seconds: base), origin: origin), heard)
+
+        if heardSpeech, !missingAudio, releasedFrame > first {
+            let quiet = (first..<releasedFrame).reversed().prefix(10).prefix(while: isQuiet).count
+            if quiet >= Self.quietBeforeRelease {
+                let tail = min(base, max(Self.minimumTail, base - Double(quiet) * Self.frameSeconds))
+                let deadline = release.adding(seconds: tail)
+                let end = frameIndex(deadline, origin: origin) + 1
+                if through >= deadline, end <= heard, (releasedFrame..<end).allSatisfy(isQuiet) {
+                    return .through(tail)
+                }
+            }
+        }
+
+        guard through >= release.adding(seconds: base) else { return .waiting(base) }
+        guard talkingUntil(baseFrame) else { return .through(base) }
+
+        var quiet = 0
+        for index in baseFrame..<heard {
+            quiet = isSpeech(index) ? 0 : quiet + 1
+            if quiet == Self.quietFrames {
+                let end = SampleClock.time(ofIndex: (index + 1) * Self.frameSamples, origin: origin)
+                return .through(min(maximum, max(base, end.seconds(since: release))))
+            }
+        }
+        return through >= release.adding(seconds: maximum) ? .through(maximum) : .waiting(maximum)
+    }
+
+    private func frameIndex(_ time: HostTime, origin: HostTime) -> Int {
+        // The frame containing the host time, rather than the first frame after it.
+        guard time >= origin else { return 0 }
+        return Int((time.nanos - origin.nanos) / 20_000_000)
+    }
+
+    private func isSpeech(_ index: Int) -> Bool {
+        flags.indices.contains(index - first) && flags[index - first].speech
+    }
+
+    private func isQuiet(_ index: Int) -> Bool {
+        flags.indices.contains(index - first) && flags[index - first].quiet
+    }
+
+    private func talkingUntil(_ end: Int) -> Bool {
+        guard end > first else { return false }
+        var speech = 0
+        var gap = 0
+        for index in (first..<end).reversed() {
+            if isSpeech(index) {
+                speech += 1
+                gap = 0
+                if speech >= Self.speechFrames { return true }
+            } else {
+                gap += 1
+                if gap > Self.speechGap { return false }
+            }
+        }
+        return false
     }
 }

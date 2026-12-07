@@ -44,21 +44,8 @@ public struct DeterministicRules: TextRuleApplying {
 
     // MARK: - Fillers
 
-    /// Standalone hesitation sounds. Words that can carry meaning ("like", "so", "ah") stay.
-    static let fillerPattern = "(?<![\\p{L}\\p{N}_'’-])(?:u+m+|u+h+|uhm+|erm+|er|hmm+|mm+)(?![\\p{L}\\p{N}_'’-])"
-
-    /// Removes fillers and the comma that belonged to them, then tidies orphaned punctuation
-    /// ("So, um, I think" -> "So, I think"; "done, uh." -> "done.").
     public static func removeFillers(_ text: String) -> String {
-        guard let filler = try? NSRegularExpression(pattern: fillerPattern + ",?", options: [.caseInsensitive]) else { return text }
-        var out = filler.stringByReplacingMatches(in: text, range: NSRange(text.startIndex..<text.endIndex, in: text), withTemplate: "")
-        out = collapseWhitespace(out)
-        out = replace(out, pattern: "\\s+([,.;:!?])", with: "$1")
-        out = replace(out, pattern: ",+([.;:!?])", with: "$1")
-        out = replace(out, pattern: ",{2,}", with: ",")
-        out = replace(out, pattern: "^[,;:]\\s*", with: "")
-        out = replace(out, pattern: "^[.]\\s*$", with: "")
-        return collapseWhitespace(out)
+        FillerWords.remove(from: text)
     }
 
     // MARK: - Spoken formatting
@@ -139,29 +126,25 @@ public struct DeterministicRules: TextRuleApplying {
     struct NormalizedEntry {
         let heard: String
         let key: String
-        let replacement: String
+        let replacement: String?
     }
 
-    /// Normalizes, de-duplicates (case-insensitively, first wins) and sorts longest-first.
-    ///
-    /// Every "Misheard as" phrase (`heard`, then `aliases`) of every entry is keyed first; then each
-    /// "Spell as" text is keyed to itself so its spelling and casing are enforced ("openai" ->
-    /// "OpenAI"). A misheard phrase therefore always wins over another entry's spelling.
+    /// Normalizes and sorts longest-first. Existing terms take precedence on equal matches and
+    /// keep their own spelling; distinct aliases supply a replacement.
     static func normalizedEntries(_ entries: [DictionaryEntry]) -> [NormalizedEntry] {
         var seen = Set<String>()
         var indexed: [(offset: Int, entry: NormalizedEntry)] = []
-        func add(_ phrase: String, replacement: String) {
+        func add(_ phrase: String, replacement: String?) {
             let heard = collapseWhitespace(phrase)
             guard !heard.isEmpty else { return }
             let key = heard.lowercased()
             guard seen.insert(key).inserted else { return }
-            indexed.append((offset: indexed.count, entry: NormalizedEntry(heard: heard, key: key, replacement: collapseWhitespace(replacement))))
+            indexed.append((offset: indexed.count, entry: NormalizedEntry(heard: heard, key: key, replacement: replacement.map(collapseWhitespace))))
         }
+        // Hex src/dictation/vocabulary.rs and text_replacements.rs protect all terms before compiling aliases.
+        for entry in entries { add(entry.replacement, replacement: nil) }
         for entry in entries {
-            for phrase in [entry.heard] + entry.aliases { add(phrase, replacement: entry.replacement) }
-        }
-        for entry in entries where entry.replacement.contains(where: { $0.isLetter || $0.isNumber }) {
-            add(entry.replacement, replacement: entry.replacement)
+            for phrase in entry.misheardAs { add(phrase, replacement: entry.replacement) }
         }
         indexed.sort { lhs, rhs in
             let l = lhs.entry.heard.count
@@ -180,8 +163,7 @@ public struct DeterministicRules: TextRuleApplying {
         let alternation = list.map { NSRegularExpression.escapedPattern(for: $0.heard) }.joined(separator: "|")
         let pattern = "(?<![\\p{L}\\p{N}_])(?:\(alternation))(?![\\p{L}\\p{N}_])"
         guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else { return [] }
-        var lookup: [String: String] = [:]
-        for entry in list { lookup[entry.key] = entry.replacement }
+        let lookup = Dictionary(uniqueKeysWithValues: list.map { ($0.key, $0) })
 
         var result: [(range: Range<String.Index>, replacement: String)] = []
         var cursor = text.startIndex
@@ -190,8 +172,9 @@ public struct DeterministicRules: TextRuleApplying {
             guard let range = Range(match.range, in: text), range.lowerBound >= cursor else { continue }
             // Case folding in the regex and `lowercased()` agree for ordinary text; if they ever
             // disagree the match is simply left unchanged (total, never wrong).
-            guard let replacement = lookup[String(text[range]).lowercased()] else { continue }
-            result.append((range, replacement))
+            let matched = String(text[range])
+            guard let entry = lookup[matched.lowercased()] else { continue }
+            result.append((range, entry.replacement ?? matched))
             cursor = range.upperBound
         }
         return result

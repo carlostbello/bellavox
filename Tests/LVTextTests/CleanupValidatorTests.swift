@@ -22,16 +22,33 @@ import Testing
         #expect(CleanupValidator.failure(candidate: candidate, original: original) == .lengthRatio)
     }
 
-    @Test func shortPhrasesHaveAbsoluteFloor() {
-        // Ratio is far outside bounds but within 24 characters: length check passes.
-        #expect(CleanupValidator.failure(candidate: "Okay, thanks so much.", original: "okay thanks") != .lengthRatio)
+    @Test func rejectsReplyOpenersAndNewPreamblePunctuation() {
+        #expect(CleanupValidator.failure(candidate: "Sure we can help", original: "we can sure help") == .preamble)
+        #expect(CleanupValidator.failure(candidate: "Send: the notes today", original: "send the notes today") == .preamble)
+        #expect(CleanupValidator.validate(candidate: "Here’s the cleaned transcript: Ship it.", original: "ship it") == .validationFailed)
     }
 
-    @Test func rejectsPreamblesNotInInput() {
-        let candidate = "Sure! So I think we should ship the release on Friday after the review."
-        #expect(CleanupValidator.failure(candidate: candidate, original: original) == .preamble)
-        let refusal = "I'm sorry, I can't help with the release on Friday after the review."
-        #expect(CleanupValidator.failure(candidate: refusal, original: original) == .preamble)
+    @Test func negationsAndNumericSequenceMustMatchExactly() {
+        #expect(CleanupValidator.failure(candidate: "I want it", original: "I do not want it") == .negationChanged)
+        #expect(CleanupValidator.failure(candidate: "I do not want it", original: "I want it") == .negationChanged)
+        #expect(CleanupValidator.failure(candidate: "I will not", original: "I won’t") == .negationChanged)
+        #expect(CleanupValidator.failure(candidate: "I never said it", original: "I never never said it") == .negationChanged)
+        #expect(CleanupValidator.failure(candidate: "Use 14 first", original: "Use 14 twice, 14 first") == .newDigits)
+        #expect(CleanupValidator.failure(candidate: "Use 2 and 1", original: "Use 1 and 2") == .newDigits)
+        #expect(CleanupValidator.failure(candidate: "用二", original: "用一") == .newDigits)
+    }
+
+    @Test func additionsMustReplaceDroppedWordsAndFitTheBudget() {
+        #expect(CleanupValidator.failure(candidate: "We meet quickly later.", original: "We meet later.") == .addedWords)
+        #expect(CleanupValidator.failure(candidate: "We had a groom check at 3:30.", original: "We had a room check at 3:30.") == nil)
+        #expect(CleanupValidator.failure(candidate: "We should send the technical report tomorrow after Mina reviews it.",
+                                         original: "We should draft the design outline tomorrow after Mark reviews it.") == .addedWords)
+    }
+
+    @Test func keepsExplicitCorrectionsAndContractions() {
+        #expect(CleanupValidator.failure(candidate: "Wednesday.", original: "tuesday, no wait, wednesday") == nil)
+        #expect(CleanupValidator.failure(candidate: "I am going.", original: "I’m going.") == nil)
+        #expect(CleanupValidator.failure(candidate: "Here is the draft.", original: "hear is the draft.") == nil)
     }
 
     @Test func allowsPreambleWordWhenSpoken() {
@@ -41,7 +58,7 @@ import Testing
     }
 
     @Test func rejectsLowContentOverlap() {
-        let candidate = "We will launch the product next week following approval meetings."
+        let candidate = "Ship the release."
         #expect(CleanupValidator.failure(candidate: candidate, original: original) == .contentOverlap)
     }
 
@@ -75,10 +92,8 @@ import Testing
     }
 
     @Test func helperTokenizers() {
-        #expect(CleanupValidator.digitRuns("a1b22c333") == ["1", "22", "333"])
         #expect(CleanupValidator.looksLikeDomain("example.com"))
         #expect(!CleanupValidator.looksLikeDomain("e.g"))
-        #expect(CleanupValidator.startsWithPhrase("“Sure thing", "sure"))
-        #expect(!CleanupValidator.startsWithPhrase("Surely not", "sure"))
+        #expect(CleanupValidator.words("I’ll say ‘no’") == ["i'll", "say", "no"])
     }
 }

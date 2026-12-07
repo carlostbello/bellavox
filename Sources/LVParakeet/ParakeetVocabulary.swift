@@ -109,6 +109,8 @@ public struct ParakeetVocabulary: Sendable, Equatable {
         var words: [DecodedWord] = []
         var probabilitySums: [Float] = []
         var hasUnknown: [Bool] = []
+        var joinNext = false
+        var inQuotes = false
 
         for (index, token) in tokens.enumerated() {
             let piece = token.piece
@@ -116,16 +118,11 @@ public struct ParakeetVocabulary: Sendable, Equatable {
             let startsWord = piece.first == boundary
             let body = isUnknown ? "" : String(piece.drop { $0 == boundary }).replacingOccurrences(of: String(boundary), with: " ")
 
-            if startsWord || words.isEmpty {
-                if startsWord, !body.isEmpty, !words.isEmpty, isClosingPunctuation(body) {
-                    let last = words.count - 1
-                    words[last].text += body
-                    words[last].end = max(words[last].end, token.end)
-                    words[last].tokenRange = words[last].tokenRange.lowerBound..<(index + 1)
-                    probabilitySums[last] += token.probability
-                    hasUnknown[last] = hasUnknown[last] || isUnknown
-                    continue
-                }
+            let opens = body == "(" || (body == "\"" && !inQuotes)
+            let closes = isClosingPunctuation(body) || (body == "\"" && inQuotes)
+            if body.count(where: { $0 == "\"" }) % 2 == 1 { inQuotes.toggle() }
+
+            if words.isEmpty || (startsWord && !closes && !joinNext) {
                 words.append(DecodedWord(text: body, start: token.start, end: token.end, confidence: 0, tokenRange: index..<(index + 1)))
                 probabilitySums.append(token.probability)
                 hasUnknown.append(isUnknown)
@@ -137,6 +134,7 @@ public struct ParakeetVocabulary: Sendable, Equatable {
                 probabilitySums[last] += token.probability
                 hasUnknown[last] = hasUnknown[last] || isUnknown
             }
+            if !body.isEmpty { joinNext = opens }
         }
 
         var result: [DecodedWord] = []

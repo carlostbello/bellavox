@@ -99,6 +99,15 @@ import Testing
         #expect(num("nineteen hundred") == "1900")
     }
 
+    @Test func leavesCountOffsAndAmbiguousYearsAlone() {
+        #expect(num("fifteen twenty people") == "fifteen twenty people")
+        #expect(num("we saw twenty twenty four people") == "we saw twenty twenty four people")
+        #expect(num("one two three go") == "one two three go")
+        #expect(num("one two three go", .init(convertSmallStandalone: true)) == "one two three go")
+        #expect(num("since nineteen eighty four it has changed") == "since nineteen eighty four it has changed")
+        #expect(num("in nineteen eighty four") == "in 1984")
+    }
+
     @Test func digitRuns() {
         #expect(num("call five five five one two three four") == "call 5551234")
         #expect(num("code one two three") == "code 123")

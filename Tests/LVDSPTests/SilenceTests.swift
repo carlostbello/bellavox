@@ -63,3 +63,40 @@ import LVDSP
         #expect(PauseFinder.quietestPoint(in: samples, range: 900..<5_000, windowSamples: 800) == 950)
     }
 }
+
+@Suite struct LevelGateTests {
+    private func tone(_ db: Double, windows: Int, dc: Float = 0) -> [Float] {
+        let amplitude = Float(pow(10, db / 20) * Double(2).squareRoot())
+        return (0..<(windows * LevelGate.windowSamples)).map {
+            dc + amplitude * Float(sin(Double($0) * 2 * .pi * 200 / 16_000))
+        }
+    }
+
+    @Test func passesQuietSpeechAboveTheClipNoiseFloor() {
+        let room = tone(-78, windows: 20)
+        let speech = tone(-61, windows: 9)
+        let samples = room + speech + room
+        let gate = LevelGate(samples)
+        #expect(SilenceGate.isSilent(samples, threshold: 0.003))
+        #expect(gate.loudestDBFS < -50)
+        #expect(gate.sustainedWindows == 9)
+        #expect(gate.passes)
+        #expect(!LevelGate(room + room).passes)
+    }
+
+    @Test func longPausesAndDCDoNotHideTheLoudestFrame() {
+        let silence = Array(repeating: Float(0.25), count: 160_000)
+        #expect(!LevelGate(silence).passes)
+        let speech = tone(-48, windows: 2, dc: 0.25)
+        #expect(LevelGate(silence + speech + silence).passes)
+    }
+
+    @Test func relativePathBridgesOneQuietFrameButNotTwo() {
+        let room = tone(-80, windows: 8)
+        let dip = tone(-80, windows: 1)
+        let words = tone(-60, windows: 3)
+        #expect(LevelGate(room + words + dip + words + room).sustainedWindows == 6)
+        #expect(LevelGate(room + words + dip + words + room).passes)
+        #expect(!LevelGate(room + words + dip + dip + words + room).passes)
+    }
+}

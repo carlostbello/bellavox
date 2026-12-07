@@ -74,6 +74,22 @@ public enum SpokenNumbers {
 
     static func isNumberWord(_ key: String) -> Bool { cardinals[key] != nil || ordinals[key] != nil }
 
+    // The numbers-only exemption in Hex’s src/dictation/numbers.rs.
+    static func isNumbersOnly(_ text: String) -> Bool {
+        let joiners: Set<String> = ["and", "point", "minus", "negative"]
+        var found = false
+        for token in text.split(whereSeparator: { $0.isWhitespace || $0 == "-" }) {
+            let word = token.trimmingCharacters(in: CharacterSet.alphanumerics.inverted).lowercased()
+            if word.isEmpty { continue }
+            if cardinals[word] != nil || word.allSatisfy({ $0.isASCII && ($0.isNumber || ".,".contains($0)) }) {
+                found = true
+            } else if !joiners.contains(word) {
+                return false
+            }
+        }
+        return found
+    }
+
     // MARK: - Normalize
 
     static func normalize(_ input: [Piece], options: Options) -> [Piece] {
@@ -81,6 +97,15 @@ public enum SpokenNumbers {
         var out: [Piece] = []
         var i = 0
         while i < p.count {
+            if p[i].isWord, let run = ambiguousRun(p, at: i) {
+                if let replacement = run.replacement {
+                    out.append(.word(replacement, glueLeft: p[i].glueLeft, glueRight: p[run.end - 1].glueRight))
+                } else {
+                    out.append(contentsOf: p[i..<run.end])
+                }
+                i = run.end
+                continue
+            }
             guard p[i].isWord, let (text, end) = parse(p, at: i, out: out, options: options) else {
                 out.append(p[i])
                 i += 1
@@ -120,8 +145,6 @@ public enum SpokenNumbers {
         let afterMonth = previous.map { $0.isWord && months.contains($0.key) && $0.text.first?.isUppercase == true } ?? false
 
         if let time = parseTime(p, at: i, previousKey: previousKey) { return time }
-        if let year = parseYear(p, at: i) { return year }
-        if let digits = parseDigitRun(p, at: i) { return digits }
 
         // A numeric literal from the recognizer only gains a suffix ("25 percent" -> "25%").
         if let literal = key(i), isNumericLiteral(literal) {
@@ -338,6 +361,24 @@ public enum SpokenNumbers {
                 j = skipMeridiemPeriod(p, after: j + 1)
             }
             return (text, j)
+        }
+        return nil
+    }
+
+    /// Hex’s number tagger supplies span boundaries. With only words to go on, require
+    /// context for combining two complete numbers or a count into one value.
+    static func ambiguousRun(_ p: [Piece], at i: Int) -> (replacement: String?, end: Int)? {
+        let previous = i > 0 && p[i - 1].isWord ? p[i - 1].key : ""
+        if let (year, end) = parseYear(p, at: i) {
+            let next = end < p.count && p[end].isWord ? p[end].key : ""
+            let yearContext = ["in", "since", "until", "before", "after", "from", "year"].contains(previous)
+            let calendarTail = ["was", "is", "will", "and", "to", "through"].contains(next)
+            let standalone = i == 0 && next.isEmpty
+            return (standalone || (yearContext && (next.isEmpty || calendarTail)) ? year : nil, end)
+        }
+        if let (digits, end) = parseDigitRun(p, at: i) {
+            let knownIdentifier = ["call", "phone", "dial", "code", "pin", "extension", "number"].contains(previous)
+            return (knownIdentifier ? digits : nil, end)
         }
         return nil
     }

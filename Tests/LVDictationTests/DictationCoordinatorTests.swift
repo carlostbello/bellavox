@@ -31,7 +31,7 @@ final class SessionEndCounter: @unchecked Sendable {
 }
 
 struct Harness {
-    let recorder = FakeDictationRecorder()
+    let recorder: FakeDictationRecorder
     let sessionEnds = SessionEndCounter()
     let clipboardReads = SessionEndCounter()
     let scheduler: FakeScheduler
@@ -56,8 +56,10 @@ struct Harness {
         rules: any TextRuleApplying = UppercaseRules(),
         clipboard: String? = nil,
         autoPaste: @escaping @Sendable () async -> Bool = { true },
-        copySucceeds: Bool = true
+        copySucceeds: Bool = true,
+        samples: [Float] = Signals.sine(frequency: 220, seconds: 1)
     ) {
+        recorder = FakeDictationRecorder(samples: samples)
         scheduler = FakeScheduler(asrResult: asr, delayNanoseconds: delayMilliseconds * 1_000_000)
         delivery = FakeDelivery(outcome: deliveryOutcome, copySucceeds: copySucceeds)
         cleaner = StubCleaner(outcome: cleanupOutcome)
@@ -96,6 +98,28 @@ struct Harness {
 }
 
 @Suite struct DictationCoordinatorTests {
+    @Test func quietSpeechReachesTheSchedulerAndGetsOneAndAHalfSecondsOfInput() async throws {
+        let room = Signals.sine(frequency: 200, seconds: 0.3, amplitude: 0.000_15)
+        let speech = Signals.sine(frequency: 240, seconds: 0.3, amplitude: 0.001_4)
+        let capture = room + speech + room
+        let h = Harness(samples: capture)
+        await h.dictate()
+        await h.coordinator.awaitPendingWork()
+        let input = try #require(await h.scheduler.transcribed.first?.1.samples)
+        #expect(input.count == 24_000)
+        #expect(input.prefix(capture.count).elementsEqual(capture))
+        #expect(input.dropFirst(capture.count).allSatisfy { $0 == 0 })
+    }
+
+    @Test func roomNoiseDoesNotReachTheScheduler() async {
+        let room = Signals.sine(frequency: 200, seconds: 1, amplitude: 0.001)
+        let h = Harness(samples: room)
+        await h.dictate()
+        await h.coordinator.awaitPendingWork()
+        #expect(await h.scheduler.transcribed.isEmpty)
+        #expect(await h.coordinator.state == .noSpeech)
+    }
+
     @Test func happyPathPastesRulesOutputAndRecordsHistory() async throws {
         let h = Harness()
         await h.dictate()
