@@ -14,6 +14,7 @@ struct MeetingsView: View {
     @ViewState private var pendingDelete: MeetingHeader?
     @ViewState private var renaming: MeetingHeader?
     @ViewState private var renameDraft = ""
+    @FocusState private var listFocused: Bool
 
     /// Headers shown in the sidebar: all meetings, or search matches in rank order.
     private var visibleHeaders: [MeetingHeader] {
@@ -63,9 +64,6 @@ struct MeetingsView: View {
             let updated = await model.listMeetings()
             guard !Task.isCancelled else { return }
             headers = updated
-            // AppKit applies the list update before the next turn selects one of its new rows.
-            await Task.yield()
-            guard !Task.isCancelled else { return }
             if let requested = model.meetingsSelectionRequest, updated.contains(where: { $0.id == requested }) {
                 selection = requested
                 model.meetingsSelectionRequest = nil
@@ -97,28 +95,64 @@ struct MeetingsView: View {
     private var sidebarList: some View {
         let calendar = Calendar.current
         let groups = Dictionary(grouping: visibleHeaders) { calendar.startOfDay(for: $0.createdAt) }
-        return List(selection: $selection) {
-            ForEach(groups.keys.sorted(by: >), id: \.self) { day in
-                Section {
-                    ForEach(groups[day] ?? [], id: \.id) { header in
-                        meetingRow(header).tag(header.id)
+        let days = groups.keys.sorted(by: >)
+        let order = days.flatMap { groups[$0] ?? [] }
+        return ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 2) {
+                    ForEach(days, id: \.self) { day in
+                        Text(calendar.isDateInToday(day) ? "Today" : calendar.isDateInYesterday(day) ? "Yesterday" : day.formatted(date: .abbreviated, time: .omitted))
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                            .accessibilityAddTraits(.isHeader)
+                            .padding(.horizontal, 6)
+                            .padding(.top, 6)
+                        ForEach(groups[day] ?? [], id: \.id) { header in
+                            meetingRow(header)
+                                .padding(.horizontal, 6)
+                                .background(selection == header.id ? Color.accentColor.opacity(0.14) : .clear,
+                                            in: RoundedRectangle(cornerRadius: 6))
+                                .contentShape(Rectangle())
+                                .onTapGesture { chooseMeeting(header.id) }
+                                .accessibilityAddTraits(selection == header.id ? [.isButton, .isSelected] : .isButton)
+                                .accessibilityAction { chooseMeeting(header.id) }
+                                .id(header.id)
+                        }
                     }
-                } header: {
-                    Text(calendar.isDateInToday(day) ? "Today" : calendar.isDateInYesterday(day) ? "Yesterday" : day.formatted(date: .abbreviated, time: .omitted))
+                }
+                .padding(.horizontal, 8)
+                .padding(.bottom, 8)
+            }
+            .focusable()
+            .focusEffectDisabled()
+            .focused($listFocused)
+            .onKeyPress(keys: [.upArrow, .downArrow]) { press in
+                guard !order.isEmpty else { return .ignored }
+                let direction = press.key == .upArrow ? -1 : 1
+                let index = order.firstIndex { $0.id == selection } ?? (direction > 0 ? -1 : order.count)
+                let next = min(max(index + direction, 0), order.count - 1)
+                selection = order[next].id
+                return .handled
+            }
+            .onChange(of: selection) { _, id in
+                if let id { proxy.scrollTo(id) }
+            }
+            .onDeleteCommand {
+                if let selection, let header = headers.first(where: { $0.id == selection }), canDelete(selection) {
+                    pendingDelete = header
+                }
+            }
+            .overlay {
+                if visibleHeaders.isEmpty {
+                    ContentUnavailableView("No matches", systemImage: "magnifyingglass", description: Text("Try a different search."))
                 }
             }
         }
-        .listStyle(.plain)
-        .onDeleteCommand {
-            if let selection, let header = headers.first(where: { $0.id == selection }), canDelete(selection) {
-                pendingDelete = header
-            }
-        }
-        .overlay {
-            if visibleHeaders.isEmpty {
-                ContentUnavailableView("No matches", systemImage: "magnifyingglass", description: Text("Try a different search."))
-            }
-        }
+    }
+
+    private func chooseMeeting(_ id: MeetingID) {
+        selection = id
+        listFocused = true
     }
 
     private func meetingRow(_ header: MeetingHeader) -> some View {
