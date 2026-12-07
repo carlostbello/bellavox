@@ -81,8 +81,8 @@ final class StatusItemController: NSObject, NSMenuDelegate {
     private var warning: Warning? {
         if model.captureHealthWarning != nil { return .capture }
         if model.asrStatus != .ready { return .models }
-        if model.settings.accessibilityEnhancedMode && !model.hotkeyActive { return .accessibility }
-        if model.copyShortcutStatus.hasWarning { return .shortcut }
+        if model.settings.accessibilityEnhancedMode && model.accessibilityPermission != .granted { return .accessibility }
+        if (model.enhancedModeActive && !model.hotkeyActive) || model.copyShortcutStatus.hasWarning { return .shortcut }
         return nil
     }
 

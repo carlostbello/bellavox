@@ -238,7 +238,31 @@ enum UIQA {
                 await pump(0.35)
                 snapshot(window, "onboarding-\(step.title.lowercased().replacingOccurrences(of: " ", with: "-"))")
             }
+            model.onboarding.step = .setup
+            await pump(0.25)
+            // Check the transition timing against known permission and verification state.
+            let originalMic = model.microphonePermission
+            let originalASR = model.asrStatus
+            let originalVerification = model.modelVerification[.asr]
+            model.microphonePermission = .granted
+            model.asrStatus = .ready
+            model.modelVerification[.asr] = .verified
+            model.onboarding.copyModeAccepted = true
+            await pump(0.4)
+            let waited = model.onboarding.step == .setup
+            await pump(0.45)
+            let advancedToPractice = model.onboarding.step == .practice
+            model.onboarding.practiceResult = true
+            await pump(0.82)
+            report.append([
+                "check": "onboarding-advance",
+                "heldSetupFor700ms": waited && advancedToPractice,
+                "advancedAfterPractice": model.onboarding.step == .done,
+            ])
             model.windows.close(id: AppModel.onboardingWindowID)
+            model.microphonePermission = originalMic
+            model.asrStatus = originalASR
+            model.modelVerification[.asr] = originalVerification
         }
 
         func checkWindow(_ id: String, name: String, open: () -> Void) async {

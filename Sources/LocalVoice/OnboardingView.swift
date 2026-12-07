@@ -39,7 +39,8 @@ struct OnboardingView: View {
     @FocusState private var practiceFocused: Bool
 
     private var flow: OnboardingNavigation { model.onboarding }
-    private var essentialsReady: Bool { model.microphonePermission == .granted && model.asrStatus == .ready }
+    private var speechReady: Bool { model.asrStatus == .ready && model.modelVerification[.asr] == .verified }
+    private var essentialsReady: Bool { model.microphonePermission == .granted && speechReady }
     private var setupReady: Bool { essentialsReady && (model.enhancedModeActive || flow.copyModeAccepted) }
 
     private var advancesAfterCheck: Bool {
@@ -80,7 +81,10 @@ struct OnboardingView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color(nsColor: .windowBackgroundColor))
         .task(id: flow.step) {
-            if flow.step == .setup { await model.refreshSetupStatus() }
+            if flow.step == .setup {
+                await model.refreshSetupStatus()
+                model.verifyModels()
+            }
         }
         .task(id: advancesAfterCheck) {
             guard advancesAfterCheck else { return }
@@ -126,8 +130,10 @@ struct OnboardingView: View {
                     }
                 }
                 setupRow("Speech model", icon: "waveform", detail: "Transcribe offline with Parakeet.") {
-                    if model.asrStatus == .ready {
+                    if speechReady {
                         checkmark
+                    } else if model.modelVerification[.asr] == .verifying || model.importing.contains(.asr) {
+                        ProgressView().controlSize(.small).accessibilityLabel("Verifying speech model")
                     } else {
                         Button("Import Models…") { model.importModelsFolder() }.disabled(!model.importing.isEmpty)
                     }
@@ -135,7 +141,7 @@ struct OnboardingView: View {
             }
             .padding(.horizontal, 12)
             .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 10))
-            if let message = model.importMessage, model.asrStatus != .ready {
+            if let message = model.importMessage, !speechReady {
                 Text(message).font(.caption).foregroundStyle(.secondary).lineLimit(2).help(message)
             }
             Spacer(minLength: 4)
