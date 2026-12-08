@@ -50,6 +50,34 @@ final class MicrophoneEngineHost {
         return ring
     }
 
+    /// After `AVAudioEngineConfigurationChange` on the same device: re-tap at the input's new
+    /// format and restart this engine. Building a new engine instead would set
+    /// `kAudioOutputUnitProperty_CurrentDevice` again, which posts another configuration change,
+    /// so a non-default microphone restarted forever (mic indicator flicker, silent dictation).
+    func restartInPlace(ringSeconds: Double = 4) throws -> StampedSampleRing {
+        guard device != nil else { throw CaptureError.noInputDevice }
+        let input = engine.inputNode
+        if tapInstalled {
+            input.removeTap(onBus: 0)
+            tapInstalled = false
+        }
+        let format = input.outputFormat(forBus: 0)
+        guard format.sampleRate > 0, format.channelCount > 0 else { throw CaptureError.noInputDevice }
+        let ring = StampedSampleRing.sized(sampleRate: format.sampleRate, channels: Int(format.channelCount), seconds: ringSeconds)
+        input.installTap(onBus: 0, bufferSize: 1024, format: format, block: MicrophoneTapFactory.makeTapBlock(ring: ring))
+        tapInstalled = true
+        if !engine.isRunning {
+            engine.prepare()
+            do {
+                try engine.start()
+            } catch {
+                stop()
+                throw CaptureError.engineStartFailed(status: Int32(truncatingIfNeeded: (error as NSError).code))
+            }
+        }
+        return ring
+    }
+
     func stop() {
         if tapInstalled {
             engine.inputNode.removeTap(onBus: 0)

@@ -16,6 +16,7 @@ public actor MicrophoneRecorder: DictationRecording {
     private let processor: DictationProcessor
     private var host: MicrophoneEngineHost?
     private var configurationObserver: (any NSObjectProtocol)?
+    private var rebuildBudget = EngineRebuildBudget()
     private var currentJob: JobID?
     private var jobPressedAt: HostTime?
     private var selection = MicrophoneSelection()
@@ -241,6 +242,27 @@ public actor MicrophoneRecorder: DictationRecording {
     private func handleConfigurationChange(hostID: ObjectIdentifier) async {
         guard let host, ObjectIdentifier(host) == hostID else { return }
         devices = .current()
+        // Same microphone: restart this engine in place. Rebuilding re-selects the device, which
+        // itself posts a configuration change (see MicrophoneEngineHost.restartInPlace).
+        if let device = host.device, let input = resolvedInput(), device == input {
+            do {
+                let ring = try host.restartInPlace()
+                let idle = currentJob == nil
+                // Like a rebuild: the assembler sees the new ring's time jump as a gap mid-job.
+                await processor.run {
+                    if idle { $0.detachAndReset() }
+                    $0.attach(ring)
+                }
+                return
+            } catch {
+                LVLog.capture.error("microphone in-place restart failed code=\((error as NSError).code, privacy: .public)")
+            }
+        }
+        guard rebuildBudget.allow(at: clock.now()) else {
+            LVLog.capture.error("microphone kept changing configuration; stopped restarting it")
+            stopEngine()
+            return
+        }
         if currentJob == nil {
             stopEngine()
             await refreshIdleMicrophone()
@@ -421,5 +443,20 @@ final class DictationProcessor: @unchecked Sendable {
 
     func recordGap(_ gap: TimelineGap) {
         timeline.recordGap(gap)
+    }
+}
+
+/// Safety net for engine rebuilds after configuration changes: a real device switch needs one
+/// or two, while a device that keeps reporting changes must not restart the mic forever.
+struct EngineRebuildBudget: Sendable {
+    static let window = 5.0
+    static let limit = 4
+    private var recent: [HostTime] = []
+
+    mutating func allow(at now: HostTime) -> Bool {
+        recent.removeAll { now.seconds(since: $0) > Self.window }
+        guard recent.count < Self.limit else { return false }
+        recent.append(now)
+        return true
     }
 }
