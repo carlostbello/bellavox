@@ -76,9 +76,9 @@ public actor MicrophoneRecorder: DictationRecording {
     // MARK: DictationRecording
 
     public func prewarm() async throws {
-        guard !releaseWhileIdle, host == nil else { return }
+        guard !releaseWhileIdle, currentJob == nil, host == nil else { return }
         try await MicrophoneEngineHost.ensureMicrophonePermission()
-        guard !releaseWhileIdle, host == nil else { return }
+        guard !releaseWhileIdle, currentJob == nil, host == nil else { return }
         try await startEngine(on: resolvedInput())
     }
 
@@ -204,6 +204,7 @@ public actor MicrophoneRecorder: DictationRecording {
     }
 
     private func startEngine(on input: MicrophoneDevice?, resetTimeline: Bool = false) async throws {
+        stopEngine()
         let newHost = MicrophoneEngineHost()
         let ring = try newHost.start(device: input)
         host = newHost
