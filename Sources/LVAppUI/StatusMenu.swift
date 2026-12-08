@@ -119,7 +119,7 @@ public struct StatusMenu {
         case .meetingDivider: return Item(visible: meetingsEnabled || meeting.active)
         case .dictate:
             return Item(dictation == .recording ? "Stop Dictation" : "Start Dictation",
-                        visible: labs[.dictate], enabled: listenerRunning)
+                        visible: labs[.dictate], enabled: dictation == .recording || listenerRunning)
         case .pause: return Item(paused ? "Resume BellaVox" : "Pause BellaVox", visible: labs[.pause])
         case .pasteLast: return Item("Paste Last Dictation")
         case .copyAudio: return Item("Copy Last Dictation Audio", visible: audioCopyEnabled, enabled: hasAudio)

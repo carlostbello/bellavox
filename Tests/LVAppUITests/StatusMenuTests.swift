@@ -19,9 +19,11 @@ struct StatusMenuTests {
         #expect(menu[.dictate].enabled)
         #expect(menu[.dictate].title == "Stop Dictation")
         #expect(menu[.pause].title == "Pause BellaVox")
-        menu.dictation = .processing
         menu.listenerRunning = false
         menu.paused = true
+        #expect(menu[.dictate].enabled)
+        #expect(menu[.dictate].title == "Stop Dictation")
+        menu.dictation = .processing
         #expect(menu[.dictate].title == "Start Dictation")
         #expect(!menu[.dictate].enabled)
         #expect(menu[.pause].title == "Resume BellaVox")
