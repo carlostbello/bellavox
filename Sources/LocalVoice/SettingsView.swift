@@ -134,7 +134,9 @@ struct SettingsView: View {
             MicrophoneSettingsRows(model: model)
             SettingsRow("Launch at login", icon: "power") {
                 switch loginStatus {
-                case .enabled, .notRegistered:
+                // macOS reports .notFound for a main app that has never been registered, so it
+                // offers the switch too; register() makes the first registration.
+                case .enabled, .notRegistered, .notFound:
                     rowToggle("Launch at login", Binding(get: { loginStatus == .enabled }, set: setLaunchAtLogin))
                 case .requiresApproval:
                     Button("Open settings") { SMAppService.openSystemSettingsLoginItems() }
