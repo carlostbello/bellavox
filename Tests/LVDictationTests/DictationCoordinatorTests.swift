@@ -470,6 +470,78 @@ struct Harness {
         await h.coordinator.awaitPendingWork()
         #expect(await h.delivery.delivered.count == 1)
     }
+
+    @Test func rapidRepeatStartsScreenReadEvenWhilePreviousScreenReadIsStillExiting() async {
+        let firstStarted = DispatchSemaphore(value: 0)
+        let releaseFirst = DispatchSemaphore(value: 0)
+        let secondFinished = DispatchSemaphore(value: 0)
+        let callCount = Mutex(0)
+        actor CapturingScheduler: InferenceScheduling {
+            var screenTerms: [[String]] = []
+            func prewarm(_ kinds: Set<ModelKind>) async {}
+            func transcribe(_ audio: AudioSpan, job: JobID, priority: InferencePriority, options: ASROptions) async throws -> ASRResult {
+                screenTerms.append(options.screenTerms)
+                return ASRResult(text: "hello world", words: [], meanConfidence: 0.9)
+            }
+            func diarize(_ audio: AudioSpan, job: JobID, options: DiarizationOptions, progress: @escaping @Sendable (Double) -> Void) async throws -> DiarizationResult {
+                DiarizationResult(turns: [], frameProbabilities: [], framePeriod: 0.08, speakerCount: 0, saturated: false)
+            }
+            func cancel(_ job: JobID) async {}
+            func shutdown() async {}
+            nonisolated func statusUpdates() -> AsyncStream<SchedulerStatus> { AsyncStream { $0.finish() } }
+        }
+        let scheduler = CapturingScheduler()
+        let recorder = FakeDictationRecorder(samples: Signals.sine(frequency: 220, seconds: 1))
+        let coordinator = DictationCoordinator(
+            recorder: recorder,
+            scheduler: scheduler,
+            rules: UppercaseRules(),
+            cleaner: StubCleaner(outcome: .unchanged(.disabled)),
+            delivery: FakeDelivery(outcome: .pasted),
+            history: MemoryHistoryStore(),
+            targetProbe: { Harness.target },
+            settings: { AppSettings() },
+            dictionary: { [] },
+            clock: ManualClock(),
+            readScreenVocabulary: { _, _ in
+                let call = callCount.withLock { count -> Int in
+                    count += 1
+                    return count
+                }
+                if call == 1 {
+                    firstStarted.signal()
+                    _ = releaseFirst.wait(timeout: .now() + .seconds(2))
+                    return ["FirstTerm"]
+                }
+                secondFinished.signal()
+                return ["SecondTerm"]
+            }
+        )
+
+        // Start job 1 and wait until its detached screen read is running, then cancel job 1
+        // so its task is cancelled but still blocked before its defer runs.
+        await coordinator.handle(.start(at: HostTime(nanos: 1_000_000_000)))
+        let started = await withCheckedContinuation { continuation in
+            DispatchQueue.global().async { continuation.resume(returning: firstStarted.wait(timeout: .now() + .seconds(2))) }
+        }
+        #expect(started == .success)
+        await coordinator.handle(.cancel(at: HostTime(nanos: 1_500_000_000), discard: false))
+
+        // Immediately start job 2 while job 1's screen read is still blocked.
+        await coordinator.handle(.start(at: HostTime(nanos: 2_000_000_000)))
+        let finished = await withCheckedContinuation { continuation in
+            DispatchQueue.global().async { continuation.resume(returning: secondFinished.wait(timeout: .now() + .seconds(2))) }
+        }
+        #expect(finished == .success)
+        // Release job 1's screen read now so its defer runs while job 2 is active.
+        releaseFirst.signal()
+        try? await Task.sleep(for: .milliseconds(20))
+        await coordinator.handle(.stop(at: HostTime(nanos: 3_000_000_000)))
+        await coordinator.awaitPendingWork()
+
+        #expect(callCount.withLock { $0 } == 2)
+        #expect(await scheduler.screenTerms == [["SecondTerm"]])
+    }
 }
 
 /// Echoes the context into the text so tests can see what the coordinator passed.

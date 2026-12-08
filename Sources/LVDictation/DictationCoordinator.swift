@@ -331,9 +331,15 @@ public actor DictationCoordinator {
     }
 
     private func startScreenRead(for job: JobID, target: DeliveryTarget) {
-        guard screenRead == nil else { return }
+        if let existing = screenRead {
+            guard existing.job != job else { return }
+            existing.task.cancel()
+            screenRead = nil
+        }
         let task = Task { [settings, dictionary, autoPasteAllowed, readScreenVocabulary, targetProbe] in
-            defer { screenRead = nil }
+            defer {
+                if screenRead?.job == job { screenRead = nil }
+            }
             guard await settings().screenVocabulary, !Task.isCancelled, await autoPasteAllowed(),
                   !Task.isCancelled else { return }
             let known = await dictionary()
@@ -353,7 +359,10 @@ public actor DictationCoordinator {
     }
 
     private func dropScreenRead(_ job: JobID) {
-        if screenRead?.job == job { screenRead?.task.cancel() }
+        if screenRead?.job == job {
+            screenRead?.task.cancel()
+            screenRead = nil
+        }
         screenTerms[job] = nil
     }
 
