@@ -84,10 +84,12 @@ public struct MicrophoneDevices: Equatable, Sendable {
         var address = property(kAudioHardwarePropertyDevices)
         var size: UInt32 = 0
         let inputs: [MicrophoneDevice]
-        if AudioObjectGetPropertyDataSize(system, &address, 0, nil, &size) == noErr, size > 0 {
+        if AudioObjectGetPropertyDataSize(system, &address, 0, nil, &size) == noErr,
+           size >= UInt32(MemoryLayout<AudioDeviceID>.size) {
             var ids = [AudioDeviceID](repeating: 0, count: Int(size) / MemoryLayout<AudioDeviceID>.size)
-            let status = ids.withUnsafeMutableBytes {
-                AudioObjectGetPropertyData(system, &address, 0, nil, &size, $0.baseAddress!)
+            let status = ids.withUnsafeMutableBytes { buffer -> OSStatus in
+                guard let base = buffer.baseAddress else { return kAudioHardwareUnspecifiedError }
+                return AudioObjectGetPropertyData(system, &address, 0, nil, &size, base)
             }
             inputs = status == noErr ? ids.prefix(Int(size) / MemoryLayout<AudioDeviceID>.size).compactMap(input) : []
         } else {
