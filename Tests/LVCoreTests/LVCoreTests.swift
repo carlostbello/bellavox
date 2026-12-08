@@ -122,7 +122,7 @@ struct ContractTypeTests {
         #expect(settings.hotkey.pasteLastPickerShortcut)
         #expect(settings.appleIntelligenceCleanup && settings.historyRetentionDays == 7 && !settings.restoreClipboard)
         #expect(settings.dictationStyle == .polished)
-        #expect(settings.removeFillerWords && settings.spokenFormatting)
+        #expect(!settings.removeFillerWords && !settings.spokenFormatting && !settings.output.spokenNumbers)
         #expect(settings.hideOverlaysFromScreenSharing && settings.offerToRecordCalls)
         #expect(!settings.onboardingCompleted)
         #expect(settings.copyShortcut == CopyShortcutConfiguration())
@@ -304,4 +304,13 @@ struct ContractTypeTests {
         let emptyEnded = MeetingDocument(header: endedHeader, derived: nil, edits: MeetingEdits(), trackURLs: [:])
         #expect(emptyEnded.transcriptState == .none)
     }
+}
+
+@Test func vocabularySettingsDefaultOnAndDecodeOlderSettings() throws {
+    let older = try JSONDecoder().decode(AppSettings.self, from: Data(#"{"restoreClipboard":false}"#.utf8))
+    #expect(older.screenVocabulary)
+    #expect(older.learnFromCorrections)
+    #expect(!older.restoreClipboard)
+    let disabled = AppSettings(screenVocabulary: false, learnFromCorrections: false)
+    #expect(try JSONDecoder().decode(AppSettings.self, from: JSONEncoder().encode(disabled)) == disabled)
 }

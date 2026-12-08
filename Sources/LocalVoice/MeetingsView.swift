@@ -3,6 +3,7 @@ import LVCore
 import LVMeetings
 import SwiftUI
 
+// Hex src/rune_ui/meetings.rs and list_detail.rs.
 struct MeetingsView: View {
     let model: AppModel
     @ViewState private var headers: [MeetingHeader] = []
@@ -13,6 +14,7 @@ struct MeetingsView: View {
     @ViewState private var pendingDelete: MeetingHeader?
     @ViewState private var renaming: MeetingHeader?
     @ViewState private var renameDraft = ""
+    @FocusState private var listFocused: Bool
 
     /// Headers shown in the sidebar: all meetings, or search matches in rank order.
     private var visibleHeaders: [MeetingHeader] {
@@ -21,34 +23,53 @@ struct MeetingsView: View {
         return searchMatches.compactMap { byID[$0.meetingID] }
     }
 
-    private func snippet(for id: MeetingID) -> String? {
-        guard let match = searchMatches?.first(where: { $0.meetingID == id }), !match.snippet.isEmpty else { return nil }
-        return match.snippet
-    }
-
     var body: some View {
-        // HSplitView rather than NavigationSplitView: hosted in a plain NSWindow the latter
-        // ignored its column width and squeezed the sidebar to ~145 pt, truncating titles.
-        HSplitView {
-            VStack(spacing: 0) {
-                searchField
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 8)
-                Divider()
-                sidebarList
+        VStack(spacing: 0) {
+            PaneHeader("Meetings") {
+                Button("Import Audio/Video…") { model.importMeetingAudio() }
+                if model.importingMeetingFiles > 0 { ProgressView().controlSize(.small) }
+                Button {
+                    model.windows.navigation.sheet = .meetingSettings
+                } label: {
+                    Image(systemName: "gearshape")
+                }
+                .accessibilityLabel("Meeting Settings")
+                .help("Meeting Settings")
             }
-            .frame(minWidth: 220, idealWidth: 260, maxWidth: 300, maxHeight: .infinity)
-            detail
-                .frame(minWidth: 500, maxWidth: .infinity, maxHeight: .infinity)
+            if let pendingDelete {
+                InlineDeletePrompt(title: "Delete “\(pendingDelete.title)”?", cancel: { self.pendingDelete = nil }) {
+                    delete(pendingDelete)
+                }
+            }
+            if let message = model.lastMeetingMessage, selection == nil {
+                Banner(symbol: "info.circle", text: message).padding(10)
+            }
+            if headers.isEmpty {
+                ContentUnavailableView("No meetings yet", systemImage: "person.2", description: Text("Record a meeting or import an audio or video file."))
+            } else {
+                HStack(spacing: 0) {
+                    VStack(spacing: 8) {
+                        HistorySearchField(prompt: "Search meetings", query: $searchText)
+                            .padding(.horizontal, 12)
+                        sidebarList
+                    }
+                    .padding(.top, 12)
+                    .frame(width: 254)
+                    Divider()
+                    detail.frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+            }
         }
         .task(id: model.meetingsRevision) {
-            headers = await model.listMeetings()
-            if let requested = model.meetingsSelectionRequest, headers.contains(where: { $0.id == requested }) {
+            let updated = await model.listMeetings()
+            guard !Task.isCancelled else { return }
+            headers = updated
+            if let requested = model.meetingsSelectionRequest, updated.contains(where: { $0.id == requested }) {
                 selection = requested
                 model.meetingsSelectionRequest = nil
+            } else if !updated.contains(where: { $0.id == selection }) {
+                selection = updated.first?.id
             }
-            if let current = selection, !headers.contains(where: { $0.id == current }) { selection = nil }
-            if selection == nil { selection = headers.first?.id }
             await runSearch()
         }
         .task(id: searchText) {
@@ -63,12 +84,6 @@ struct MeetingsView: View {
             selection = requested
             model.meetingsSelectionRequest = nil
         }
-        .alert("Delete \u{201C}\(pendingDelete?.title ?? "meeting")\u{201D}?", isPresented: deleteAlertShown, presenting: pendingDelete) { header in
-            Button("Delete", role: .destructive) { delete(header) }
-            Button("Cancel", role: .cancel) { pendingDelete = nil }
-        } message: { _ in
-            Text("The recording, transcript, edits and notes are removed from this Mac. This cannot be undone.")
-        }
         .alert("Rename Meeting", isPresented: renameAlertShown, presenting: renaming) { header in
             TextField("Title", text: $renameDraft)
             Button("Rename") { commitRename(header) }
@@ -78,51 +93,95 @@ struct MeetingsView: View {
     }
 
     private var sidebarList: some View {
-        List(visibleHeaders, id: \.id, selection: $selection) { header in
-            VStack(alignment: .leading, spacing: 2) {
-                Text(header.title).lineLimit(1)
-                HStack(spacing: 6) {
-                    Text(header.createdAt.formatted(date: .abbreviated, time: .shortened))
-                    if model.isRecordingMeeting(header.id) {
-                        Text("· recording").foregroundStyle(.red)
-                    } else if header.endedAt == nil {
-                        Text("· interrupted")
-                            .help("BellaVox quit while this meeting was recording. The audio captured until then is kept; Finalize transcribes it.")
+        let calendar = Calendar.current
+        let groups = Dictionary(grouping: visibleHeaders) { calendar.startOfDay(for: $0.createdAt) }
+        let days = groups.keys.sorted(by: >)
+        let order = days.flatMap { groups[$0] ?? [] }
+        return ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 2) {
+                    ForEach(days, id: \.self) { day in
+                        Text(calendar.isDateInToday(day) ? "Today" : calendar.isDateInYesterday(day) ? "Yesterday" : day.formatted(date: .abbreviated, time: .omitted))
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                            .accessibilityAddTraits(.isHeader)
+                            .padding(.horizontal, 6)
+                            .padding(.top, 6)
+                        ForEach(groups[day] ?? [], id: \.id) { header in
+                            meetingRow(header)
+                                .padding(.horizontal, 6)
+                                .background(selection == header.id ? Color.accentColor.opacity(0.14) : .clear,
+                                            in: RoundedRectangle(cornerRadius: 6))
+                                .contentShape(Rectangle())
+                                .onTapGesture { chooseMeeting(header.id) }
+                                .accessibilityAddTraits(selection == header.id ? [.isButton, .isSelected] : .isButton)
+                                .accessibilityAction { chooseMeeting(header.id) }
+                                .id(header.id)
+                        }
                     }
-                    if model.finalizeStates[header.id]?.running == true { Text("· finalizing") }
                 }
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                if let snippet = snippet(for: header.id) {
-                    Text(snippet).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                .padding(.horizontal, 8)
+                .padding(.bottom, 8)
+            }
+            .focusable()
+            .focusEffectDisabled()
+            .focused($listFocused)
+            .onKeyPress(keys: [.upArrow, .downArrow]) { press in
+                guard !order.isEmpty else { return .ignored }
+                let direction = press.key == .upArrow ? -1 : 1
+                let index = order.firstIndex { $0.id == selection } ?? (direction > 0 ? -1 : order.count)
+                let next = min(max(index + direction, 0), order.count - 1)
+                selection = order[next].id
+                return .handled
+            }
+            .onChange(of: selection) { _, id in
+                if let id { proxy.scrollTo(id) }
+            }
+            .onDeleteCommand {
+                if let selection, let header = headers.first(where: { $0.id == selection }), canDelete(selection) {
+                    pendingDelete = header
                 }
             }
-            .contextMenu {
-                Button("Rename…") { beginRename(header) }
-                    .disabled(!model.canModifyMeeting(header.id))
-                Button("Delete…", role: .destructive) { pendingDelete = header }
-                    .disabled(!canDelete(header.id))
+            .overlay {
+                if visibleHeaders.isEmpty {
+                    ContentUnavailableView("No matches", systemImage: "magnifyingglass", description: Text("Try a different search."))
+                }
             }
         }
-        .onDeleteCommand {
-            if let selection, let header = headers.first(where: { $0.id == selection }), canDelete(selection) {
-                pendingDelete = header
-            }
+    }
+
+    private func chooseMeeting(_ id: MeetingID) {
+        selection = id
+        listFocused = true
+    }
+
+    private func meetingRow(_ header: MeetingHeader) -> some View {
+        let status: (icon: String, label: String)?
+        if model.isRecordingMeeting(header.id) {
+            status = ("record.circle", "Recording")
+        } else if model.finalizeStates[header.id]?.running == true {
+            status = ("waveform", "Transcribing")
+        } else if header.endedAt == nil {
+            status = ("exclamationmark.circle", "Interrupted")
+        } else {
+            status = nil
         }
-        .overlay {
-            if headers.isEmpty {
-                Text("No meetings yet. Start one from the menu bar, or import a recording.")
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-                    .padding()
-            } else if searchMatches?.isEmpty == true {
-                Text("No meetings match \u{201C}\(searchText)\u{201D}.")
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-                    .padding()
-            }
+        let canCopy = header.endedAt != nil || model.draftTranscripts.contains(header.id) || model.readyTranscripts.contains(header.id)
+        let snippet = searchMatches?.first { $0.meetingID == header.id }?.snippet
+        return CompactHistoryRow(title: header.title, date: header.createdAt,
+                                 symbol: status?.icon, subtitle: status?.label, canCopy: canCopy) {
+            Task { _ = await model.copyMeetingTranscript(header.id) }
         }
-        .safeAreaInset(edge: .bottom) { importBar }
+        .accessibilityHint(status?.label ?? "")
+        .help(snippet.flatMap { $0.isEmpty ? nil : $0 } ?? header.title)
+        .contextMenu {
+            Button("Copy Transcript") { Task { _ = await model.copyMeetingTranscript(header.id) } }
+                .disabled(!canCopy)
+            Button("Rename…") { beginRename(header) }
+                .disabled(!model.canModifyMeeting(header.id))
+            Button("Delete…", role: .destructive) { pendingDelete = header }
+                .disabled(!canDelete(header.id))
+        }
     }
 
     @ViewBuilder private var detail: some View {
@@ -135,29 +194,8 @@ struct MeetingsView: View {
             )
             .id(selection)
         } else {
-            Text("Select a meeting").foregroundStyle(.secondary)
+            ContentUnavailableView("Select a meeting", systemImage: "text.document", description: Text("Choose a row to see its transcript."))
         }
-    }
-
-    private var searchField: some View {
-        HStack(spacing: 6) {
-            Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-            TextField("Search meetings", text: $searchText)
-                .textFieldStyle(.plain)
-            if !searchText.isEmpty {
-                Button { searchText = "" } label: { Image(systemName: "xmark.circle.fill") }
-                    .buttonStyle(.borderless)
-                    .foregroundStyle(.secondary)
-                    .accessibilityLabel("Clear search")
-            }
-        }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 5)
-        .background(RoundedRectangle(cornerRadius: 7).fill(Color.secondary.opacity(0.1)))
-    }
-
-    private var deleteAlertShown: Binding<Bool> {
-        Binding(get: { pendingDelete != nil }, set: { if !$0 { pendingDelete = nil } })
     }
 
     private var renameAlertShown: Binding<Bool> {
@@ -205,31 +243,7 @@ struct MeetingsView: View {
         }
     }
 
-    /// "Import Audio/Video…": decodes a local file into a new meeting, then finalizes it.
-    private var importBar: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Divider()
-            HStack(spacing: 8) {
-                Button {
-                    model.importMeetingAudio()
-                } label: {
-                    Label("Import Audio/Video…", systemImage: "square.and.arrow.down")
-                }
-                .help("Transcribe a recording (WAV, AIFF, CAF, FLAC, MP3, AAC, M4A, MP4, MOV) on this Mac. The file is copied as a meeting track; nothing is uploaded.")
-                if model.importingMeetingFiles > 0 {
-                    ProgressView().controlSize(.small)
-                }
-            }
-            .padding(.horizontal, 10)
-            if let message = model.lastMeetingMessage {
-                Text(message).font(.caption).foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .padding(.horizontal, 10)
-            }
-        }
-        .padding(.bottom, 8)
-        .background(.bar)
-    }
+
 }
 
 /// Runs async work one item at a time, in enqueue order, on the main actor. The editor routes
@@ -268,11 +282,13 @@ struct MeetingEditorView: View {
     @FocusState private var focusedRow: String?
     /// Natural height of the banners + notes/chapters block, measured inside its scroll view.
     @ViewState private var detailsHeight: CGFloat = 0
+    @ViewState private var transcriptPinned = true
+    @ViewState private var transcriptUserScrolling = false
 
     var body: some View {
         GeometryReader { proxy in
             VStack(alignment: .leading, spacing: 0) {
-                toolbar(compact: proxy.size.width < 640)
+                toolbar(width: proxy.size.width)
                     .padding(12)
                 Divider()
                 // Banners, notes and chapters grow with the meeting: keep them in their own
@@ -292,17 +308,24 @@ struct MeetingEditorView: View {
                 .frame(height: min(detailsHeight, max(96, proxy.size.height * 0.35)))
                 if detailsHeight > 1 { Divider() }
                 if let document {
-                    if document.isLiveDraft && document.hasAnyTranscript {
+                    if document.isLiveDraft || (isCurrentlyRecording && model.settings.liveRollingTranscription) {
                         // Provisional and read-only: speaker labels and editing unlock after the
                         // final transcript exists (edits anchor to finalized segments only).
                         transcript(document)
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
                     } else if document.hasTranscript {
-                        HSplitView {
-                            transcript(document)
-                                .frame(minWidth: 300, maxHeight: .infinity)
-                            speakerPanel(document)
-                                .frame(minWidth: 180, idealWidth: 240, maxWidth: 320, maxHeight: .infinity)
+                        if proxy.size.width < 500 {
+                            VSplitView {
+                                transcript(document).frame(minHeight: 120, maxHeight: .infinity)
+                                speakerPanel(document).frame(minHeight: 75, idealHeight: 110, maxHeight: 160)
+                            }
+                        } else {
+                            HSplitView {
+                                transcript(document)
+                                    .frame(minWidth: 300, maxHeight: .infinity)
+                                speakerPanel(document)
+                                    .frame(minWidth: 180, idealWidth: 240, maxWidth: 320, maxHeight: .infinity)
+                            }
                         }
                     } else {
                         ScrollView { emptyState.frame(maxWidth: .infinity, alignment: .leading) }
@@ -320,6 +343,12 @@ struct MeetingEditorView: View {
         .task(id: model.meetingRevisions[meetingID] ?? 0) {
             editQueue.enqueue { await reload() }
         }
+        .onChange(of: model.liveRollingUpdate) { _, update in
+            if let update { document?.applyRollingUpdate(update) }
+        }
+        .onChange(of: model.liveIntelligenceHeader) { _, header in
+            if let header { document?.applyLiveIntelligence(header) }
+        }
         .onChange(of: focusedRow) { old, _ in
             if let old { commitText(old) }
         }
@@ -334,9 +363,12 @@ struct MeetingEditorView: View {
         return false
     }
 
-    /// `compact` (narrow editor) shows Copy Agent Prompt as an icon so every action stays visible.
-    private func toolbar(compact: Bool) -> some View {
-        HStack(spacing: 12) {
+    private func toolbar(width: CGFloat) -> some View {
+        let compact = width < 640
+        let stacked = width < 400 || (width < 540 && finalizeState?.running == true)
+        let layout = stacked ? AnyLayout(VStackLayout(alignment: .leading, spacing: 8))
+                             : AnyLayout(HStackLayout(spacing: 12))
+        return layout {
             VStack(alignment: .leading, spacing: 2) {
                 Text(document?.header.title ?? "Meeting").font(.title3.weight(.semibold))
                     .lineLimit(2)
@@ -346,105 +378,128 @@ struct MeetingEditorView: View {
                         .lineLimit(2)
                 }
             }
-            .frame(minWidth: 80, maxWidth: .infinity, alignment: .leading)
+            .frame(maxWidth: .infinity, alignment: .leading)
             .layoutPriority(-1)
-            if let state = finalizeState, state.running {
-                ProgressView(value: state.progress?.fraction ?? 0)
-                    .frame(width: 100)
+            HStack(spacing: compact ? 7 : 12) {
+                toolbarActions(compact: compact)
+            }
+        }
+    }
+
+    @ViewBuilder private func toolbarActions(compact: Bool) -> some View {
+        if let state = finalizeState, state.running {
+            ProgressView(value: state.progress?.fraction ?? 0)
+                .frame(width: 100)
+            if !compact {
                 Text(stageText(state.progress)).font(.caption).foregroundStyle(.secondary)
                     .lineLimit(1)
-                Button("Cancel") { model.cancelFinalize(meetingID) }
-                    .fixedSize()
-            } else {
-                Button(document?.hasTranscript == true ? "Reprocess" : "Finalize") {
-                    model.finalize(meetingID)
-                }
+            }
+            Button("Cancel") { model.cancelFinalize(meetingID) }
                 .fixedSize()
-                .disabled(model.asrStatus != .ready || isCurrentlyRecording || document == nil)
-                .help("Transcribe each track and label speakers on this Mac. The recording is never modified.")
-            }
-            Button {
-                copyAgentPrompt()
-            } label: {
-                if compact {
-                    Image(systemName: "sparkles")
-                } else {
-                    Label("Copy Agent Prompt", systemImage: "sparkles")
-                }
+        } else {
+            Button(document?.hasTranscript == true ? "Reprocess" : "Finalize") {
+                model.finalize(meetingID)
             }
             .fixedSize()
-            .accessibilityLabel("Copy Agent Prompt")
-            .help("Copy a short prompt that points your AI assistant at this meeting through BellaVox's local MCP server or lvtool (works while recording, too). The transcript itself is not copied and nothing is sent anywhere.")
-            .disabled(document == nil)
-            Menu("Export") {
-                Button("Copy Transcript") { copyTranscript() }
-                    .disabled(document?.hasAnyTranscript != true)
-                Button("Copy Full Transcript Prompt") { copyFullTranscriptPrompt() }
-                    .disabled(document?.hasAnyTranscript != true)
-                    .help("Copy the whole transcript wrapped in a summarize / decisions / action-items prompt.")
-                Divider()
-                ForEach(TranscriptExportFormat.allCases) { format in
-                    Button(format.displayName) { export(format) }
-                        .disabled(document?.hasTranscript != true)
-                }
-            }
-            .fixedSize()
-            .disabled(document?.hasAnyTranscript != true)
-            Menu {
-                Button("Rename Meeting…") {
-                    if let header = document?.header { onRename(header) }
-                }
-                .disabled(isCurrentlyRecording || document == nil)
-                Divider()
-                Button("Delete Meeting…", role: .destructive) {
-                    if let header = document?.header { onDelete(header) }
-                }
-                .disabled(isCurrentlyRecording || finalizeState?.running == true || document == nil)
-            } label: {
-                Image(systemName: "ellipsis.circle")
-            }
-            .menuIndicator(.hidden)
-            .fixedSize()
-            .accessibilityLabel("More actions")
+            .disabled(model.asrStatus != .ready || isCurrentlyRecording || document == nil)
+            .help("Transcribe each track and label speakers on this Mac. The recording is never modified.")
         }
+        Button {
+            copyAgentPrompt()
+        } label: {
+            if compact {
+                Image(systemName: "sparkles")
+            } else {
+                Label("Copy Agent Prompt", systemImage: "sparkles")
+            }
+        }
+        .fixedSize()
+        .accessibilityLabel("Copy Agent Prompt")
+        .help("Copy a short prompt that points your AI assistant at this meeting through BellaVox's local MCP server or lvtool (works while recording, too). The transcript itself is not copied and nothing is sent anywhere.")
+        .disabled(document == nil)
+        Menu("Export") {
+            Button("Copy Transcript") { copyTranscript() }
+                .disabled(document?.hasAnyTranscript != true)
+            Button("Copy Full Transcript Prompt") { copyFullTranscriptPrompt() }
+                .disabled(document?.hasAnyTranscript != true)
+                .help("Copy the whole transcript wrapped in a summarize / decisions / action-items prompt.")
+            Divider()
+            ForEach(TranscriptExportFormat.allCases) { format in
+                Button(format.displayName) { export(format) }
+                    .disabled(document?.hasTranscript != true)
+            }
+        }
+        .fixedSize()
+        .disabled(document?.hasAnyTranscript != true)
+        Menu {
+            Button("Rename Meeting…") {
+                if let header = document?.header { onRename(header) }
+            }
+            .disabled(isCurrentlyRecording || document == nil)
+            Divider()
+            Button("Delete Meeting…", role: .destructive) {
+                if let header = document?.header { onDelete(header) }
+            }
+            .disabled(isCurrentlyRecording || finalizeState?.running == true || document == nil)
+        } label: {
+            Image(systemName: "ellipsis.circle")
+        }
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .accessibilityLabel("More actions")
     }
 
     // MARK: Banners
 
     @ViewBuilder private var banners: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            if model.diarizerStatus != .ready {
-                Banner(symbol: "person.2.slash", text: "Speaker labels unavailable: diarizer not provisioned. Transcripts are produced without speaker labels; import the speaker model in Setup, then finalize again to add them.")
-            }
-            if let error = finalizeState?.errorMessage {
-                Banner(symbol: "exclamationmark.triangle", text: error)
-            }
-            if let document, document.isLiveDraft {
-                Banner(symbol: "waveform", text: liveDraftText(document))
-                if let error = document.rollingError {
-                    Banner(symbol: "exclamationmark.triangle", text: error)
+        let notices = meetingNotices
+        if let first = notices.first {
+            HStack(spacing: 8) {
+                Banner(symbol: first.symbol, text: first.text)
+                if let document, document.deletedSegmentCount > 0 {
+                    Button("Restore All") { apply(.restoreAllSegments) }.fixedSize()
+                }
+                if notices.count > 1 {
+                    Menu {
+                        ForEach(Array(notices.dropFirst().enumerated()), id: \.offset) { _, notice in
+                            Text(notice.text)
+                        }
+                    } label: { Image(systemName: "ellipsis.circle") }
+                    .menuStyle(.borderlessButton)
+                    .fixedSize()
+                    .accessibilityLabel("More meeting notices")
                 }
             }
-            if let document, !document.saturatedSources.isEmpty {
-                let names = document.saturatedSources.map(MeetingDocumentModel.sourceBadge).joined(separator: " and ")
-                Banner(symbol: "person.3", text: "The \(names) track used all 4 speaker slots. More people may have spoken than can be separated, so some may share a label.")
-            }
-            if let document, document.deletedSegmentCount > 0 {
-                HStack {
-                    Banner(symbol: "trash", text: "\(document.deletedSegmentCount) deleted segment(s) are hidden from the transcript and exports.")
-                    Button("Restore All") { apply(.restoreAllSegments) }
-                        .fixedSize()
-                }
-            }
-            if let document, document.orphanedEditCount > 0 {
-                Banner(symbol: "pencil.slash", text: "\(document.orphanedEditCount) earlier edit(s) refer to segments that changed after reprocessing; they are kept but not shown.")
-            }
-            if let message {
-                Banner(symbol: "info.circle", text: message)
-            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 6)
+    }
+
+    private var meetingNotices: [(symbol: String, text: String)] {
+        var notices: [(String, String)] = []
+        if let message { notices.append(("info.circle", message)) }
+        if let error = finalizeState?.errorMessage ?? document?.rollingError {
+            notices.append(("exclamationmark.triangle", error))
+        }
+        if isCurrentlyRecording, let warning = model.captureHealthWarning {
+            notices.append(("exclamationmark.triangle", warning))
+        }
+        if let message = model.lastMeetingMessage { notices.append(("info.circle", message)) }
+        if let document, document.isLiveDraft { notices.append(("waveform", liveDraftText(document))) }
+        if let document, document.deletedSegmentCount > 0 {
+            notices.append(("trash", "\(document.deletedSegmentCount) deleted segments are hidden from transcripts and exports."))
+        }
+        if let document, document.orphanedEditCount > 0 {
+            notices.append(("pencil.slash", "\(document.orphanedEditCount) earlier edits refer to segments that changed after reprocessing."))
+        }
+        if let document, !document.saturatedSources.isEmpty {
+            let names = document.saturatedSources.map(MeetingDocumentModel.sourceBadge).joined(separator: " and ")
+            notices.append(("person.3", "The \(names) track used all four speaker slots. Some speakers may share a label."))
+        }
+        if model.diarizerStatus != .ready {
+            notices.append(("person.2.slash", "Download Sortformer in Speech Models for speaker labels."))
+        }
+        return notices
     }
 
     /// Generated notes and chapters, read from the meeting header (the same fields search and
@@ -546,53 +601,102 @@ struct MeetingEditorView: View {
 
     // MARK: Transcript
 
+    // Hex src/rune_ui/meetings/detail.rs and meetings_host.rs: one header per turn and a
+    // listening row during recording. Only a reader already at the bottom follows new text.
     private func transcript(_ document: MeetingDocumentModel) -> some View {
-        let live = document.isLiveDraft
         let rows = document.rows
+        let byID = Dictionary(rows.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let recording = isCurrentlyRecording
         return ScrollViewReader { proxy in
-            List(rows) { row in
-                if live {
-                    liveRow(row, document: document)
-                } else {
-                    editableRow(row, document: document)
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 10) {
+                    ForEach(MeetingDocumentModel.turns(from: rows)) { turn in
+                        let sentences = turn.segmentIDs.compactMap { byID[$0] }
+                        if let first = sentences.first {
+                            transcriptTurn(turn, first: first, sentences: sentences, document: document)
+                            Divider()
+                        }
+                    }
+                    if recording {
+                        Text("Listening…").foregroundStyle(.secondary)
+                    }
+                    Color.clear.frame(height: 1).id("transcript-bottom")
+                }
+                .padding(12)
+            }
+            .onScrollGeometryChange(for: Bool.self, of: Self.isTranscriptPinned) { _, pinned in
+                if transcriptUserScrolling { transcriptPinned = pinned }
+            }
+            .onScrollPhaseChange { oldPhase, phase, context in
+                let wasUserScrolling = oldPhase.isScrolling && oldPhase != .animating
+                transcriptUserScrolling = phase.isScrolling && phase != .animating
+                if wasUserScrolling || transcriptUserScrolling {
+                    transcriptPinned = Self.isTranscriptPinned(context.geometry)
                 }
             }
-            .onChange(of: rows.last?.id) { _, last in
-                // Follow the newest settled speech while the draft grows.
-                guard live, let last else { return }
-                withAnimation(.easeOut(duration: 0.2)) { proxy.scrollTo(last, anchor: .bottom) }
-            }
-            .onAppear {
-                guard live, let last = rows.last?.id else { return }
-                proxy.scrollTo(last, anchor: .bottom)
+            .onChange(of: document.rolling?.revision, initial: true) {
+                guard recording, transcriptPinned, !transcriptUserScrolling else { return }
+                proxy.scrollTo("transcript-bottom", anchor: .bottom)
             }
         }
     }
 
-    /// Read-only provisional row: selectable text, no speaker reassignment or delete.
-    private func liveRow(_ row: MeetingRow, document: MeetingDocumentModel) -> some View {
+    private static func isTranscriptPinned(_ geometry: ScrollGeometry) -> Bool {
+        geometry.contentSize.height + geometry.contentInsets.bottom - geometry.visibleRect.maxY <= 24
+    }
+
+    @ViewBuilder
+    private func transcriptTurn(_ turn: TranscriptTurn, first: MeetingRow, sentences: [MeetingRow], document: MeetingDocumentModel) -> some View {
+        let live = document.isLiveDraft || isCurrentlyRecording
+        // A one-sentence finalized turn edits in place: its controls share the turn header.
+        let inlineEditor = !isCurrentlyRecording && !live && sentences.count == 1
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 8) {
-                Text(row.speakerLabel).font(.callout.weight(.semibold))
-                sourceBadge(row)
-                Text(TranscriptExporter.clock(row.start))
+                Text(turn.speakerLabel).font(.callout.weight(.semibold))
+                sourceBadge(first)
+                Text(TranscriptExporter.clock(turn.start))
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(.secondary)
-                if !isCurrentlyRecording {
-                    playButton(row, document: document)
+                if inlineEditor {
+                    rowControls(first, document: document, showTime: false)
+                } else {
+                    // The header plays the whole turn, so playback never needs the sentences expanded.
+                    if !isCurrentlyRecording { turnPlayButton(turn, first: first, document: document) }
+                    Spacer()
                 }
-                Spacer()
             }
-            Text(row.text)
-                .textSelection(.enabled)
-                .fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: .infinity, alignment: .leading)
+            if inlineEditor {
+                rowEditor(first, document: document)
+            } else if isCurrentlyRecording || sentences.count == 1 {
+                transcriptTurnText(turn)
+            } else {
+                DisclosureGroup {
+                    ForEach(sentences) { row in
+                        if live {
+                            HStack {
+                                Text(row.text).textSelection(.enabled)
+                                playButton(row, document: document)
+                            }
+                        } else {
+                            editableRow(row, document: document, showTime: true)
+                        }
+                    }
+                } label: {
+                    transcriptTurnText(turn)
+                }
+            }
         }
         .padding(.vertical, 4)
-        .id(row.id)
-        .contextMenu {
-            Button("Copy Text") { Task { await model.copy(text: row.text) } }
-        }
+    }
+
+    private func transcriptTurnText(_ turn: TranscriptTurn) -> some View {
+        Text(turn.text)
+            .textSelection(.enabled)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contextMenu {
+                Button("Copy Text") { Task { await model.copy(text: turn.text) } }
+            }
     }
 
     private func sourceBadge(_ row: MeetingRow) -> some View {
@@ -601,6 +705,21 @@ struct MeetingEditorView: View {
             .padding(.horizontal, 6)
             .padding(.vertical, 2)
             .background(Capsule().fill(row.source == .microphone ? Color.blue.opacity(0.15) : Color.purple.opacity(0.15)))
+    }
+
+    /// Plays a turn end to end from its source track (every sentence in it, gaps included).
+    private func turnPlayButton(_ turn: TranscriptTurn, first: MeetingRow, document: MeetingDocumentModel) -> some View {
+        let id = "turn:\(turn.id)"
+        let playing = player.playingSegmentID == id
+        return Button {
+            player.toggle(segmentID: id, url: document.trackURLs[first.source], start: turn.start, end: turn.end)
+        } label: {
+            Image(systemName: playing ? "stop.fill" : "play.fill")
+        }
+        .buttonStyle(.borderless)
+        .disabled(document.trackURLs[first.source] == nil)
+        .help(playing ? "Stop" : "Play this turn")
+        .accessibilityLabel(playing ? "Stop" : "Play turn")
     }
 
     private func playButton(_ row: MeetingRow, document: MeetingDocumentModel) -> some View {
@@ -614,39 +733,48 @@ struct MeetingEditorView: View {
         .accessibilityLabel(player.playingSegmentID == row.id ? "Stop" : "Play segment")
     }
 
-    private func editableRow(_ row: MeetingRow, document: MeetingDocumentModel) -> some View {
+    private func editableRow(_ row: MeetingRow, document: MeetingDocumentModel, showTime: Bool) -> some View {
         VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 8) {
-                speakerMenu(row, document: document)
-                sourceBadge(row)
-                Text(TranscriptExporter.clock(row.start))
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(.secondary)
-                playButton(row, document: document)
-                if row.isTextEdited {
-                    Text("edited").font(.caption2).foregroundStyle(.secondary)
-                }
-                Spacer()
-                Button {
-                    deleteSegment(row)
-                } label: {
-                    Image(systemName: "trash")
-                }
-                .buttonStyle(.borderless)
-                .foregroundStyle(.secondary)
-                .help("Delete this segment from the transcript. The recording is not changed; Restore All brings it back.")
-                .accessibilityLabel("Delete segment")
-            }
-            TextField("Text", text: draftBinding(row), axis: .vertical)
-                .textFieldStyle(.plain)
-                .focused($focusedRow, equals: row.id)
-                .onSubmit { commitText(row.id) }
+            HStack(spacing: 8) { rowControls(row, document: document, showTime: showTime) }
+            rowEditor(row, document: document)
         }
         .padding(.vertical, 4)
-        .contextMenu {
-            Button("Copy Text") { Task { await model.copy(text: drafts[row.id] ?? row.text) } }
-            Button("Delete Segment", role: .destructive) { deleteSegment(row) }
+    }
+
+    /// Speaker, time, playback, edited marker and delete for one segment (ends with a Spacer).
+    @ViewBuilder
+    private func rowControls(_ row: MeetingRow, document: MeetingDocumentModel, showTime: Bool) -> some View {
+        if row.source == .systemAudio { speakerMenu(row, document: document) }
+        if showTime {
+            Text(TranscriptExporter.clock(row.start))
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(.secondary)
         }
+        playButton(row, document: document)
+        if row.isTextEdited {
+            Text("edited").font(.caption2).foregroundStyle(.secondary)
+        }
+        Spacer()
+        Button {
+            deleteSegment(row)
+        } label: {
+            Image(systemName: "trash")
+        }
+        .buttonStyle(.borderless)
+        .foregroundStyle(.secondary)
+        .help("Delete this segment from the transcript. The recording is not changed; Restore All brings it back.")
+        .accessibilityLabel("Delete segment")
+    }
+
+    private func rowEditor(_ row: MeetingRow, document: MeetingDocumentModel) -> some View {
+        TextField("Text", text: draftBinding(row), axis: .vertical)
+            .textFieldStyle(.plain)
+            .focused($focusedRow, equals: row.id)
+            .onSubmit { commitText(row.id) }
+            .contextMenu {
+                Button("Copy Text") { Task { await model.copy(text: drafts[row.id] ?? row.text) } }
+                Button("Delete Segment", role: .destructive) { deleteSegment(row) }
+            }
     }
 
     private func speakerMenu(_ row: MeetingRow, document: MeetingDocumentModel) -> some View {
@@ -662,10 +790,11 @@ struct MeetingEditorView: View {
                 Button("Restore model speaker") { apply(.reassignSegment(segmentID: row.id, to: nil)) }
             }
         } label: {
-            Text(row.speakerLabel).font(.callout.weight(.semibold))
+            Image(systemName: "person.crop.circle")
         }
         .menuStyle(.button)
         .buttonStyle(.borderless)
+        .accessibilityLabel("Assign segment speaker")
         .fixedSize()
     }
 
@@ -724,7 +853,9 @@ struct MeetingEditorView: View {
     /// Unsaved drafts that still differ from the reloaded text are kept, not wiped.
     private func reload() async {
         do {
-            let loaded = try await model.loadDocument(meetingID)
+            var loaded = try await model.loadDocument(meetingID)
+            if let update = model.liveRollingUpdate { loaded.applyRollingUpdate(update) }
+            if let header = model.liveIntelligenceHeader { loaded.applyLiveIntelligence(header) }
             document = loaded
             drafts = loaded.unsavedTextDrafts(drafts)
             nameDrafts = loaded.unsavedNameDrafts(nameDrafts)

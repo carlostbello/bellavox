@@ -72,6 +72,8 @@ public actor FileMeetingStore: MeetingStoring {
     /// The stored header, with legacy sidecars (`notes.md`, `chapters.json`, written before notes
     /// and chapters moved onto the header) filling `notes` / `chapters` only when the header's own
     /// field is nil. Populated header fields always win; an unreadable sidecar is ignored.
+    public func meetingHeader(_ id: MeetingID) async throws -> MeetingHeader { try loadHeader(id) }
+
     func loadHeader(_ id: MeetingID) throws -> MeetingHeader {
         var header = try AtomicFile.readVersioned(MeetingHeader.self, schemaVersion: MeetingHeader.schemaVersion, from: paths.meetingHeaderFile(id))
         if header.notes == nil { header.notes = legacyNotes(id, header: header) }
@@ -287,7 +289,12 @@ public actor FileMeetingStore: MeetingStoring {
     func loadDerived(_ id: MeetingID) throws -> DerivedTranscript? {
         guard let run = currentRunID(id) else { return nil }
         let file = paths.derivedRunDirectory(id, runID: run).appendingPathComponent("transcript.json")
-        return try AtomicFile.readVersioned(DerivedTranscript.self, schemaVersion: DerivedTranscript.schemaVersion, from: file)
+        do {
+            return try AtomicFile.readVersioned(DerivedTranscript.self, schemaVersion: DerivedTranscript.schemaVersion, from: file)
+        } catch StorageError.notFound {
+            // A missing final transcript leaves the meeting openable and reprocessable.
+            return nil
+        }
     }
 
     // MARK: - Edits
@@ -378,7 +385,8 @@ public actor FileMeetingStore: MeetingStoring {
             guard let header = try? loadHeader(id) else { continue }
             if Self.lockHeld(paths.activeLockFile(id)) { continue }
             guard let endedAt = header.endedAt else { continue }
-            guard currentRunID(id) != nil else { continue }
+            // Hex src/meeting/retention.rs. A dangling pointer is not a usable transcript.
+            guard (try? loadDerived(id)) != nil else { continue }
             guard endedAt < cutoff else { continue }
             let tracks = paths.tracksDirectory(id)
             guard let names = try? fm.contentsOfDirectory(atPath: tracks.path) else { continue }

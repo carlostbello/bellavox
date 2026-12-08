@@ -5,8 +5,15 @@ import Foundation
 public struct AppSettings: Sendable, Codable, Equatable {
     public static let schemaVersion = 1
     public var hotkey: HotkeyConfiguration
+    public var desktopLabs = DesktopLabs()
+    public var dictationHUDPosition = DictationHUDPosition.top
+    public var recordingAudioBehavior = RecordingAudioBehavior.doNothing
+    public var recordingDuckVolume = 0.2
     public var appleIntelligenceCleanup: Bool
+    public var screenVocabulary: Bool
+    public var learnFromCorrections: Bool
     public var retainDictationAudio: Bool
+    // -1 stops retaining new dictations, 0 keeps them indefinitely. Positive values are days.
     public var historyRetentionDays: Int
     public var meetingRetentionDays: Int
     public var pasteSettleMilliseconds: Int
@@ -44,6 +51,12 @@ public struct AppSettings: Sendable, Codable, Equatable {
     /// Show a reminder capsule shortly before an upcoming calendar meeting with a recognized call
     /// link, only when Calendar access is already granted (never prompts or auto-records).
     public var showCalendarReminders: Bool
+    public var soundEffects: Bool
+    public var soundTheme: DictationSoundSet
+    public var microphoneUID: String?
+    public var microphoneName: String?
+    public var avoidBluetoothMicrophone: Bool
+    public var releaseMicrophoneWhileIdle: Bool
 
     public var dictationStyle: DictationStyle {
         get { output.defaultStyle }
@@ -62,9 +75,9 @@ public struct AppSettings: Sendable, Codable, Equatable {
         hotkey: HotkeyConfiguration = HotkeyConfiguration(),
         appleIntelligenceCleanup: Bool = false,
         retainDictationAudio: Bool = false,
-        historyRetentionDays: Int = 30,
+        historyRetentionDays: Int = 7,
         meetingRetentionDays: Int = 90,
-        pasteSettleMilliseconds: Int = 180,
+        pasteSettleMilliseconds: Int = 500,
         restoreClipboard: Bool = true,
         output: DictationOutputSettings = DictationOutputSettings(),
         dictationStyle: DictationStyle? = nil,
@@ -79,10 +92,20 @@ public struct AppSettings: Sendable, Codable, Equatable {
         autoExportMarkdown: Bool = false,
         autoExportFolderPath: String? = nil,
         meetingAudioRetentionDays: Int = 0,
-        showCalendarReminders: Bool = true
+        showCalendarReminders: Bool = true,
+        screenVocabulary: Bool = true,
+        learnFromCorrections: Bool = true,
+        soundEffects: Bool = true,
+        soundTheme: DictationSoundSet = .classic,
+        microphoneUID: String? = nil,
+        microphoneName: String? = nil,
+        avoidBluetoothMicrophone: Bool = true,
+        releaseMicrophoneWhileIdle: Bool = false
     ) {
         self.hotkey = hotkey
         self.appleIntelligenceCleanup = appleIntelligenceCleanup
+        self.screenVocabulary = screenVocabulary
+        self.learnFromCorrections = learnFromCorrections
         self.retainDictationAudio = retainDictationAudio
         self.historyRetentionDays = historyRetentionDays
         self.meetingRetentionDays = meetingRetentionDays
@@ -103,22 +126,38 @@ public struct AppSettings: Sendable, Codable, Equatable {
         self.autoExportFolderPath = autoExportFolderPath
         self.meetingAudioRetentionDays = max(0, meetingAudioRetentionDays)
         self.showCalendarReminders = showCalendarReminders
+        self.soundEffects = soundEffects
+        self.soundTheme = soundTheme
+        self.microphoneUID = microphoneUID
+        self.microphoneName = microphoneName
+        self.avoidBluetoothMicrophone = avoidBluetoothMicrophone
+        self.releaseMicrophoneWhileIdle = releaseMicrophoneWhileIdle
     }
 
     private enum CodingKeys: String, CodingKey {
+        case desktopLabs, dictationHUDPosition, recordingAudioBehavior, recordingDuckVolume
         case hotkey, appleIntelligenceCleanup, retainDictationAudio, historyRetentionDays, meetingRetentionDays
         case pasteSettleMilliseconds, restoreClipboard, output
+        case screenVocabulary, learnFromCorrections
         case dictationStyle, removeFillerWords, spokenFormatting
         case hideOverlaysFromScreenSharing, offerToRecordCalls, onboardingCompleted
         case accessibilityEnhancedMode, copyShortcut
         case liveRollingTranscription, autoExportMarkdown, autoExportFolderPath
         case meetingAudioRetentionDays, showCalendarReminders
+        case soundEffects, soundTheme, microphoneUID, microphoneName
+        case avoidBluetoothMicrophone, releaseMicrophoneWhileIdle
     }
 
     public func encode(to encoder: any Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
         try c.encode(hotkey, forKey: .hotkey)
+        try c.encode(desktopLabs, forKey: .desktopLabs)
+        try c.encode(dictationHUDPosition, forKey: .dictationHUDPosition)
+        try c.encode(recordingAudioBehavior, forKey: .recordingAudioBehavior)
+        try c.encode(recordingDuckVolume, forKey: .recordingDuckVolume)
         try c.encode(appleIntelligenceCleanup, forKey: .appleIntelligenceCleanup)
+        try c.encode(screenVocabulary, forKey: .screenVocabulary)
+        try c.encode(learnFromCorrections, forKey: .learnFromCorrections)
         try c.encode(retainDictationAudio, forKey: .retainDictationAudio)
         try c.encode(historyRetentionDays, forKey: .historyRetentionDays)
         try c.encode(meetingRetentionDays, forKey: .meetingRetentionDays)
@@ -135,6 +174,12 @@ public struct AppSettings: Sendable, Codable, Equatable {
         try c.encodeIfPresent(autoExportFolderPath, forKey: .autoExportFolderPath)
         try c.encode(meetingAudioRetentionDays, forKey: .meetingAudioRetentionDays)
         try c.encode(showCalendarReminders, forKey: .showCalendarReminders)
+        try c.encode(soundEffects, forKey: .soundEffects)
+        try c.encode(soundTheme, forKey: .soundTheme)
+        try c.encodeIfPresent(microphoneUID, forKey: .microphoneUID)
+        try c.encodeIfPresent(microphoneName, forKey: .microphoneName)
+        try c.encode(avoidBluetoothMicrophone, forKey: .avoidBluetoothMicrophone)
+        try c.encode(releaseMicrophoneWhileIdle, forKey: .releaseMicrophoneWhileIdle)
     }
 
     /// Tolerant decoding: a key missing from an older settings file takes its default, so adding
@@ -142,12 +187,21 @@ public struct AppSettings: Sendable, Codable, Equatable {
     public init(from decoder: any Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         let d = AppSettings()
+        desktopLabs = (try? c.decodeIfPresent(DesktopLabs.self, forKey: .desktopLabs)) ?? d.desktopLabs
+        dictationHUDPosition = (try? c.decodeIfPresent(DictationHUDPosition.self, forKey: .dictationHUDPosition)) ?? d.dictationHUDPosition
+        recordingAudioBehavior = (try? c.decodeIfPresent(RecordingAudioBehavior.self, forKey: .recordingAudioBehavior)) ?? d.recordingAudioBehavior
+        recordingDuckVolume = min(1, max(0, (try? c.decodeIfPresent(Double.self, forKey: .recordingDuckVolume)) ?? d.recordingDuckVolume))
         hotkey = try c.decodeIfPresent(HotkeyConfiguration.self, forKey: .hotkey) ?? d.hotkey
         appleIntelligenceCleanup = try c.decodeIfPresent(Bool.self, forKey: .appleIntelligenceCleanup) ?? d.appleIntelligenceCleanup
+        screenVocabulary = try c.decodeIfPresent(Bool.self, forKey: .screenVocabulary) ?? d.screenVocabulary
+        learnFromCorrections = try c.decodeIfPresent(Bool.self, forKey: .learnFromCorrections) ?? d.learnFromCorrections
         retainDictationAudio = try c.decodeIfPresent(Bool.self, forKey: .retainDictationAudio) ?? d.retainDictationAudio
         historyRetentionDays = try c.decodeIfPresent(Int.self, forKey: .historyRetentionDays) ?? d.historyRetentionDays
         meetingRetentionDays = try c.decodeIfPresent(Int.self, forKey: .meetingRetentionDays) ?? d.meetingRetentionDays
-        pasteSettleMilliseconds = try c.decodeIfPresent(Int.self, forKey: .pasteSettleMilliseconds) ?? d.pasteSettleMilliseconds
+        let savedPasteSettle = try c.decodeIfPresent(Int.self, forKey: .pasteSettleMilliseconds)
+        // The old 180 ms default was written to disk even with no user override.
+        pasteSettleMilliseconds = savedPasteSettle == 180 ? d.pasteSettleMilliseconds
+            : savedPasteSettle ?? d.pasteSettleMilliseconds
         restoreClipboard = try c.decodeIfPresent(Bool.self, forKey: .restoreClipboard) ?? d.restoreClipboard
         var decodedOutput = try c.decodeIfPresent(DictationOutputSettings.self, forKey: .output) ?? d.output
         if !c.contains(.output) {
@@ -173,6 +227,26 @@ public struct AppSettings: Sendable, Codable, Equatable {
         autoExportFolderPath = (try? c.decodeIfPresent(String.self, forKey: .autoExportFolderPath)) ?? nil
         meetingAudioRetentionDays = max(0, (try? c.decodeIfPresent(Int.self, forKey: .meetingAudioRetentionDays)) ?? 0)
         showCalendarReminders = (try? c.decodeIfPresent(Bool.self, forKey: .showCalendarReminders)) ?? d.showCalendarReminders
+        soundEffects = (try? c.decodeIfPresent(Bool.self, forKey: .soundEffects)) ?? d.soundEffects
+        soundTheme = (try? c.decodeIfPresent(DictationSoundSet.self, forKey: .soundTheme)) ?? d.soundTheme
+        microphoneUID = try? c.decodeIfPresent(String.self, forKey: .microphoneUID)
+        microphoneName = try? c.decodeIfPresent(String.self, forKey: .microphoneName)
+        avoidBluetoothMicrophone = (try? c.decodeIfPresent(Bool.self, forKey: .avoidBluetoothMicrophone)) ?? d.avoidBluetoothMicrophone
+        releaseMicrophoneWhileIdle = (try? c.decodeIfPresent(Bool.self, forKey: .releaseMicrophoneWhileIdle)) ?? d.releaseMicrophoneWhileIdle
+    }
+}
+
+public enum DictationRetention {
+    public static let off = -1
+    public static let choices = [off, 1, 7, 30, 0]
+
+    public static func label(_ days: Int) -> String {
+        switch days {
+        case off: "Off"
+        case 0: "Forever"
+        case 1: "24 hours"
+        default: "\(days) days"
+        }
     }
 }
 
@@ -208,6 +282,8 @@ public protocol SettingsStoring: Sendable {
 
 public protocol HistoryStoring: Sendable {
     func append(_ entry: DictationEntry) async throws
+    func append(_ entry: DictationEntry, audio: AudioSpan) async throws
+    func recordingURL(for id: UUID) async -> URL?
     func last() async throws -> DictationEntry?
     func recent(limit: Int) async throws -> [DictationEntry]
     func delete(_ id: UUID) async throws
@@ -218,6 +294,12 @@ public protocol HistoryStoring: Sendable {
 }
 
 extension HistoryStoring {
+    public func append(_ entry: DictationEntry, audio: AudioSpan) async throws {
+        try await append(entry)
+    }
+
+    public func recordingURL(for id: UUID) async -> URL? { nil }
+
     /// Default: one `delete(_:)` per id. Stores should override with a single write.
     public func delete(ids: Set<UUID>) async throws {
         for id in ids { try await delete(id) }
@@ -314,7 +396,10 @@ public struct RollingTranscript: Sendable, Codable, Equatable {
     public var rewriteHistory: [RollingRewrite]?
     /// Rewrites at or before this revision may have been pruned from `rewriteHistory`.
     public var rewriteHistoryBaseRevision: Int?
-    /// True when backlog shedding or transient ASR errors skipped any live audio window.
+    /// True per source only after Stop drained its audio, ASR and pending sentences.
+    /// Absent in older drafts, which require offline transcription.
+    public var completeBySource: [CaptureSourceID: Bool]?
+    /// True when backlog shedding or ASR errors skipped any live audio.
     public var isIncomplete: Bool
     /// Non-fatal rolling status or error message (content-free, safe for UI/MCP).
     public var errorMessage: String?
@@ -332,6 +417,7 @@ public struct RollingTranscript: Sendable, Codable, Equatable {
         rewriteHistory: [RollingRewrite]? = nil,
         rewriteHistoryBaseRevision: Int? = nil,
         isIncomplete: Bool = false,
+        completeBySource: [CaptureSourceID: Bool]? = nil,
         errorMessage: String? = nil
     ) {
         self.sessionID = sessionID
@@ -346,6 +432,7 @@ public struct RollingTranscript: Sendable, Codable, Equatable {
         self.rewriteHistory = rewriteHistory
         self.rewriteHistoryBaseRevision = rewriteHistoryBaseRevision
         self.isIncomplete = isIncomplete
+        self.completeBySource = completeBySource
         self.errorMessage = errorMessage
     }
 }
@@ -521,6 +608,7 @@ public protocol MeetingStoring: Sendable {
     /// Writes derived output to a new run directory then atomically switches `current`.
     func publishDerived(_ transcript: DerivedTranscript, for id: MeetingID) async throws
     func loadDocument(_ id: MeetingID) async throws -> MeetingDocument
+    func meetingHeader(_ id: MeetingID) async throws -> MeetingHeader
     func saveEdits(_ edits: MeetingEdits, for id: MeetingID) async throws
     func list() async throws -> [MeetingHeader]
     func delete(_ id: MeetingID) async throws
@@ -531,6 +619,8 @@ public protocol MeetingStoring: Sendable {
 }
 
 extension MeetingStoring {
+    public func meetingHeader(_ id: MeetingID) async throws -> MeetingHeader { try await loadDocument(id).header }
+
     /// Default: decode the whole track and slice. Stores backed by files override this with a
     /// windowed read.
     public func readTrack(_ id: MeetingID, source: CaptureSourceID, frames: Range<Int>) async throws -> [Float] {

@@ -113,7 +113,7 @@ public struct VerifiedComponent: Sendable, Equatable {
 /// Locates and verifies provisioned model components. Implemented by `LVModelAssets`.
 public protocol ModelAssetProviding: Sendable {
     var manifest: ModelManifest { get }
-    /// Verifies size + SHA-256 of every listed file and rejects unlisted files. Expensive: hashes ~700 MB.
+    /// Verifies the manifest tree, sizes and hashes, or uses a receipt for previously verified files.
     func verify(_ kind: ModelKind) throws -> VerifiedComponent
     /// Cheap check (existence + sizes) for UI status. Never a substitute for `verify` before load.
     func quickStatus(_ kind: ModelKind) -> ModelAssetStatus

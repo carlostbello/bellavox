@@ -1,4 +1,5 @@
 import CryptoKit
+import Darwin
 import Foundation
 import LVCore
 
@@ -100,28 +101,43 @@ public enum ComponentVerifier {
 
     /// Streaming SHA-256 of a file, lowercase hex. Also returns the number of bytes hashed.
     public static func sha256Hex(of url: URL) throws -> (hex: String, bytes: Int64) {
+        try sha256Hex(of: url, checkCancellation: {})
+    }
+
+    static func sha256Hex(of url: URL, checkCancellation: () throws -> Void) throws -> (hex: String, bytes: Int64) {
         let handle = try FileHandle(forReadingFrom: url)
         defer { try? handle.close() }
         var hasher = SHA256()
         var total: Int64 = 0
         while true {
+            try checkCancellation()
             let chunk: Data? = try autoreleasepool { try handle.read(upToCount: chunkSize) }
             guard let chunk, !chunk.isEmpty else { break }
             hasher.update(data: chunk)
             total += Int64(chunk.count)
         }
-        let digest = hasher.finalize()
-        let hex = digest.map { String(format: "%02x", $0) }.joined()
-        return (hex, total)
+        return (hexDigest(hasher), total)
+    }
+
+    static func hexDigest(_ hasher: SHA256) -> String {
+        hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }
 
     /// Step 4.
     public static func checkHashes(_ directory: URL, component: ModelManifest.Component) throws {
+        try checkHashes(directory, component: component, checkCancellation: {})
+    }
+
+    private static func checkHashes(
+        _ directory: URL, component: ModelManifest.Component, checkCancellation: () throws -> Void
+    ) throws {
         for file in component.files {
             let url = directory.appendingPathComponent(file.path)
             let result: (hex: String, bytes: Int64)
             do {
-                result = try sha256Hex(of: url)
+                result = try sha256Hex(of: url, checkCancellation: checkCancellation)
+            } catch is CancellationError {
+                throw CancellationError()
             } catch {
                 throw ModelError.missingFile(component: component.id, path: file.path)
             }
@@ -134,11 +150,71 @@ public enum ComponentVerifier {
         }
     }
 
-    /// Full verification (steps 1-4).
+    /// Full verification (steps 1-4). A successful check refreshes the local receipt.
     public static func verify(_ directory: URL, component: ModelManifest.Component) throws {
-        try scanTree(directory, component: component)
-        try checkSizes(directory, component: component)
-        try checkHashes(directory, component: component)
+        try verify(directory, component: component, useReceipt: false)
+    }
+
+    /// The receipt lives in a directory extended attribute so it travels with an atomic install
+    /// and the on-disk tree still contains exactly the files specified by the manifest.
+    static func verify(
+        _ directory: URL, component: ModelManifest.Component, useReceipt: Bool,
+        checkCancellation: () throws -> Void = {}
+    ) throws {
+        try quickCheck(directory, component: component)
+        let before = receipt(for: directory, component: component)
+        if useReceipt, let before, readReceipt(directory) == before { return }
+        try checkHashes(directory, component: component, checkCancellation: checkCancellation)
+        try checkCancellation()
+        let after = receipt(for: directory, component: component)
+        guard before == after else {
+            throw ModelError.unavailable(component: component.id, reason: "files changed during verification")
+        }
+        if let after, let data = try? JSONEncoder().encode(after) {
+            _ = data.withUnsafeBytes {
+                setxattr(directory.path, receiptAttribute, $0.baseAddress, $0.count, 0, XATTR_NOFOLLOW)
+            }
+        }
+    }
+
+    private static let receiptAttribute = "org.bellavox.model-verification-v1"
+
+    private struct ReceiptFile: Codable, Equatable {
+        let bytes: Int64
+        let sha256: String
+        let mtimeSeconds: Int
+        let mtimeNanoseconds: Int
+        let changeSeconds: Int
+        let changeNanoseconds: Int
+        let inode: UInt64
+        let device: Int32
+    }
+
+    private static func receipt(for directory: URL, component: ModelManifest.Component) -> [String: ReceiptFile]? {
+        var files: [String: ReceiptFile] = [:]
+        for file in component.files {
+            var metadata = stat()
+            guard lstat(directory.appendingPathComponent(file.path).path, &metadata) == 0,
+                  metadata.st_mode & S_IFMT == S_IFREG, metadata.st_size == file.bytes else { return nil }
+            files[file.path] = ReceiptFile(
+                bytes: metadata.st_size, sha256: file.sha256,
+                mtimeSeconds: metadata.st_mtimespec.tv_sec, mtimeNanoseconds: metadata.st_mtimespec.tv_nsec,
+                changeSeconds: metadata.st_ctimespec.tv_sec, changeNanoseconds: metadata.st_ctimespec.tv_nsec,
+                inode: metadata.st_ino, device: metadata.st_dev
+            )
+        }
+        return files
+    }
+
+    private static func readReceipt(_ directory: URL) -> [String: ReceiptFile]? {
+        let size = getxattr(directory.path, receiptAttribute, nil, 0, 0, XATTR_NOFOLLOW)
+        guard size > 0, size <= 64 * 1024 else { return nil }
+        var data = Data(count: size)
+        let read = data.withUnsafeMutableBytes {
+            getxattr(directory.path, receiptAttribute, $0.baseAddress, $0.count, 0, XATTR_NOFOLLOW)
+        }
+        guard read == size else { return nil }
+        return try? JSONDecoder().decode([String: ReceiptFile].self, from: data)
     }
 
     /// Cheap verification (steps 1-3). Never a substitute for `verify` before load.

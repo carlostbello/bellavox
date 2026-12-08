@@ -54,11 +54,6 @@ enum TextPieces {
     /// Straight quotes open when leading and close when trailing.
     static let ambiguousQuotes: Set<Character> = ["\"", "'"]
 
-    /// Abbreviations whose trailing period does not end a sentence.
-    static let abbreviations: Set<String> = [
-        "mr", "mrs", "ms", "dr", "prof", "sr", "jr", "st", "vs", "etc", "inc", "ltd", "co", "e.g", "i.e", "approx", "no",
-    ]
-
     // MARK: - Tokenize
 
     static func tokenize(_ text: String) -> [Piece] {
@@ -175,7 +170,7 @@ enum TextPieces {
         if p.isTerminal {
             if p.text == ".", i > 0, pieces[i - 1].isWord {
                 let k = pieces[i - 1].key
-                if abbreviations.contains(k) || (k.count == 1 && k.first?.isLetter == true) { return false }
+                if !EnglishCasing.endsSentence(k + ".", atLineStart: i == 1 || pieces[i - 2].isNewline) { return false }
             }
             return true
         }

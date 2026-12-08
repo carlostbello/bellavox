@@ -36,7 +36,7 @@ public struct MeetingNotesGenerator: Sendable {
         public var maximumTitleCharacters: Int
         public var maximumTitleWords: Int
         public var maximumSummaryCharacters: Int
-        public init(provisionalExcerptCharacters: Int = 3_000, finalExcerptCharacters: Int = 8_000, minimumExcerptCharacters: Int = 80, provisionalTimeout: Duration = .seconds(8), finalTimeout: Duration = .seconds(20), maximumTitleCharacters: Int = 80, maximumTitleWords: Int = 12, maximumSummaryCharacters: Int = 420) {
+        public init(provisionalExcerptCharacters: Int = 5_000, finalExcerptCharacters: Int = 12_000, minimumExcerptCharacters: Int = 80, provisionalTimeout: Duration = .seconds(8), finalTimeout: Duration = .seconds(20), maximumTitleCharacters: Int = 80, maximumTitleWords: Int = 12, maximumSummaryCharacters: Int = 420) {
             self.provisionalExcerptCharacters = provisionalExcerptCharacters
             self.finalExcerptCharacters = finalExcerptCharacters
             self.minimumExcerptCharacters = minimumExcerptCharacters
@@ -85,14 +85,14 @@ public struct MeetingNotesGenerator: Sendable {
 
     /// Provisional title from the transcript so far (summary empty, `isProvisional` true).
     public func provisionalNotes(from lines: [MeetingTranscriptLine], calendar: MeetingCalendarContext? = nil) async -> MeetingNotesOutcome {
-        let excerpt = MeetingExcerpt.lines(lines, maxCharacters: configuration.provisionalExcerptCharacters)
+        let excerpt = MeetingExcerpt.notes(lines, maxCharacters: configuration.provisionalExcerptCharacters)
         let result = await ModelCall.run(
             isEnabled: isEnabled, client: client,
             prompt: Self.prompt(excerpt: excerpt, calendar: calendar, label: "Transcript so far"),
             instructions: Self.provisionalInstructions,
             maximumResponseTokens: 32,
             timeout: configuration.provisionalTimeout,
-            inputCharacters: excerpt.count, minimumCharacters: configuration.minimumExcerptCharacters
+            inputCharacters: min(excerpt.count, lines.reduce(0) { $0 + MeetingExcerpt.collapseWhitespace($1.text).count }), minimumCharacters: configuration.minimumExcerptCharacters
         )
         let outcome: MeetingNotesOutcome
         switch result {
@@ -111,14 +111,14 @@ public struct MeetingNotesGenerator: Sendable {
 
     /// Final title and summary (≤ 2 sentences) from the finalized transcript.
     public func finalNotes(from lines: [MeetingTranscriptLine], calendar: MeetingCalendarContext? = nil) async -> MeetingNotesOutcome {
-        let excerpt = MeetingExcerpt.lines(lines, maxCharacters: configuration.finalExcerptCharacters)
+        let excerpt = MeetingExcerpt.notes(lines, maxCharacters: configuration.finalExcerptCharacters)
         let result = await ModelCall.run(
             isEnabled: isEnabled, client: client,
             prompt: Self.prompt(excerpt: excerpt, calendar: calendar, label: "Transcript"),
             instructions: Self.finalInstructions,
             maximumResponseTokens: 220,
             timeout: configuration.finalTimeout,
-            inputCharacters: excerpt.count, minimumCharacters: configuration.minimumExcerptCharacters
+            inputCharacters: min(excerpt.count, lines.reduce(0) { $0 + MeetingExcerpt.collapseWhitespace($1.text).count }), minimumCharacters: configuration.minimumExcerptCharacters
         )
         let outcome: MeetingNotesOutcome
         switch result {

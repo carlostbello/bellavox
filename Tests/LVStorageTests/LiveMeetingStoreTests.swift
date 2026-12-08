@@ -80,6 +80,7 @@ struct LiveMeetingStoreTests {
         let trackBefore = try Data(contentsOf: root.paths.trackFile(header.id, source: .microphone))
 
         let first = sampleRolling(revision: 1)
+        #expect(first.completeBySource == nil)
         try await store.saveRolling(first, for: header.id)
         #expect(try await store.loadRolling(header.id) == first)
         #expect(posixPermissions(root.paths.rollingFile(header.id)) == 0o600)
@@ -88,6 +89,8 @@ struct LiveMeetingStoreTests {
         second.revision = 2
         second.segments.append(rollingSegment("microphone-64000", 4, 6, "Third line."))
         second.coveredSeconds = 6
+        second.coveredSecondsBySource[.microphone] = 6
+        second.completeBySource = [.microphone: true, .systemAudio: false]
         try await store.saveRolling(second, for: header.id)
         #expect(try await store.loadRolling(header.id) == second)
 
@@ -271,6 +274,10 @@ struct LiveMeetingStoreTests {
         // Ended long ago but never finalized (no `current`): audio is the only copy of the speech.
         let unfinalized = try await makeMeeting(store, createdAt: old, endedAt: old)
         _ = try await writeTrack(store, unfinalized.id, frames: 1_600)
+        let missingFinal = try await finalizedMeeting(endedAt: old)
+        let missingRun = try #require(await store.currentRunID(missingFinal.id))
+        let transcript = root.paths.derivedRunDirectory(missingFinal.id, runID: missingRun).appendingPathComponent("transcript.json")
+        try FileManager.default.removeItem(at: transcript)
         // Never ended (interrupted / still recording without a lock): kept for recovery.
         let neverEnded = try await makeMeeting(store, createdAt: old)
         _ = try await writeTrack(store, neverEnded.id, frames: 1_600)
@@ -289,6 +296,9 @@ struct LiveMeetingStoreTests {
         #expect(entries(root.paths.tracksDirectory(recent.id)) == ["microphone.caf", "systemAudio.caf"])
         #expect(entries(root.paths.tracksDirectory(lockedOld.id)) == ["microphone.caf", "systemAudio.caf"])
         #expect(entries(root.paths.tracksDirectory(unfinalized.id)) == ["microphone.caf"])
+        let recoverable = try await store.loadDocument(missingFinal.id)
+        #expect(recoverable.derived == nil)
+        #expect(recoverable.trackURLs.count == 2)
         #expect(entries(root.paths.tracksDirectory(neverEnded.id)) == ["microphone.caf"])
 
         await lock.release()

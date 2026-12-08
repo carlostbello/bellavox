@@ -16,7 +16,7 @@ import Testing
         #expect(!TranscriptExporter.srt(model).contains("can you hear me"))
         #expect(!TranscriptExporter.plainText(model).contains("can you hear me"))
         // Numbering is stable: deleting a segment never renames other speakers.
-        #expect(model.rows[1].speakerLabel == "Speaker 3")
+        #expect(model.rows[1].speakerLabel == "You")
 
         model.apply(.restoreSegment(segmentID: "systemAudio-2000"))
         #expect(model.rows.count == 5)
@@ -40,13 +40,13 @@ import Testing
 @Suite struct AgentPromptTests {
     @Test func promptCarriesInstructionsMetadataAndEditedTranscript() {
         var model = DocumentFixtures.model()
-        model.apply(.renameSpeaker(DocumentFixtures.mic0, name: "Ana"))
+        model.apply(.renameSpeaker(DocumentFixtures.sys0, name: "Ana"))
         model.apply(.deleteSegment(segmentID: "microphone-7000"))
         let prompt = TranscriptExporter.agentPrompt(model)
         #expect(prompt.contains("action items"))
         #expect(prompt.contains("Meeting: \(model.header.title)"))
-        #expect(prompt.contains("Speakers: Ana (Mic)"))
-        #expect(prompt.contains("<transcript>\n[00:00:00] Ana (Mic): Good morning."))
+        #expect(prompt.contains("Speakers: Ana (System)"))
+        #expect(prompt.contains("<transcript>\n[00:00:00] You (Mic): Good morning."))
         #expect(!prompt.contains("Hmm."))
         #expect(prompt.hasSuffix("</transcript>\n"))
     }

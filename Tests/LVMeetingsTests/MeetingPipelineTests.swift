@@ -7,28 +7,29 @@ import Testing
 @Suite struct SegmentBuilderTests {
     let mic = CaptureSourceID.microphone
 
-    @Test func splitsAtSentenceEndsPausesAndAttribution() {
+    @Test func choosesSpeakerByWordDurationWithoutSplittingSentences() {
+        let source = CaptureSourceID.systemAudio
+        let a = Attribution.speaker(SpeakerKey(source: source, slot: 0))
+        let b = Attribution.speaker(SpeakerKey(source: source, slot: 1))
         let words = [
-            MeetingFixtures.word("so", 0.0, 0.2), MeetingFixtures.word("we", 0.3, 0.5),
-            MeetingFixtures.word("agreed", 0.6, 0.9), // attribution change follows
-            MeetingFixtures.word("yes", 1.0, 1.2), MeetingFixtures.word("indeed.", 1.3, 1.6),
-            MeetingFixtures.word("next", 1.7, 1.9), // sentence end before
-            MeetingFixtures.word("item", 4.0, 4.3), // pause > 1.5 s before
+            MeetingFixtures.word("So", 0, 0.2), MeetingFixtures.word("we", 0.3, 0.5),
+            MeetingFixtures.word("definitely", 0.6, 1.4),
+            MeetingFixtures.word("agreed.", 1.4, 1.7),
+            MeetingFixtures.word("Next", 1.7, 1.9), MeetingFixtures.word("item", 4, 4.3),
         ]
-        let a = Attribution.speaker(SpeakerKey(source: mic, slot: 0))
-        let b = Attribution.speaker(SpeakerKey(source: mic, slot: 1))
-        let segments = SegmentBuilder.build(words: words, attributions: [a, a, a, b, b, b, b], source: mic)
-        #expect(segments.map(\.text) == ["so we agreed", "yes indeed.", "next", "item"])
-        #expect(segments.map(\.id) == ["microphone-0", "microphone-1000", "microphone-1700", "microphone-4000"])
-        #expect(segments[1].attribution == b)
-        #expect(segments[0].end == 0.9)
+        let segments = SegmentBuilder.build(
+            words: words, attributions: [a, a, b, .unknown(source), b, .unknown(source)], source: source
+        )
+        #expect(segments.map(\.text) == ["So we definitely agreed.", "Next", "item"])
+        #expect(segments.map(\.id) == ["systemAudio-0", "systemAudio-1700", "systemAudio-4000"])
+        #expect(segments.map(\.attribution) == [b, b, .unknown(source)])
     }
 
     @Test func splitsAtCaptureGap() {
         let words = [MeetingFixtures.word("before", 0.0, 0.5), MeetingFixtures.word("after", 1.0, 1.4)]
         let segments = SegmentBuilder.build(words: words, attributions: [], source: mic, gaps: [TimeRange(start: 0.6, end: 0.9)])
         #expect(segments.count == 2)
-        #expect(segments.allSatisfy { $0.attribution == .unknown(.microphone) })
+        #expect(segments.allSatisfy { $0.attribution == DiarizationAlignment.microphone })
     }
 
     @Test func dropsEmptyAndNonFiniteWordsAndDeduplicatesIDs() {
@@ -58,8 +59,8 @@ import Testing
         let transcript = try await finalizer.finalize(header.id)
         #expect(transcript.segments.map(\.text) == ["Hello there.", "How are you?"])
         #expect(transcript.segments.map(\.id) == ["microphone-0", "microphone-3000"])
-        #expect(transcript.segments[1].attribution == .speaker(SpeakerKey(source: .microphone, slot: 1)))
-        #expect(transcript.diarizerModel == MeetingFixtures.diarizerModel)
+        #expect(transcript.segments.allSatisfy { $0.attribution == DiarizationAlignment.microphone })
+        #expect(transcript.diarizerModel == nil)
         #expect(await store.publishCount == 1)
         #expect(await store.derived[header.id] == transcript)
     }
@@ -73,10 +74,10 @@ import Testing
             asrResult: ASRResult(text: "", words: MeetingFixtures.words, meanConfidence: 0.9),
             diarizationResult: DiarizationResult(turns: [], frameProbabilities: [], framePeriod: 0.08, speakerCount: 4, saturated: true)
         )
-        let finalizer = MeetingFinalizer(scheduler: scheduler, store: store, attribute: MeetingFixtures.splitAttributor)
+        let finalizer = MeetingFinalizer(scheduler: scheduler, store: store, attribute: MeetingFixtures.splitAttributor, echoSuppression: .disabled)
         let transcript = try await finalizer.finalize(header.id)
         #expect(transcript.segments.map(\.id) == ["microphone-0", "systemAudio-0", "microphone-3000", "systemAudio-3000"])
-        #expect(transcript.saturatedSources == [.microphone, .systemAudio])
+        #expect(transcript.saturatedSources == [.systemAudio])
     }
 
     @Test func diarizerMissingFallsBackToUnattributedTranscript() async throws {
@@ -97,7 +98,7 @@ import Testing
         #expect(await store.publishCount == 1)
         #expect(await store.derived[header.id] == transcript)
         #expect(transcript.segments.map(\.text) == ["hello", "hello"])
-        #expect(Set(transcript.segments.map(\.attribution)) == [.unknown(.microphone), .unknown(.systemAudio)])
+        #expect(Set(transcript.segments.map(\.attribution)) == [DiarizationAlignment.microphone, .unknown(.systemAudio)])
         // Never claim a diarizer that did not run; no speaker slots, so no saturation.
         #expect(transcript.diarizerModel == nil)
         #expect(transcript.asrModel == MeetingFixtures.asrModel)
@@ -116,8 +117,8 @@ import Testing
     ])
     func corruptOrUnloadableDiarizerFallsBackToUnattributedTranscript(failure: ModelError) async throws {
         let store = MemoryMeetingStore()
-        let header = MeetingFixtures.header(sources: [.microphone])
-        await store.seed(header: header, tracks: [.microphone: Signals.sine(frequency: 220, seconds: 2)])
+        let header = MeetingFixtures.header(sources: [.systemAudio])
+        await store.seed(header: header, tracks: [.systemAudio: Signals.sine(frequency: 220, seconds: 2)])
         let scheduler = MissingDiarizerScheduler(diarizerError: failure)
         let finalizer = MeetingFinalizer(
             scheduler: scheduler, store: store, asrModel: MeetingFixtures.asrModel,
@@ -128,14 +129,14 @@ import Testing
         #expect(await scheduler.transcribeCalls == 1)
         #expect(await store.publishCount == 1)
         #expect(transcript.segments.map(\.text) == ["hello"])
-        #expect(transcript.segments.map(\.attribution) == [.unknown(.microphone)])
+        #expect(transcript.segments.map(\.attribution) == [.unknown(.systemAudio)])
         #expect(transcript.diarizerModel == nil)
     }
 
     @Test func nonModelDiarizerFailuresStillFailTheRun() async throws {
         let store = MemoryMeetingStore()
-        let header = MeetingFixtures.header(sources: [.microphone])
-        await store.seed(header: header, tracks: [.microphone: Signals.sine(frequency: 220, seconds: 2)])
+        let header = MeetingFixtures.header(sources: [.systemAudio])
+        await store.seed(header: header, tracks: [.systemAudio: Signals.sine(frequency: 220, seconds: 2)])
         let scheduler = MissingDiarizerScheduler(diarizerError: CancellationError())
         let finalizer = MeetingFinalizer(scheduler: scheduler, store: store, attribute: MeetingFixtures.splitAttributor)
 
@@ -174,12 +175,17 @@ import Testing
 
         try await finalizer.finalize(header.id)
         let ranges = await store.rangedReads
-        #expect(await store.fullReads == 1)               // one whole read, for diarization/planning
-        #expect(ranges == ASRUnitPlanner.units(samples: samples))
-        #expect(ranges.count >= 3)
-        #expect(ranges.allSatisfy { $0.count <= 30 * CanonicalAudio.sampleRateInt })
-        let transcribed = await scheduler.transcribed.map(\.1.samples.count)
-        #expect(transcribed == ranges.map(\.count))
+        #expect(await store.fullReads == 0)
+        #expect(ranges.first?.lowerBound == 0 && ranges.last?.upperBound == samples.count)
+        #expect(ranges.allSatisfy { $0.count <= CanonicalAudio.sampleRateInt })
+        for (left, right) in zip(ranges, ranges.dropFirst()) {
+            #expect(left.upperBound == right.lowerBound)
+        }
+        let transcribed = await scheduler.transcribed.map(\.1)
+        #expect(transcribed.count > 2)
+        #expect(transcribed.allSatisfy { $0.duration <= 16 })
+        #expect(transcribed.last.map { $0.start.seconds(since: header.origin) + $0.duration } == 70)
+
     }
 
     @Test func cancellationKeepsPreviousDerived() async throws {
@@ -200,6 +206,17 @@ import Testing
         #expect(throws: (any Error).self) { try result.get() }
         #expect(await store.publishCount == 0)
         #expect(await store.derived[id] == previous)
+    }
+
+    @Test func missingAudioDoesNotReplaceThePreviousRun() async {
+        let store = MemoryMeetingStore()
+        let header = MeetingFixtures.header(sources: [.microphone])
+        let previous = DerivedTranscript(asrModel: MeetingFixtures.asrModel, diarizerModel: nil, segments: [], saturatedSources: [])
+        await store.seed(header: header, tracks: [:], derived: previous)
+        await #expect(throws: MeetingFinalizeError.noTracks) {
+            try await MeetingFinalizer(scheduler: FakeScheduler(), store: store).finalize(header.id)
+        }
+        #expect(await store.derived[header.id] == previous)
     }
 
     @Test func noTracksIsAnError() async {

@@ -125,6 +125,35 @@ struct AtomicFileTests {
         #expect(try await store.last() == nil)
     }
 
+    @Test func retentionAndClearRemoveTheCorrespondingRecordings() async throws {
+        let root = try TempRoot()
+        defer { root.cleanup() }
+        let store = JSONHistoryStore(paths: root.paths)
+        let manager = RetentionManager(paths: root.paths, history: store)
+        let now = Date(timeIntervalSince1970: 100_000)
+        let cutoff = now.addingTimeInterval(-86_400)
+        let expired = DictationEntry(createdAt: cutoff.addingTimeInterval(-1), rawText: "old", finalText: "old",
+                                     cleanupApplied: false, outcome: "pasted", durationSeconds: 1)
+        let retained = DictationEntry(createdAt: cutoff, rawText: "kept", finalText: "kept",
+                                      cleanupApplied: false, outcome: "pasted", durationSeconds: 1)
+        let audio = AudioSpan(samples: [0, 0.125, -0.125], start: HostTime(nanos: 0))
+        try await store.append(expired, audio: audio)
+        try await store.append(retained, audio: audio)
+
+        try await manager.applyDictationRetention(days: DictationRetention.off, now: now)
+        #expect(try await store.recent(limit: 2).count == 2)
+        try await manager.applyDictationRetention(days: 1, now: now)
+        #expect(try await store.recent(limit: 2).map(\.id) == [retained.id])
+        #expect(!FileManager.default.fileExists(atPath: root.paths.dictationRecordingFile(expired.id).path))
+        let file = try #require(await store.recordingURL(for: retained.id))
+        #expect(posixPermissions(file) == 0o600)
+        #expect(try CAFFormat.decode(Data(contentsOf: file)).count == audio.samples.count)
+
+        try await store.deleteAll()
+        #expect(try await store.recent(limit: 2).isEmpty)
+        #expect(!FileManager.default.fileExists(atPath: root.paths.dictationRecordingsDirectory.path))
+    }
+
     @Test func historyRefusesNewerSchema() async throws {
         let root = try TempRoot()
         defer { root.cleanup() }

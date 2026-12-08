@@ -64,6 +64,14 @@ struct MCPLiveTranscriptTests {
         return a.compactMap { $0["segment_id"]?.stringValue }
     }
 
+    func segmentIDs(_ value: MCPValue) -> [String] {
+        guard case .array(let turns)? = value["segments"] else { return [] }
+        return turns.flatMap { turn -> [String] in
+            guard case .array(let ids)? = turn["segment_ids"] else { return [] }
+            return ids.compactMap(\.stringValue)
+        }
+    }
+
     func transcript(_ meeting: MeetingRecord, _ extra: [String: MCPValue] = [:]) async throws -> MCPValue {
         var args: [String: MCPValue] = ["meeting_id": .string(Self.liveID.description)]
         for (k, v) in extra { args[k] = v }
@@ -174,8 +182,8 @@ struct MCPLiveTranscriptTests {
             if let cursor { args["cursor"] = cursor }
             let r = try await transcript(meeting, args)
             #expect(r["cursor_reset"] == false)
-            seen += ids(r)
-            pages.append(ids(r).count)
+            seen += segmentIDs(r)
+            pages.append(segmentIDs(r).count)
             cursor = r["next_cursor"]
             if r["has_more"] == false { break }
         }
@@ -185,14 +193,17 @@ struct MCPLiveTranscriptTests {
 
         // Below the minimum clamps to 500; a single oversized segment is still delivered whole.
         let clamped = try await transcript(meeting, ["max_chars": 10])
-        #expect(ids(clamped).count == 4)
+        #expect(segmentIDs(clamped).count == 4)
+        #expect(clamped["count"] == 1)
         let huge = Self.final([Self.seg("microphone-0", 0, 5, String(repeating: "y", count: 2_000))])
         let one = try await transcript(huge, ["max_chars": 500])
         #expect(one["count"] == 1)
         #expect(one["has_more"] == false)
 
         // Default budget returns everything for a small transcript.
-        #expect(try await transcript(meeting)["count"] == 10)
+        let whole = try await transcript(meeting)
+        #expect(whole["count"] == 1)
+        #expect(segmentIDs(whole) == segments.map(\.id))
     }
 
     @Test func cursorDeltaReturnsOnlyNewSpeech() async throws {
@@ -268,7 +279,7 @@ struct MCPLiveTranscriptTests {
         // Without that history (a draft from an older build) safety can't be proven: reset.
         let unproven = try await transcript(Self.live([Self.s1, Self.s2, Self.s3, Self.s5], revision: 4, rewriteRevision: 4, rewriteFrom: 13), ["cursor": cursor])
         #expect(unproven["cursor_reset"] == true)
-        #expect(ids(unproven) == [Self.s1.id, Self.s2.id, Self.s3.id, Self.s5.id])
+        #expect(segmentIDs(unproven) == [Self.s1.id, Self.s2.id, Self.s3.id, Self.s5.id])
     }
 
     @Test func generationChangesResetCursor() async throws {

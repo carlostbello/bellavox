@@ -122,7 +122,8 @@ public actor MeetingSession {
     private var issues: [MeetingCaptureIssue] = []
     private var failedSources: Set<CaptureSourceID> = []
     private var sourcesWithAudio: Set<CaptureSourceID> = []
-    private var peaks: [CaptureSourceID: Float] = [:]
+    private let micPeak = Atomic<Float>(0)
+    private let systemPeak = Atomic<Float>(0)
     private var lastSignal: [CaptureSourceID: HostTime] = [:]
     private var levelOrigin: HostTime?
     /// When a gap last persisted the header (throttles `.overflow` gap writes).
@@ -209,7 +210,8 @@ public actor MeetingSession {
         issues = []
         failedSources = []
         sourcesWithAudio = []
-        peaks = [:]
+        setMeterPeak(0, source: .microphone)
+        setMeterPeak(0, source: .systemAudio)
         lastSignal = [:]
         levelOrigin = origin
         lastHeaderPersist = nil
@@ -315,6 +317,8 @@ public actor MeetingSession {
         stoppingForSourceLoss = false
         header = nil
         writers = [:]
+        setMeterPeak(0, source: .microphone)
+        setMeterPeak(0, source: .systemAudio)
         setState(.idle)
         LVLog.meetings.info("meeting stopped tracks=\(summaries.count, privacy: .public) issues=\(summary.issues.count, privacy: .public)")
         do {
@@ -376,12 +380,14 @@ public actor MeetingSession {
 
     /// Stores live meeting intelligence (provisional notes, chapters) on the recording's header
     /// and persists it. A `nil` argument leaves that field unchanged.
-    public func updateIntelligence(notes: MeetingNotes? = nil, chapters: [MeetingChapter]? = nil) async throws {
+    @discardableResult
+    public func updateIntelligence(notes: MeetingNotes? = nil, chapters: [MeetingChapter]? = nil) async throws -> MeetingHeader {
         guard var current = header else { throw MeetingSessionError.notRecording }
         if let notes { current.notes = notes }
         if let chapters { current.chapters = chapters }
         header = current
         try await store.updateHeader(current)
+        return current
     }
 
     /// Mutes or unmutes the microphone track of the current recording; the system-audio track
@@ -406,6 +412,7 @@ public actor MeetingSession {
         // warning does not fire for time spent muted.
         if microphoneMuted && !muted { lastSignal[.microphone] = clock.now() }
         microphoneMuted = muted
+        if muted { setMeterPeak(0, source: .microphone) }
         LVLog.meetings.info("meeting mic muted=\(muted, privacy: .public)")
         return muted
     }
@@ -434,7 +441,7 @@ public actor MeetingSession {
                 : incoming
             var peak: Float = 0
             for sample in chunk.samples { peak = max(peak, abs(sample)) }
-            peaks[source] = min(peak, 1)
+            setMeterPeak(mutedMic ? 0 : min(peak, 1), source: source)
             // A muted mic is silent on purpose: never let it trip the "no audio" warning.
             if peak > Self.digitalSilenceFloor || mutedMic {
                 lastSignal[source] = clock.now()
@@ -448,6 +455,7 @@ public actor MeetingSession {
                 fail(source, issue: .writeFailed(source))
             }
         case .gap(let gap):
+            setMeterPeak(0, source: source)
             if var current = header {
                 current.gaps[source, default: []].append(gap)
                 header = current
@@ -487,7 +495,22 @@ public actor MeetingSession {
     /// Below this peak a chunk counts as digital silence (≈ -100 dBFS).
     static let digitalSilenceFloor: Float = 1e-5
 
-    /// Current per-source levels while recording (empty when idle). Poll at UI rate.
+    /// Lock-free read for a display-paced meter. The caller supplies an active source.
+    public nonisolated func meterPeak(for source: CaptureSourceID) -> Float {
+        switch source {
+        case .microphone: micPeak.load(ordering: .relaxed)
+        case .systemAudio: systemPeak.load(ordering: .relaxed)
+        }
+    }
+
+    private func setMeterPeak(_ peak: Float, source: CaptureSourceID) {
+        switch source {
+        case .microphone: micPeak.store(peak, ordering: .relaxed)
+        case .systemAudio: systemPeak.store(peak, ordering: .relaxed)
+        }
+    }
+
+    /// Current per-source levels and digital-silence health while recording (empty when idle).
     public func sourceLevels() -> [MeetingSourceLevel] {
         guard let current = header, state.isRecording else { return [] }
         let now = clock.now()
@@ -497,13 +520,14 @@ public actor MeetingSession {
                 return MeetingSourceLevel(source: source, peak: 0, silentSeconds: 0)
             }
             let since = lastSignal[source] ?? origin
-            return MeetingSourceLevel(source: source, peak: peaks[source] ?? 0, silentSeconds: max(0, now.seconds(since: since)))
+            return MeetingSourceLevel(source: source, peak: meterPeak(for: source), silentSeconds: max(0, now.seconds(since: since)))
         }
     }
 
     private func fail(_ source: CaptureSourceID, issue: MeetingCaptureIssue, publish: Bool = true) {
         // A source is reported once: later events for it are ignored anyway.
         guard failedSources.insert(source).inserted else { return }
+        setMeterPeak(0, source: source)
         issues.append(issue)
         LVLog.meetings.error("meeting source failed source=\(source.rawValue, privacy: .public)")
         guard publish else { return }

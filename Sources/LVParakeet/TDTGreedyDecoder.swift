@@ -48,8 +48,8 @@ public struct TDTEmission: Sendable, Equatable {
 /// - blank: advance `max(1, d)` frames, predictor state untouched;
 /// - non-blank: emit at frame `t`, run the predictor once, advance `d` (0 allows another symbol
 ///   on the same frame); the emission happens before checking whether `t + d` leaves the window;
-/// - budgets: `maxSymbolsPerFrame` non-blank symbols per frame and `maxTokensPerWindow` per
-///   window, either exceeded → `InferenceError.decodeLimitExceeded(window:)`;
+/// - frame guard (transcribe.cpp decoder.cpp): advance after a run of zero-duration symbols;
+/// - total joint-iteration budget → `InferenceError.decodeLimitExceeded(window:)`;
 /// - invalid token id, duration bin or probability → `InferenceError.invalidModelOutput`;
 /// - cancellation polled before every joint and predictor call → `InferenceError.cancelled`.
 public struct TDTGreedyDecoder: Sendable {
@@ -70,8 +70,13 @@ public struct TDTGreedyDecoder: Sendable {
 
         var t = 0
         var emittedAtFrame = 0
+        var iterations = 0
         while t < validFrames {
             if isCancelled() { throw InferenceError.cancelled }
+            guard iterations < config.maxTokensPerWindow else {
+                throw InferenceError.decodeLimitExceeded(window: window)
+            }
+            iterations += 1
             let decision = try model.joint(frame: t)
             let token = decision.token
             guard token == config.blankId || (token >= 0 && token < config.textTokenCount) else {
@@ -89,15 +94,13 @@ public struct TDTGreedyDecoder: Sendable {
                 continue
             }
 
-            guard emittedAtFrame < config.maxSymbolsPerFrame, emissions.count < config.maxTokensPerWindow else {
-                throw InferenceError.decodeLimitExceeded(window: window)
-            }
             emissions.append(TDTEmission(token: token, frame: t, durationFrames: duration, probability: probability))
             if isCancelled() { throw InferenceError.cancelled }
             try model.advancePredictor(token: token)
             emittedAtFrame += 1
             t += duration
-            if duration > 0 { emittedAtFrame = 0 }
+            if duration == 0, emittedAtFrame >= config.maxSymbolsPerFrame { t += 1 }
+            if duration > 0 || emittedAtFrame >= config.maxSymbolsPerFrame { emittedAtFrame = 0 }
         }
         return emissions
     }

@@ -1,5 +1,6 @@
 import AppKit
 import LVCore
+import LVInput
 import Observation
 import SwiftUI
 
@@ -30,12 +31,11 @@ final class PasteLastPickerModel {
         return list.first { $0.id == selectedID } ?? list.first
     }
 
-    /// Moves the selection within the filtered list, clamped at both ends.
-    func move(_ delta: Int) {
+    func move(_ delta: Int, wrap: Bool = false) {
         let list = filtered
         guard !list.isEmpty else { selectedID = nil; return }
         let current = list.firstIndex { $0.id == selectedID } ?? 0
-        let next = min(max(current + delta, 0), list.count - 1)
+        let next = wrap ? (current + delta + list.count) % list.count : min(max(current + delta, 0), list.count - 1)
         selectedID = list[next].id
     }
 
@@ -57,14 +57,16 @@ final class PasteLastPickerController: NSObject, NSWindowDelegate {
     private let state = PasteLastPickerModel()
     private var panel: OverlayPanel?
     private var keyMonitor: Any?
-    /// Where the user last dropped the picker; nil until they move it.
-    private var userOrigin: NSPoint?
+    private var shown = false
+    private var presentation = 0
+    private var gesture: Task<Void, Never>?
+    private var holdRevealed = false
 
     init(model: AppModel) {
         self.model = model
     }
 
-    var isVisible: Bool { panel?.isVisible == true }
+    var isVisible: Bool { shown }
 
     #if DEBUG
     var panelForQA: NSWindow? { panel }
@@ -74,14 +76,49 @@ final class PasteLastPickerController: NSObject, NSWindowDelegate {
         if isVisible { close() } else { show() }
     }
 
-    func show() {
-        Task {
-            await model.reloadHistory()
-            present()
+    // Hex src/paste/browse.rs and gesture.rs. Rows are already in memory when the hold fires.
+    func handleShortcut(_ event: PasteLastShortcutEvent) {
+        switch event {
+        case .pressed(let at):
+            guard model.hotkeyActive, model.settings.hotkey.pasteLastPickerShortcut else { return }
+            resetShortcut()
+            if shown {
+                state.move(1, wrap: true)
+                return
+            }
+            let elapsed = SystemHostClock().now().seconds(since: at)
+            let delay = max(0, HotkeyStateMachine.pickerHoldSeconds - elapsed)
+            gesture = Task { [weak self] in
+                do { try await Task.sleep(for: .seconds(delay)) } catch { return }
+                guard let self, self.gesture != nil, self.model.hotkeyActive,
+                      self.model.settings.hotkey.pasteLastPickerShortcut else { return }
+                self.holdRevealed = true
+                self.show()
+            }
+        case .released(let held):
+            let pending = gesture != nil
+            let revealed = holdRevealed
+            resetShortcut()
+            guard pending, !revealed, model.hotkeyActive, model.settings.hotkey.pasteLastPickerShortcut else { return }
+            if held {
+                show()
+            } else {
+                Task { await model.pasteLast(fromMenu: false) }
+            }
+        case .cancelled:
+            resetShortcut()
         }
     }
 
-    private func present() {
+    func resetShortcut() {
+        gesture?.cancel()
+        gesture = nil
+        holdRevealed = false
+    }
+
+    // Hex src/rune_ui/paste_picker.rs.
+    func show() {
+        guard !shown else { return }
         state.entries = model.history
         state.canPaste = model.enhancedModeActive
         state.query = ""
@@ -91,38 +128,69 @@ final class PasteLastPickerController: NSObject, NSWindowDelegate {
         let panel = self.panel ?? makePanel()
         self.panel = panel
         panel.hiddenFromCapture = model.hideOverlaysFromCapture
-        if let userOrigin, NSScreen.screens.contains(where: { $0.visibleFrame.intersects(NSRect(origin: userOrigin, size: panel.frame.size)) }) {
-            // Reopen where the user last dropped it.
-            panel.setFrameOrigin(userOrigin)
-        } else if let screen = NSScreen.main ?? NSScreen.screens.first {
+        let pointer = NSEvent.mouseLocation
+        if let screen = NSScreen.screens.first(where: { $0.frame.contains(pointer) }) ?? NSScreen.main {
             let frame = screen.visibleFrame
-            panel.setFrameOrigin(NSPoint(x: frame.midX - panel.frame.width / 2, y: frame.midY - panel.frame.height / 2 + frame.height * 0.1))
+            panel.setFrameOrigin(NSPoint(x: frame.midX - panel.frame.width / 2, y: frame.midY - panel.frame.height / 2))
         }
-        // Key without activating Local Voice: the user's app stays frontmost.
+
+        presentation += 1
+        shown = true
+        (model.services.hotkeys as? EventTapHotkeyMonitor)?.setPickerVisible(true)
+        panel.ignoresMouseEvents = false
+        panel.alphaValue = 0
         panel.makeKeyAndOrderFront(nil)
         installKeyMonitor()
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 0 : 0.12
+            panel.animator().alphaValue = 1
+        }
+        let current = presentation
+        Task { [weak self, model] in
+            await model.reloadHistory()
+            guard let self, self.shown, self.presentation == current else { return }
+            self.state.entries = model.history
+            self.state.normalizeSelection()
+        }
     }
 
     func close() {
+        guard shown, let panel else { return }
+        shown = false
+        presentation += 1
+        let current = presentation
+        (model.services.hotkeys as? EventTapHotkeyMonitor)?.setPickerVisible(false)
+        resetShortcut()
         removeKeyMonitor()
-        panel?.orderOut(nil)
+        panel.ignoresMouseEvents = true
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 0 : 0.1
+            panel.animator().alphaValue = 0
+        } completionHandler: { [weak self] in
+            Task { @MainActor in
+                guard let self, self.presentation == current else { return }
+                self.panel?.orderOut(nil)
+            }
+        }
     }
 
     func applyPrivacy(_ hidden: Bool) {
         guard let panel else { return }
+        let alpha: CGFloat = shown ? 1 : 0
         self.panel = updateOverlaySharing(panel, hidden: hidden) {
-            OverlayPanel(size: panel.frame.size, acceptsKey: true)
+            let replacement = OverlayPanel(size: panel.frame.size, acceptsKey: true)
+            replacement.alphaValue = alpha
+            return replacement
         }
     }
 
     private func makePanel() -> OverlayPanel {
-        let panel = OverlayPanel(size: NSSize(width: 760, height: 460), acceptsKey: true)
+        let panel = OverlayPanel(size: PasteLastPickerView.size, acceptsKey: true)
         let view = PasteLastPickerView(
             state: state,
             paste: { [weak self] entry in self?.paste(entry) },
             copy: { [weak self] entry in self?.copy(entry) },
-            close: { [weak self] in self?.close() },
-            moved: { [weak self] in self?.userOrigin = self?.panel?.frame.origin }
+            close: { [weak self] in self?.close() }
         )
         let hosting = NSHostingView(rootView: view)
         hosting.frame = NSRect(origin: .zero, size: panel.frame.size)
@@ -207,8 +275,7 @@ struct PasteLastPickerView: View {
     let paste: (DictationEntry) -> Void
     let copy: (DictationEntry) -> Void
     let close: () -> Void
-    /// The user dragged the panel by its footer grip.
-    var moved: () -> Void = {}
+    static let size = NSSize(width: 700, height: 365)
     @FocusState private var searchFocused: Bool
 
     var body: some View {
@@ -217,7 +284,7 @@ struct PasteLastPickerView: View {
             Divider()
             HStack(spacing: 0) {
                 list
-                    .frame(width: 300)
+                    .frame(width: 310)
                 Divider()
                 detail
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -225,7 +292,7 @@ struct PasteLastPickerView: View {
             Divider()
             footer
         }
-        .frame(width: 760, height: 460)
+        .frame(width: Self.size.width, height: Self.size.height)
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14))
         .clipShape(RoundedRectangle(cornerRadius: 14))
         .onAppear { searchFocused = true }
@@ -248,19 +315,37 @@ struct PasteLastPickerView: View {
 
     private var list: some View {
         ScrollViewReader { proxy in
-            List(state.filtered, selection: $state.selectedID) { entry in
-                PickerRow(entry: entry)
-                    .tag(entry.id)
-                    .id(entry.id)
-                    .contentShape(Rectangle())
-                    .simultaneousGesture(TapGesture(count: 2).onEnded { paste(entry) })
+            ScrollView {
+                LazyVStack(spacing: 0) {
+                    ForEach(state.filtered) { entry in
+                        Button {
+                            if state.selectedID == entry.id { paste(entry) } else { state.selectedID = entry.id }
+                        } label: {
+                            HStack(spacing: 6) {
+                                Text(entry.finalText).lineLimit(1)
+                                Spacer(minLength: 4)
+                                Text(entry.createdAt.formatted(.relative(presentation: .numeric, unitsStyle: .abbreviated)))
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                            .padding(.horizontal, 8)
+                            .frame(height: 34)
+                            .background(state.selectedID == entry.id ? Color.accentColor.opacity(0.18) : .clear,
+                                        in: RoundedRectangle(cornerRadius: 6))
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .id(entry.id)
+                    }
+                }
+                .padding(.horizontal, 7)
             }
-            .listStyle(.sidebar)
-            .scrollContentBackground(.hidden)
+            .frame(height: 272)
             .overlay {
                 if state.filtered.isEmpty {
-                    Text(state.entries.isEmpty ? "No dictations yet." : "No matches.")
-                        .foregroundStyle(.secondary)
+                    ContentUnavailableView(state.entries.isEmpty ? "No dictations yet" : "No matches", systemImage: "text.document")
+                        .controlSize(.small)
                 }
             }
             .onChange(of: state.selectedID) { _, id in
@@ -271,27 +356,35 @@ struct PasteLastPickerView: View {
 
     @ViewBuilder private var detail: some View {
         if let entry = state.selected {
-            DictationDetailView(entry: entry)
-        } else {
-            Text("Nothing selected").foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    AppBadge(bundleID: entry.targetBundleID)
+                    Spacer()
+                    Text(entry.createdAt.formatted(date: .abbreviated, time: .shortened))
+                }
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                ScrollView {
+                    Text(entry.finalText)
+                        .font(.callout)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+            .padding(14)
+            .background(Color.primary.opacity(0.035))
         }
     }
 
     private var footer: some View {
         HStack(spacing: 14) {
-            // Grip + key hints double as the drag handle (the header holds the search field).
-            HStack(spacing: 14) {
-                Image(systemName: "line.3.horizontal")
-                    .foregroundStyle(.tertiary)
-                    .accessibilityHidden(true)
-                Hint(keys: "↑↓", label: "Navigate")
-                Hint(keys: "↩", label: state.canPaste ? "Paste" : "Copy & close")
-                Hint(keys: "⌘C", label: "Copy")
+            Hint(keys: "↑↓", label: "Navigate")
+            Hint(keys: "↩", label: state.canPaste ? "Paste" : "Copy & close")
+            Hint(keys: "⌘C", label: "Copy")
+            Button(action: close) {
                 Hint(keys: "esc", label: "Close")
             }
-            .contentShape(Rectangle())
-            .overlay { PanelDragRegion(onDragEnded: moved) }
-            .help("Drag to move")
+            .buttonStyle(.plain)
             Spacer()
             if state.canPaste {
                 Button("Copy") { if let entry = state.selected { copy(entry) } }
@@ -309,25 +402,6 @@ struct PasteLastPickerView: View {
         .controlSize(.small)
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
-    }
-}
-
-private struct PickerRow: View {
-    let entry: DictationEntry
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 3) {
-            Text(entry.finalText)
-                .lineLimit(2)
-                .font(.callout)
-            HStack(spacing: 6) {
-                Text(entry.createdAt.formatted(.relative(presentation: .named)))
-                AppBadge(bundleID: entry.targetBundleID)
-            }
-            .font(.caption)
-            .foregroundStyle(.secondary)
-        }
-        .padding(.vertical, 2)
     }
 }
 

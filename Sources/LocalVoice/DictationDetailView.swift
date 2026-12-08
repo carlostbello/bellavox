@@ -1,42 +1,63 @@
+import AppKit
 import LVCore
 import LVStorage
 import LVDictation
 import LVText
 import SwiftUI
 
-/// Shared inspector for one dictation: final text, raw-vs-cleaned word diff and metadata.
-/// Used by the History window and the Paste Last picker.
+// Hex src/rune_ui/history.rs and list_detail.rs.
 struct DictationDetailView: View {
     let entry: DictationEntry
+    let model: AppModel
+    let copy: () -> Void
+    let delete: () -> Void
+    @ViewState private var compare = false
+    @ViewState private var recordingURL: URL?
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 14) {
-                Text(entry.finalText)
+        VStack(spacing: 0) {
+            HStack(spacing: 10) {
+                Text("Dictation").font(.headline)
+                Spacer()
+                if entry.rawText != entry.finalText {
+                    Button(compare ? "Hide Changes" : "Show Changes") { compare.toggle() }
+                        .controlSize(.small)
+                }
+                Button(action: copy) { Image(systemName: "doc.on.doc") }
+                    .buttonStyle(.borderless)
+                    .accessibilityLabel("Copy dictation")
+                    .help("Copy dictation")
+                Button(action: delete) { Image(systemName: "trash") }
+                    .buttonStyle(.borderless)
+                    .accessibilityLabel("Delete dictation")
+                    .help("Delete dictation")
+            }
+            .padding(14)
+            Divider()
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    Group {
+                        if compare {
+                            DiffText(runs: WordDiff.diff(entry.rawText, entry.finalText))
+                        } else {
+                            Text(entry.finalText)
+                        }
+                    }
                     .font(.body)
                     .textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
-
-                if entry.rawText != entry.finalText {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("Raw → final").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-                        DiffText(runs: WordDiff.diff(entry.rawText, entry.finalText))
-                            .font(.callout)
-                            .textSelection(.enabled)
-                        Text("Raw transcript").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-                            .padding(.top, 4)
-                        Text(entry.rawText)
-                            .font(.callout)
-                            .foregroundStyle(.secondary)
-                            .textSelection(.enabled)
+                    Divider()
+                    metadata
+                    if model.settings.retainDictationAudio, let recordingURL {
+                        SavedDictationRecording(url: recordingURL, model: model)
                     }
                 }
-
-                Divider()
-                metadata
+                .padding(14)
             }
-            .padding(14)
         }
+        .task(id: entry.id) { recordingURL = await model.services.historyStore.recordingURL(for: entry.id) }
+        .background(.background, in: RoundedRectangle(cornerRadius: 9))
+        .overlay { RoundedRectangle(cornerRadius: 9).strokeBorder(.separator.opacity(0.6)).allowsHitTesting(false) }
     }
 
     private var metadata: some View {
@@ -61,6 +82,83 @@ struct DictationDetailView: View {
         GridRow {
             Text(label).foregroundStyle(.secondary)
             Text(value)
+        }
+    }
+}
+
+private struct SavedDictationRecording: View {
+    let url: URL
+    let model: AppModel
+    @ViewState private var player: NSSound?
+    @ViewState private var playing = false
+    @ViewState private var transcribing = false
+    @ViewState private var transcript: String?
+    @ViewState private var error: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("Saved recording").font(.subheadline.weight(.semibold))
+                Spacer()
+                if model.settings.desktopLabs[.copyAudio] {
+                    Button("Copy audio") {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.writeObjects([url as NSURL])
+                    }
+                }
+                Button(playing ? "Stop" : "Play") {
+                    if playing { player?.stop() }
+                    else {
+                        player = NSSound(contentsOf: url, byReference: true)
+                        if player?.play() != true { error = "Could not play: The recording is gone." }
+                    }
+                    playing = player?.isPlaying == true
+                }
+            }
+            Button(transcribing ? "Transcribing with Parakeet…" : "Transcribe again") {
+                transcribing = true
+                error = nil
+            }
+            .disabled(transcribing || model.asrStatus != .ready)
+            if let transcript {
+                Text("Transcribed again with Parakeet").font(.subheadline.weight(.semibold))
+                Text(transcript.isEmpty ? "No speech was found." : transcript).textSelection(.enabled)
+                if !transcript.isEmpty {
+                    Button("Copy") { Task { await model.copy(text: transcript) } }
+                }
+            }
+            if let error { Text(error).foregroundStyle(.secondary) }
+        }
+        .controlSize(.small)
+        .task(id: playing) {
+            while playing && !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(250))
+                if player?.isPlaying != true { playing = false }
+            }
+        }
+        .onDisappear { player?.stop() }
+        .task(id: transcribing) {
+            guard transcribing else { return }
+            let scheduler = model.services.scheduler
+            let job = JobID()
+            do {
+                transcript = try await withTaskCancellationHandler {
+                    let span = try await Task.detached {
+                        let samples = try CAFFormat.decode(AtomicFile.read(url))
+                        return AudioSpan(samples: samples, start: HostTime(nanos: 0))
+                    }.value
+                    try Task.checkCancellation()
+                    let result = try await scheduler.transcribe(span, job: job, priority: .dictation, options: ASROptions())
+                    return result.text
+                } onCancel: {
+                    Task { await scheduler.cancel(job) }
+                }
+            } catch is CancellationError {
+                // A different entry was opened.
+            } catch {
+                self.error = "Could not transcribe again."
+            }
+            transcribing = false
         }
     }
 }

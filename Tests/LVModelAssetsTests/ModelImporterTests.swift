@@ -18,7 +18,7 @@ struct ModelImporterTests {
         _ = try store.verify(.asr)
         // No staging or previous directories left behind.
         let leftovers = try FileManager.default.contentsOfDirectory(atPath: dest.path).filter { $0.hasPrefix(".") }
-        #expect(leftovers.isEmpty)
+        #expect(leftovers == [".download.lock"])
     }
 
     @Test func acceptsComponentDirectoryItself() throws {
@@ -52,7 +52,7 @@ struct ModelImporterTests {
         #expect(err == ModelError.hashMismatch(component: "asr", path: "Model.mlmodelc/weights/weight.bin"))
         _ = try store.verify(.asr)
         let leftovers = try FileManager.default.contentsOfDirectory(atPath: dest.path).filter { $0.hasPrefix(".") }
-        #expect(leftovers.isEmpty)
+        #expect(leftovers == [".download.lock"])
     }
 
     @Test func sourceWithUnexpectedFileRejectedBeforeCopy() throws {

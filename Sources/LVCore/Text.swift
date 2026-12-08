@@ -1,14 +1,14 @@
 import Foundation
 
 /// One vocabulary entry: "Spell as" (`replacement`) plus zero or more "Misheard as" phrases
-/// (`heard` and `aliases`). An entry with no misheard phrase still enforces its spelling: the
-/// replacement itself is matched case-insensitively (e.g. "openai" -> "OpenAI").
+/// (`heard` and `aliases`). Dictation keeps the recognizer’s casing when it already
+/// produced the vocabulary term.
 ///
 /// Decoding is backwards compatible: files written before `aliases` existed decode with `[]`.
 public struct DictionaryEntry: Sendable, Codable, Hashable, Identifiable {
     public var id: UUID
     /// Phrase as the model tends to produce it (matched case-insensitively on word boundaries).
-    /// Empty means "match `replacement` case-insensitively".
+    /// Empty means no primary misheard phrase.
     public var heard: String
     /// Replacement text ("Spell as").
     public var replacement: String
@@ -55,9 +55,9 @@ public struct DictionaryEntry: Sendable, Codable, Hashable, Identifiable {
 
 /// How much a dictation is rewritten before delivery.
 public enum DictationStyle: String, Sendable, Codable, CaseIterable, Hashable {
-    /// Full cleanup: fillers, spoken formatting, numbers, capitalization and punctuation.
+    /// Recognizer punctuation with English casing repair and opt-in speech formatting.
     case polished
-    /// Light cleanup: hesitations only, relaxed capitalization and trailing period.
+    /// Relaxed capitalization and no trailing period.
     case casual
     /// Polished, then one concise bullet per sentence.
     case notes
@@ -146,11 +146,12 @@ public struct DictationOutputSettings: Sendable, Codable, Hashable {
     public static let defaultClipboardPhrase = "paste clipboard"
     public static let defaultStopPhrase = "over and out"
 
+    // Defaults follow the opt-in gates in Hex’s src/labs/gates.rs.
     public init(
         defaultStyle: DictationStyle = .polished,
-        removeFillerWords: Bool = true,
-        spokenFormatting: Bool = true,
-        spokenNumbers: Bool = true,
+        removeFillerWords: Bool = false,
+        spokenFormatting: Bool = false,
+        spokenNumbers: Bool = false,
         vocabularyInVerbatim: Bool = true,
         clipboardPhrase: String = DictationOutputSettings.defaultClipboardPhrase,
         stopPhrase: String = DictationOutputSettings.defaultStopPhrase,

@@ -122,6 +122,32 @@ private func ended(_ events: [(Double, CallDetectorEvent)]) -> [(Double, CallDet
         #expect(detector.activeCalls.isEmpty)
     }
 
+    @Test func playbackAndFailedReadsKeepAnAlreadyObservedCallPresent() {
+        var detector = CallDetector()
+        let mic = [MicrophoneProcess(pid: 1, bundleID: "us.zoom.xos")]
+        #expect(detector.observe([], at: 0, playback: ["us.zoom.xos"]).isEmpty)
+        _ = detector.observe(mic, at: 1)
+        let started = detector.observe(mic, at: 3)
+        guard case .callDetected(let call)? = started.first else {
+            Issue.record("Expected a call after observing the microphone.")
+            return
+        }
+        #expect(detector.observe([], at: 6, playback: [call.appID]).isEmpty)
+        #expect(detector.observe([], at: 10, inputAvailable: false).isEmpty)
+        #expect(detector.observe([], at: 12).isEmpty)
+        #expect(detector.observe([], at: 13) == [.callEnded(call, lastHeldAt: 3)])
+    }
+
+    @Test func lockedBrowserPlaybackDoesNotKeepTheCallPresent() {
+        var detector = CallDetector()
+        let mic = [MicrophoneProcess(pid: 1, bundleID: "com.google.Chrome",
+                                     browserURL: URL(string: "https://meet.google.com/abc-defg-hij"))]
+        _ = detector.observe(mic, at: 0)
+        #expect(detector.observe(mic, at: 2).count == 1)
+        #expect(detector.observe([], at: 5, playback: ["com.google.chrome"]).isEmpty)
+        #expect(detector.observe([], at: 8, playback: ["com.google.chrome"], sessionLocked: true).count == 1)
+    }
+
     @Test func shortDropDuringActiveCallDoesNotEndIt() {
         var detector = CallDetector()
         var steps = hold([zoom], from: 0, to: 5)
@@ -331,7 +357,7 @@ struct FixedBrowserURL: BrowserURLProviding {
 @Suite struct MicrophoneActivityMonitorTests {
     @Test func unnamedHelperResolvesToChromeButNotToATab() async throws {
         let parents: [Int32: Int32] = [23: 22, 22: 21]
-        let owner = try #require(ActiveMicrophoneProbe.browserOwner(
+        let owner = try #require(ActiveMicrophoneProbe.callOwner(
             of: 23, applicationID: { $0 == 21 ? "com.google.Chrome.beta" : nil }, parentPID: { parents[$0] }
         ))
         let probe = FakeProbe()
@@ -346,10 +372,10 @@ struct FixedBrowserURL: BrowserURLProviding {
 
     @Test func missingProcessMetadataAndUnrelatedAppsDoNotImplyChrome() {
         let parents: [Int32: Int32] = [23: 22, 22: 21]
-        #expect(ActiveMicrophoneProbe.browserOwner(of: 23, applicationID: { _ in nil }, parentPID: { _ in nil }) == nil)
-        #expect(ActiveMicrophoneProbe.browserOwner(of: 23, applicationID: { _ in nil }, parentPID: { $0 }) == nil)
+        #expect(ActiveMicrophoneProbe.callOwner(of: 23, applicationID: { _ in nil }, parentPID: { _ in nil }) == nil)
+        #expect(ActiveMicrophoneProbe.callOwner(of: 23, applicationID: { _ in nil }, parentPID: { $0 }) == nil)
         let apps: [Int32: String] = [22: "com.example.unrelated", 21: "com.google.Chrome"]
-        #expect(ActiveMicrophoneProbe.browserOwner(of: 23, applicationID: { apps[$0] }, parentPID: { parents[$0] }) == nil)
+        #expect(ActiveMicrophoneProbe.callOwner(of: 23, applicationID: { apps[$0] }, parentPID: { parents[$0] }) == nil)
     }
 
     @Test func pollsProbeAndPublishesEvents() async {

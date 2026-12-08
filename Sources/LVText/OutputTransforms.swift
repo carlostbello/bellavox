@@ -60,7 +60,7 @@ public enum OutputTransforms {
         var changed = false
         while i < pieces.count {
             if let end = TextPieces.matchWords(pieces, at: i, keys: keys) {
-                let token = spans.token(for: clipboard, kind: .clipboard)
+                let token = spans.token(for: clipboard)
                 out.append(.word(token, glueLeft: pieces[i].glueLeft, glueRight: pieces[end - 1].glueRight))
                 i = end
                 changed = true
@@ -89,17 +89,16 @@ public enum OutputTransforms {
 /// Each span becomes one Supplementary Private Use Area-B character, which no stage treats as a
 /// letter, digit, punctuation or whitespace.
 struct ProtectedSpans {
-    enum Kind { case clipboard, vocabulary }
     static let base: UInt32 = 0x100000
-    private(set) var values: [(text: String, kind: Kind)] = []
+    private var values: [String] = []
 
-    mutating func token(for text: String, kind: Kind) -> String {
+    mutating func token(for text: String) -> String {
         guard values.count < 0xFFFD, let scalar = Unicode.Scalar(Self.base + UInt32(values.count)) else { return text }
-        values.append((text, kind))
+        values.append(text)
         return String(Character(scalar))
     }
 
-    func value(of scalar: Unicode.Scalar) -> (text: String, kind: Kind)? {
+    private func value(of scalar: Unicode.Scalar) -> String? {
         guard scalar.value >= Self.base else { return nil }
         let index = Int(scalar.value - Self.base)
         return index < values.count ? values[index] : nil
@@ -110,7 +109,7 @@ struct ProtectedSpans {
         var out = ""
         for scalar in text.unicodeScalars {
             if let value = value(of: scalar) {
-                out += value.text
+                out += value
             } else {
                 out.unicodeScalars.append(scalar)
             }
@@ -119,9 +118,4 @@ struct ProtectedSpans {
     }
 
     /// The last visible character a piece will contribute once restored.
-    func lastCharacter(of text: String) -> (Character?, Kind?) {
-        guard let scalar = text.unicodeScalars.last else { return (nil, nil) }
-        if let value = value(of: scalar) { return (value.text.last, value.kind) }
-        return (text.last, nil)
-    }
 }

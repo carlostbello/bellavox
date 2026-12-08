@@ -6,7 +6,7 @@
 
 <p align="center"><strong>Private dictation and meeting notes for Mac.</strong></p>
 
-BellaVox is a menu bar app for Apple Silicon Macs. It turns speech into text and records meetings with speaker-labelled transcripts. Everything runs on your Mac. It has no account, no cloud service, no telemetry and no network access.
+BellaVox is a menu bar app for Apple Silicon Macs. It turns speech into text and records meetings with speaker-labelled transcripts. Speech processing and storage stay on your Mac. BellaVox has no account or telemetry and goes online only to fetch model files during first-run setup or when you choose Download.
 
 Speech recognition (NVIDIA Parakeet TDT 0.6B v2) and speaker diarization (NVIDIA Streaming Sortformer 4spk v2) run locally through first-party Swift adapters over Apple Core ML. The app is a single signed macOS bundle written in Swift with zero third-party package dependencies. Model weights stay outside Git and outside the app, and each file is checked against a pinned size and SHA-256 before use.
 
@@ -33,15 +33,34 @@ cd bellavox
 
 ### 2. Build and sign the app
 
+First, once per Mac, create a local signing identity:
+
 ```sh
+Scripts/create-dev-identity.sh
+```
+
+This adds a self-signed **BellaVox Dev** code-signing certificate to your login keychain. It needs no administrator rights, no Apple developer account, and no change to system trust settings. Each Mac needs its own, so run it again on every Mac you build on. The script does nothing if the identity already exists.
+
+Then build:
+
+```sh
+Scripts/make-app.sh release
+```
+
+`make-app.sh` signs with **BellaVox Dev** automatically when it is in your keychain. macOS ties the Accessibility grant to the app's signature. With a stable identity, you grant Accessibility once and the grant survives every rebuild. You don't need to re-grant, or ask IT for admin approval, after each build.
+
+Other signing options:
+
+```sh
+# A different keychain identity (for example, a Developer ID)
+LV_SIGNING_IDENTITY="Your Signing Identity" Scripts/make-app.sh release
+
+# Ad-hoc: the signature changes on every build, so remove the stale BellaVox entry in
+# System Settings › Privacy & Security › Accessibility and grant it again after each rebuild
 Scripts/make-app.sh release --adhoc
 ```
 
-This builds `build/BellaVox.app` and gives it an ad-hoc signature for use on this Mac. Each ad-hoc build gets a new signature, so macOS may ask for permissions again after you rebuild. To keep permissions across rebuilds, pass the name of a code-signing identity in your keychain instead of `--adhoc`:
-
-```sh
-Scripts/make-app.sh release "Your Signing Identity"
-```
+If you previously granted Accessibility to an ad-hoc build, remove that BellaVox entry once (select it and click **−**), then grant access again after your first signed build.
 
 ### 3. Install in ~/Applications
 
@@ -54,15 +73,17 @@ Keep one installed copy. To install a newer build later, quit BellaVox from its 
 
 ### 4. Add the speech models
 
-Get the BellaVox model folder from the person who gave you access to BellaVox, for example on a drive or a shared folder. In step 6 the setup assistant asks for it. Choose **Import Models Folder…** and select the folder. BellaVox copies each file and checks its size and SHA-256 before using it.
+The first-run Setup step downloads Parakeet and Sortformer as needed (about 720 MB total). You can cancel and resume a download or manage each model in **Settings › Speech Models**. On an offline Mac, choose **Import Models Folder…** and select your local copy.
 
-On a machine approved to fetch model weights, the provisioning script downloads the pinned files and checks them into `~/Library/Application Support/LocalVoice/Models`. The app then finds them on its own:
+For headless provisioning, use the same downloader through the script or `lvtool`:
 
 ```sh
 Scripts/provision-models.sh --i-am-approved
+# Or run from the checkout
+swift run -c release lvtool assets download --kind all
 ```
 
-This script is the only part of the repository that uses the network. The app never runs it.
+The downloader starts with pinned HTTPS resolve URLs from the [model manifest](Support/ModelManifest.json) on `huggingface.co` or an optional HTTPS `HF_ENDPOINT` mirror. It follows up to five HTTPS redirects on the original host, and the Hugging Face origin may also redirect to `hf.co` and its subdomains. BellaVox checks every file’s byte count and SHA-256 before installing the whole component in `~/Library/Application Support/LocalVoice/Models`.
 
 ### 5. Launch
 
@@ -78,15 +99,11 @@ BellaVox lives in the menu bar and does not show a Dock icon. Look for the wavef
 
 ### 6. Complete first-run setup
 
-The setup assistant opens on first launch. You can reopen it later from **Settings › Setup assistant**.
+The setup assistant opens on first launch. You can reopen it from **Settings › General › Setup Assistant**.
 
-1. **Permissions**
-   - **Microphone** is required for dictation and meetings.
-   - **System Audio Recording** is optional. It lets meetings transcribe the other participants. Without it, meetings record your microphone only.
-   - **Calendar** is optional. It names meetings and recognizes call links.
-   - **Accessibility** is not needed. It applies only to [Enhanced Mode](#enhanced-mode-optional).
-2. **Speech Models**: choose **Import Models Folder…** (see [step 4](#4-add-the-speech-models)), or press **Refresh** if the models are already provisioned.
-3. **Defaults**: choose text cleanup (filler words, spoken formatting, optional Apple Intelligence) and meeting privacy options.
+1. In **Setup**, allow the microphone while BellaVox prepares Parakeet and Sortformer. Click **Allow Accessibility…** for automatic paste and push-to-talk, or choose **Continue in Copy Mode**.
+2. In **Try It**, dictate the sample line. Select **Open BellaVox** to finish.
+3. In the **Meetings** pane, open Meeting Settings to grant optional Calendar access or test System Audio Recording.
 
 ### 7. Dictate
 
@@ -95,7 +112,7 @@ The setup assistant opens on first launch. You can reopen it later from **Settin
 3. Press **`⌃⌥D`** again. BellaVox transcribes your speech and copies the text.
 4. Press **`⌘V`** to paste.
 
-You can also use **Start Dictation** and **Stop Dictation** in the menu bar. Use **Copy Last** or **Copy from History…** to get earlier results back.
+You can also use **Start Dictation** and **Stop Dictation** in the menu bar. Use **Copy Recent Dictation** or **Copy from History…** to get earlier results back.
 
 ## Dictation shortcut (copy mode)
 
@@ -107,12 +124,12 @@ Copy mode is the default. It needs no Accessibility, Input Monitoring or adminis
 
 ## Enhanced Mode (optional)
 
-Enhanced Mode adds a push-to-talk hotkey and automatic paste. To turn it on, choose **Settings › Enhanced mode** and allow BellaVox under **System Settings › Privacy & Security › Accessibility**. That permission may need an administrator.
+Enhanced Mode adds a push-to-talk hotkey and automatic paste. In Setup or **Settings › General**, click **Allow Accessibility…** and enable BellaVox in **System Settings › Privacy & Security › Accessibility**. BellaVox enables Enhanced Mode automatically when macOS grants access. Copy mode remains available whenever Accessibility is unavailable.
 
 - **Hotkey:** Right Option by default. Hold it for 250 ms or more to talk. A quick tap starts hands-free dictation. `Esc` cancels.
-- **Automatic paste:** BellaVox checks focus, secure input and clipboard ownership, then sends `⌘V`. It never sends `Return`. **Paste Last** and `⌥⇧V` (Paste from History) become available.
+- **Automatic paste:** BellaVox checks focus, secure input and clipboard ownership, then sends `⌘V`. It never sends `Return`. Tap `⌥⇧V` to paste the latest result. Hold it to browse recent dictations, then press it again to move the selection.
 - **Mute while hands-free:** hold `Space` to drop audio before it reaches speech recognition or saved audio.
-- While Enhanced Mode is active, the `⌃⌥D` copy-mode shortcut pauses so the two shortcuts do not both fire. It comes back on its own if you turn off Enhanced Mode or revoke Accessibility.
+- While Enhanced Mode is active, the copy-mode shortcut pauses. It resumes if you revoke Accessibility.
 
 ## Features
 
@@ -122,13 +139,13 @@ Enhanced Mode adds a push-to-talk hotkey and automatic paste. To turn it on, cho
 - **Guarded delivery** — Focus, secure-input, and pasteboard ownership handshake (`changeCount`) with layout-resolved `Cmd+V` (never `Return`) plus **Paste Last** / **Copy Last** recovery.
 - **Deterministic rules + optional Apple Intelligence cleanup** — Editable dictionary and deterministic Swift text rules always run first; optional on-device Foundation Models cleanup is strictly bounded (1,200-char cap, 3.0 s deadline, output validator) and falls back cleanly when disabled or unavailable.
 - **Local meeting transcription & speaker diarization** — Independent microphone (`AVAudioEngine`) and system audio (Core Audio process tap) CAF tracks on a shared monotonic host-time clock, post-call windowed ASR + per-track Sortformer speaker attribution, editable transcript/speaker labels, per-segment audio playback, and Markdown / SRT / JSON export.
-- **Live meeting transcript & AI agent access** — With **Live rolling transcription** on (Settings, default on), BellaVox transcribes on this Mac while you record. The Meetings window, **Copy Transcript** and AI agents can read a provisional draft before you press Stop, and the final speaker-labelled transcript replaces it after Stop. **Copy Agent Prompt** gives an assistant a short pointer to the meeting. It reads the text through the bundled read-only MCP server or `lvtool meetings`, catches up on new speech with a cursor, and gets a full replay whenever the transcript changes underneath it (draft revised, finalized, or edited by you). See [Search meetings and history](#search-meetings-and-history-or-expose-them-to-an-mcp-client).
+- **Live meeting transcript & AI agent access** — With **Live rolling transcription** on (Settings, default on), BellaVox transcribes on this Mac while you record. The Meetings window, **Copy Transcript** and AI agents can read a provisional draft before you press Stop, and the final speaker-labelled transcript replaces it after Stop. **Copy Agent Prompt** gives an assistant a short, Hex-style pointer to the meeting. It names the `lvtool meetings` commands that read the transcript, catch up on new speech, and search a topic, plus the matching read-only MCP tools. Over MCP, an assistant can also catch up with a cursor and gets a full replay whenever the transcript changes underneath it (draft revised, finalized, or edited by you). See [Search meetings and history](#search-meetings-and-history-or-expose-them-to-an-mcp-client).
 - **Reliable finalize, recovery and retention** — If the speech model gets stuck on one chunk, finalize retries it in smaller pieces instead of failing the whole meeting. If it still fails, the message names the step, track and time. Meetings interrupted by a crash or power loss are finished on the next launch. Optional automatic Markdown export writes one file per meeting to a folder you choose. A separate audio retention period can drop old recordings while keeping their transcripts and edits.
 - **Paste Last picker** — Open recent dictations from the menu bar and copy with `⌘C`. Enhanced mode adds the global `⌥⇧V` shortcut and guarded paste.
-- **Meeting capsule & live timer** — Floating pill with recording dot, live `MM:SS` and level bars that expands to Mute Mic / Stop / Open. BellaVox offers to record after about 2 s of mic use by a known call app or 20 s by a browser such as Chrome. It identifies the browser without reading its tabs or asking for Accessibility or Automation. A single ongoing calendar event with a recognized call link can be shown as a hint if Calendar access is already granted. Use **Start Meeting** from the menu bar if no offer appears. After stopping, the "Call ended" / "Meeting saved" card offers Copy Transcript / Copy Agent Prompt when ready. The elapsed time also shows beside the menu bar icon.
+- **Meeting capsule & live timer** — Floating pill with recording dot, live `MM:SS` and level bars that expands to Mute Mic / Stop / Open. BellaVox offers to record after about 2 s of mic use by a known call app or 20 s by a browser such as Chrome. It identifies the browser without reading its tabs or asking for Accessibility or Automation. A single ongoing calendar event with a recognized call link can be shown as a hint if Calendar access is already granted. Use **Record Meeting** from the menu bar if no offer appears. After stopping, the "Call ended" / "Meeting saved" card offers Copy Transcript / Copy Agent Prompt when ready. The menu shows the current recording and its elapsed time.
 - **Screen sharing & Demo Mode** — BellaVox asks macOS to exclude floating overlays by default, but some sharing apps ignore that request. Enable **Demo Mode** from the BellaVox menu bar or Settings to allow overlays in a display share. It resets when you quit. You can share the regular Meetings or Settings window either way.
 - **Dictation history & styles** — History window with stemmed, typo-tolerant BM25 search and a stats strip (dictations, words, average WPM, streak, top app), raw-vs-final inspector and multi-select delete; Polished / Casual / Notes / Verbatim styles, filler-word removal, spoken "new line" / "new paragraph", "Spell as" / "Misheard as" vocabulary, and a second-`Esc` confirmation before discarding long dictations. Meeting segments can be deleted (restorable edits overlay) and exported as an AI agent prompt. Audio/video files can be imported as meetings (Meetings › Import Audio/Video…), and finalized meetings get an on-device title and summary when Apple Intelligence is enabled.
-- **Zero-dependency, offline-first design** — No SwiftPM dependencies, no embedded downloader, no telemetry, and no local HTTP server. Model assets are verified file-by-file (byte size + SHA-256) against [`Support/ModelManifest.json`](Support/ModelManifest.json) before loading.
+- **Zero-dependency, offline-first design** — No SwiftPM dependencies, telemetry, or local HTTP server. The pinned downloader verifies model assets file by file (byte size + SHA-256) against [`Support/ModelManifest.json`](Support/ModelManifest.json) before loading. Verification receipts let later launches skip hashing unchanged files.
 
 ## Developer Guide
 
@@ -212,7 +229,7 @@ BellaVox is structured as a single SwiftPM package ([`Package.swift`](Package.sw
 ## Dependencies & Privacy
 
 - **Third-party packages:** None. Links exclusively to Apple system frameworks (`/System/Library` and `/usr/lib`).
-- **Network:** Zero network usage in the app or test suites (enforced by [`Scripts/check-no-network.sh`](Scripts/check-no-network.sh)).
+- **Network:** BellaVox and `lvtool` share one Foundation downloader limited to the pinned model files. Unit tests use fake responses with no real network. [`Scripts/check-no-network.sh`](Scripts/check-no-network.sh) checks the source and shipped binaries.
 - **Storage:** Plain versioned JSON and CAF files under `~/Library/Application Support/LocalVoice/` with `0700`/`0600` permissions. Dictation audio is not retained by default, and transcript/audio/clipboard content is never written to diagnostic logs.
 - **Model provenance:** See [`Support/ThirdPartyNotices.md`](Support/ThirdPartyNotices.md) for upstream attributions and the open license review gate on the Sortformer Core ML export.
 

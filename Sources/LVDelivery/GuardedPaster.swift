@@ -14,11 +14,8 @@ import LVCore
 /// 5. focused element disabled or clearly non-editable -> `.held(.notEditable)`
 ///    (opaque trees: AXGroup/AXWindow/no value are allowed because the pid matched)
 /// 6. Accessibility not trusted -> `.held(.noAccessibility)`
-/// 7. snapshot clipboard (25 MB cap) -> transient write (record change count)
-/// 8. re-check job fence, focus and secure input right before the keystroke
-///    (on failure restore the clipboard if still ours)
-/// 9. post Cmd+V -> settle -> restore only if the change count is still ours, the snapshot is
-///    restorable and the user wants restores.
+/// 7. Snapshot the clipboard and re-check its change count, the job and focus.
+/// 8. Offer the paste, post Cmd+V, then restore after a read if the clipboard is still ours.
 public struct GuardedPaster: Sendable {
     public typealias Sleeper = @Sendable (Duration) async -> Void
 
@@ -50,39 +47,71 @@ public struct GuardedPaster: Sendable {
     }
 
     @MainActor
-    public func deliver(_ text: String, to target: DeliveryTarget, isCurrent: @escaping @Sendable () async -> Bool) async -> DeliveryOutcome {
-        // 1. Job fence.
-        guard await isCurrent() else { return .cancelled }
-        // 2. Nothing to paste.
-        if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return .held(.emptyText) }
-        // 3-6. Pre-write gates; none of them touch the clipboard.
-        if let reason = gate(target) { return .held(reason) }
+    public func deliver(_ text: String, to target: DeliveryTarget,
+                        isCurrent: @escaping @Sendable () async -> Bool,
+                        onPastePosted: @escaping @Sendable () async -> Void = {}) async -> DeliveryOutcome {
+        await deliver(text, to: target, after: nil, isCurrent: isCurrent, onPastePosted: onPastePosted).outcome
+    }
 
-        // 7. Snapshot + transient write.
+    @MainActor
+    func deliver(
+        _ text: String, to target: DeliveryTarget, after previous: PasteContinuation?,
+        isCurrent: @escaping @Sendable () async -> Bool,
+        onPastePosted: @escaping @Sendable () async -> Void = {},
+        onInserted: @MainActor @Sendable (String) -> Void = { _ in }
+    ) async -> (outcome: DeliveryOutcome, continuation: PasteContinuation?) {
+        guard await isCurrent() else { return (.cancelled, nil) }
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return (.held(.emptyText), nil) }
+        if let reason = gate(target) { return (.held(reason), nil) }
+
+        let clipboardMark = pasteboard.changeCount
         let snapshot = pasteboard.snapshot(limitBytes: PasteboardMarkers.snapshotLimitBytes)
-        let ours = pasteboard.writeTransient(text)
-
-        // 8. Re-check immediately before the keystroke (the fence call may suspend).
-        guard await isCurrent() else {
-            restoreIfOwned(snapshot, ours: ours)
-            return .cancelled
-        }
-        if let reason = gate(target) {
-            restoreIfOwned(snapshot, ours: ours)
-            return .held(reason)
+        guard await isCurrent() else { return (.cancelled, nil) }
+        if let reason = gate(target) { return (.held(reason), nil) }
+        let revision = focus.continuationRevision()
+        let inserted: String
+        if let previous, previous.target == target, previous.revision == revision {
+            inserted = PasteContinuation.join(previous: previous.text, next: text)
+        } else {
+            inserted = text
         }
 
-        // 9. Paste, settle, conditional restore.
+        // Hex src/paste/clipboard_restore.rs and src/paste/macos/promise.rs.
+        guard pasteboard.changeCount == clipboardMark else { return (.held(.clipboardContended), nil) }
+        let receipt = settings.restoreClipboard && snapshot.canRestore
+            ? pasteboard.offerPromisedTransient(inserted) : nil
+        let ours = receipt != nil ? pasteboard.changeCount : pasteboard.writeTransient(inserted)
         guard poster.postPaste() else {
             restoreIfOwned(snapshot, ours: ours)
-            return .held(.noAccessibility)
+            return (.held(.noAccessibility), nil)
         }
-        await self.sleep(.milliseconds(max(0, settings.pasteSettleMilliseconds)))
-        if settings.restoreClipboard {
-            restoreIfOwned(snapshot, ours: ours)
+
+        onInserted(inserted)
+        await onPastePosted()
+        let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+        await sleep(.milliseconds(max(0, settings.pasteSettleMilliseconds)))
+        if let receipt {
+            while !receipt.wasRead, pasteboard.changeCount == ours, pasteboard.canServePromise(),
+                  ContinuousClock.now < deadline, !Task.isCancelled {
+                // Yield the main run loop so the pasteboard server can call the provider.
+                try? await Task.sleep(for: .milliseconds(50))
+            }
+            if pasteboard.changeCount == ours {
+                if receipt.wasRead {
+                    restoreIfOwned(snapshot, ours: ours)
+                } else {
+                    // Leave concrete text for a reader that missed the promise window.
+                    _ = pasteboard.writeTransient(inserted)
+                }
+            }
         }
         LVLog.delivery.info("pasted")
-        return .pasted
+        let continuation = if receipt?.wasRead == false {
+            nil as PasteContinuation?
+        } else {
+            revision.map { PasteContinuation(target: target, revision: $0, text: inserted) }
+        }
+        return (.pasted, continuation)
     }
 
     /// Returns the first failing pre-write gate, or nil when paste may proceed.

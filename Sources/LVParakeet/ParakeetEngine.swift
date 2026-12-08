@@ -2,6 +2,7 @@ import CoreML
 import Foundation
 import LVCore
 import LVDSP
+import LVText
 import os
 
 /// Parakeet TDT 0.6B v2 over the pinned Core ML export: Preprocessor → Encoder per window, Swift
@@ -29,11 +30,6 @@ public final class ParakeetEngine: ASREngine {
         if isLoaded { return }
         let contract = try ParakeetContract(component: component)
         let id = contract.componentId
-        let planner = WindowPlanner(frameSamples: contract.frameSamples)
-        guard planner.maxWindowSamples <= contract.windowSamples else {
-            throw ModelError.contractViolation(component: id, reason: "window plan exceeds windowSamples")
-        }
-
         let vocabulary = try ParakeetVocabulary(
             contentsOf: component.directory.appendingPathComponent(Self.vocabularyFile, isDirectory: false),
             textTokenCount: contract.textTokenCount,
@@ -162,16 +158,11 @@ public final class ParakeetEngine: ASREngine {
         let contract = session.contract
         if samples.count < contract.frameSamples { return .silence }
 
-        let planner = WindowPlanner(frameSamples: contract.frameSamples)
-        var windows = planner.plan(sampleCount: samples.count)
-        if !options.allowLongForm && windows.count > 1 {
-            // Long-form disabled: decode only the first model window.
-            let end = min(samples.count, contract.windowSamples)
-            windows = [ASRWindow(index: 0, start: 0, end: end, ownStart: 0, ownEnd: end)]
-            LVLog.inference.notice("long-form disabled; audio truncated to one window")
-        }
+        let planner = WindowPlanner(maxWindowSamples: contract.windowSamples)
+        let windows = planner.plan(samples, allowLongForm: options.allowLongForm)
 
         let decoder = TDTGreedyDecoder(config: contract.decoderConfig)
+        let bias = ScreenVocabulary.Bias(terms: options.screenTerms)
         let sampleRate = Double(contract.sampleRate)
         let frameSeconds = Double(contract.frameSamples) / sampleRate
         var seamWindows: [SeamWindow] = []
@@ -196,21 +187,26 @@ public final class ParakeetEngine: ASREngine {
                 tokens.append(TimedToken(id: emission.token, piece: vocabulary.piece(emission.token) ?? "",
                                          start: start, end: max(start, end), probability: emission.probability))
             }
+            var words = ParakeetVocabulary.words(from: tokens)
+            if QuietPieceTranscript.shouldDrop(words.map(\.text).joined(separator: " "),
+                                               unheard: QuietPieceAudio.heardNothing(samples[window.start..<window.end])) {
+                tokens.removeAll()
+                words.removeAll()
+            }
+            if !options.screenTerms.isEmpty { words = Self.applyScreenVocabulary(words, bias: bias) }
             windowTokens.append(tokens)
             seamWindows.append(SeamWindow(ownStart: Double(window.ownStart) / sampleRate,
                                           ownEnd: Double(window.ownEnd) / sampleRate,
-                                          words: ParakeetVocabulary.words(from: tokens)))
+                                          words: words,
+                                          overlapsPrevious: window.start < window.ownStart))
         }
         if isCancelled() { throw InferenceError.cancelled }
 
-        var words: [DecodedWord] = []
         var tokens: [TimedToken] = []
-        for ref in SeamMerger().merge(seamWindows) {
-            var word = seamWindows[ref.window].words[ref.word]
+        var words = Self.joinWords(seamWindows, terms: options.seamTerms) { ref, word in
             let base = tokens.count
             tokens.append(contentsOf: windowTokens[ref.window][word.tokenRange])
             word.tokenRange = base..<tokens.count
-            words.append(word)
         }
         ParakeetVocabulary.normalizeEnds(&words)
 
@@ -220,4 +216,47 @@ public final class ParakeetEngine: ASREngine {
         LVLog.inference.debug("parakeet decoded \(windows.count, privacy: .public) windows, \(tokens.count, privacy: .public) tokens")
         return ASRResult(text: text, words: words.map(\.timedWord), tokens: tokens, meanConfidence: meanConfidence)
     }
+
+    static func applyScreenVocabulary(_ words: [DecodedWord], bias: ScreenVocabulary.Bias) -> [DecodedWord] {
+        let text = words.map(\.text)
+        var output: [DecodedWord] = []
+        var index = 0
+        while index < words.count {
+            var word = words[index]
+            var end = index + 1
+            for candidate in stride(from: min(index + 4, words.count), through: end, by: -1) {
+                guard let spelling = bias.spelling(for: text[index..<candidate]) else { continue }
+                let last = words[candidate - 1]
+                word.text = spelling
+                word.end = last.end
+                word.tokenRange = word.tokenRange.lowerBound..<last.tokenRange.upperBound
+                end = candidate
+                break
+            }
+            output.append(word)
+            index = end
+        }
+        return output
+    }
+
+    static func joinWords(
+        _ windows: [SeamWindow], terms: [String] = [],
+        retain: (WordRef, inout DecodedWord) -> Void = { _, _ in }
+    ) -> [DecodedWord] {
+        var words: [DecodedWord] = []
+        var previousWindow: Int?
+        for ref in SeamMerger().merge(windows) {
+            var word = windows[ref.window].words[ref.word]
+            if let previousWindow, previousWindow != ref.window, let last = words.indices.last {
+                var previousText = words[last].text
+                word.text = PauseCasing.join(previous: &previousText, next: word.text, terms: terms)
+                words[last].text = previousText
+            }
+            retain(ref, &word)
+            words.append(word)
+            previousWindow = ref.window
+        }
+        return words
+    }
+
 }

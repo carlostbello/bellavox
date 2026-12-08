@@ -46,7 +46,7 @@ struct StorageCorpus: MeetingCorpusProviding {
 
     /// One meeting projected for search / MCP / CLI. `MeetingDocumentModel.rows` already picks
     /// the right transcript: the finalized derived run with the user's edits applied, or, before
-    /// finalize, the rolling live draft (unattributed rows read "Mic (live)" / "System (live)").
+    /// finalize, the rolling live draft (unattributed rows read "You" / "Them").
     /// `MeetingRecord(document:segments:)` then stamps the matching live/final metadata
     /// (`transcriptState`, `inProgress`, `coveredSeconds`, `generation`, `revision`, rewrite
     /// markers, `rollingError`).
@@ -55,7 +55,7 @@ struct StorageCorpus: MeetingCorpusProviding {
         let model = MeetingDocumentModel(document: document)
         let segments = model.rows.map { row in
             MeetingRecord.Segment(id: row.id, start: row.start, end: row.end, speaker: row.speakerLabel,
-                                  source: row.source.rawValue, text: row.text)
+                                  source: row.source.rawValue, text: row.text, speakerKey: row.speaker)
         }
         // Notes and chapters come from the header: the same fields the app UI reads.
         return MeetingRecord(document: document, segments: segments)

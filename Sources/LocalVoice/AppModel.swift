@@ -1,12 +1,15 @@
 import os
 import AppKit
 import Foundation
+import LVAppUI
 import LVCapture
 import LVCleanup
 import LVCore
 import LVDictation
 import LVInput
 import LVMeetings
+import LVModelAssets
+import LVOverlay
 import LVStorage
 import LVText
 import Observation
@@ -21,12 +24,43 @@ struct FinalizeUIState: Equatable {
 }
 
 /// What the app knows about a model's on-disk integrity. `quickStatus` only checks presence and
-/// sizes; `.verified` means every file's SHA-256 matched the manifest in this session.
+/// sizes. A verified model passed SHA-256 verification or matched its on-disk receipt.
 enum ModelVerificationState: Equatable {
     case unverified
     case verifying
     case verified
     case failed(ModelError)
+}
+
+enum SpeechModelState: Equatable {
+    case missing
+    case installed(String)
+    case queued
+    case downloading(ModelDownloader.Progress)
+    case verifying
+    case working(String)
+    case error(String)
+
+    var label: String {
+        switch self {
+        case .missing: "Available to download"
+        case .installed(let size): "Installed · \(size)"
+        case .queued: "Waiting to download…"
+        case .downloading(let progress): "Downloading \(progress.percent)%"
+        case .verifying: "Verifying…"
+        case .working(let label): label
+        case .error: "Error"
+        }
+    }
+}
+
+private extension ModelError {
+    var descriptionForModelUI: String {
+        switch self {
+        case .unavailable(_, let reason), .loadFailed(_, let reason), .contractViolation(_, let reason): reason
+        default: AppModel.describe(self)
+        }
+    }
 }
 
 /// One meeting matched by the Meetings search field: best-ranked snippet first.
@@ -57,17 +91,32 @@ final class AppModel {
 
     var dictationState: DictationState = .idle
     var meetingState: MeetingSessionState = .idle
-    /// Per-source levels while a meeting records (polled at 2 Hz).
-    var meetingLevels: [MeetingSourceLevel] = []
+    /// Only changes when a source enters or leaves digital silence. Level meters sample
+    /// MeetingSession's atomics directly and do not publish through AppModel.
+    private var silentMeetingSources: [CaptureSourceID: Date] = [:]
+
+    var meetingLevels: [MeetingSourceLevel] {
+        guard case .recording(_, let sources, _) = meetingState else { return [] }
+        let now = Date.now
+        return sources.map { source in
+            MeetingSourceLevel(source: source, peak: services.meetingSession.meterPeak(for: source),
+                               silentSeconds: silentMeetingSources[source].map { now.timeIntervalSince($0) } ?? 0)
+        }
+    }
     var startingMeeting = false
+    var menuTranscribingMeeting: MeetingID?
+    var shortcutsPaused = false
+    var settingsError: String?
     /// True from the moment a meeting start begins until its stop has fully closed the tracks.
-    var meetingLifecycleBusy: Bool { startingMeeting || meetingState != .idle }
+    var meetingLifecycleBusy: Bool { startingMeeting || meetingState != .idle || stopGate.inFlight != nil }
     var isMeetingStopping: Bool {
         if case .stopping = meetingState { return true }
         return false
     }
     var hasLastResult = false
     var microphonePermission: PermissionState = .unknown
+    private(set) var microphoneDevices = MicrophoneDevices.current()
+    @ObservationIgnored private var microphoneDeviceObserver: MicrophoneDeviceObserver?
     var accessibilityPermission: PermissionState = .unknown
     /// Optional calendar access for meeting titles and attendees.
     var calendarAccess: CalendarAccess = .notDetermined
@@ -86,6 +135,7 @@ final class AppModel {
     #endif
     @ObservationIgnored private var inputController: InputModeController?
     @ObservationIgnored private var togglingDictation = false
+    @ObservationIgnored private let recordingAudio = RecordingAudioEnvironment()
     @ObservationIgnored private var shortcutCaptureMonitor: Any?
     @ObservationIgnored private var shortcutWindowObservers: [any NSObjectProtocol] = []
 
@@ -115,6 +165,15 @@ final class AppModel {
     var intelligencePending: Set<MeetingID> = []
     /// SHA-256 verification state per model, shown in the setup assistant.
     var modelVerification: [ModelKind: ModelVerificationState] = [:]
+    let modelPreparation = ModelPreparation()
+    private(set) var loadingModels: Set<ModelKind> = []
+    private(set) var removingModels: Set<ModelKind> = []
+    var modelLoadErrors: [ModelKind: String] = [:]
+    var speechModelLoaded = false
+    private var attemptedSetupDownload = false
+    #if DEBUG
+    var modelStatesForQA: [ModelKind: SpeechModelState]?
+    #endif
     /// Result line of the setup assistant's "Test System Audio" button.
     var systemAudioTestMessage: String?
     var testingSystemAudio = false
@@ -146,6 +205,9 @@ final class AppModel {
     /// The meeting `rollingTranscriber` follows; updates for any other meeting are ignored.
     @ObservationIgnored private var rollingMeetingID: MeetingID?
     @ObservationIgnored private var liveRollingRevision = -1
+    @ObservationIgnored private var liveChapterRevision = -1
+    private(set) var liveRollingUpdate: RollingTranscriber.Update?
+    private(set) var liveIntelligenceHeader: MeetingHeader?
     /// Settled live transcript coverage (seconds of meeting audio) for the capsule.
     var liveRollingCoveredSeconds: Double = 0
     var liveRollingSegmentCount: Int = 0
@@ -171,7 +233,8 @@ final class AppModel {
     @ObservationIgnored private var callMonitorRunning = false
     @ObservationIgnored private var callEventsTask: Task<Void, Never>?
     /// One stop (drain + finalize) per recording, whichever path asks first.
-    @ObservationIgnored private var stopGate = MeetingStopGate()
+    private var stopGate = MeetingStopGate()
+    @ObservationIgnored private var deferredMeetingIdle = false
     /// Callers that lost the stop race wait here until the owner's drain has finished, so e.g.
     /// app termination never proceeds while another stop is still closing the tracks.
     @ObservationIgnored private var stopWaiters: [CheckedContinuation<Void, Never>] = []
@@ -194,10 +257,14 @@ final class AppModel {
     @ObservationIgnored private var finalizeTasks: [MeetingID: Task<Void, Never>] = [:]
     @ObservationIgnored private var editors: [MeetingID: MeetingEditor] = [:]
     @ObservationIgnored private var permissionPoll: Task<Void, Never>?
-    /// Level and elapsed-timer poll; runs only while a meeting is recording or stopping.
-    @ObservationIgnored private var meetingPoll: Task<Void, Never>?
-    @ObservationIgnored private var dictionarySave: Task<Void, Never>?
+    @ObservationIgnored private var meetingClock: Timer?
+    @ObservationIgnored private var meetingHealthTask: Task<Void, Never>?
+    @ObservationIgnored private var awaitingAccessibility = false
+    @ObservationIgnored private lazy var settingsSave = makeSettingsDebouncer()
+    @ObservationIgnored private lazy var dictionarySave = makeDictionaryDebouncer()
+    @ObservationIgnored private var lastSubmittedSettings = AppSettings()
     @ObservationIgnored private var settingsLoaded = false
+    @ObservationIgnored private var reopenAfterLoad = false
 
     init(services: AppServices) {
         self.services = services
@@ -210,6 +277,7 @@ final class AppModel {
             onEnhancedStopped: { [weak self] in
                 self?.intentTask?.cancel()
                 self?.intentTask = nil
+                self?.pasteLastPicker?.resetShortcut()
             }
         )
         services.copyHotkeys.setTriggerHandler { [weak self] in
@@ -222,6 +290,15 @@ final class AppModel {
     // MARK: - Launch
 
     func start() {
+        services.correctionWatch.onEdit = { [weak self] baseline, inserted, edited in
+            guard let self, self.settingsLoaded, self.settings.learnFromCorrections else { return }
+            let terms = LearnedVocabulary.terms(baseline: baseline, inserted: inserted, edited: edited, known: self.dictionary)
+            var entries = self.dictionary
+            if LearnedVocabulary.insert(terms, into: &entries) > 0 {
+                self.dictionary = entries
+                self.persistDictionary()
+            }
+        }
         let recorder = services.recorder
         hud = HUDController(level: { recorder.currentLevel() }, model: self)
         pasteLastPicker = PasteLastPickerController(model: self)
@@ -233,6 +310,14 @@ final class AppModel {
                 let previous = self.dictationState
                 self.dictationState = state
                 self.hud?.update(state)
+                if previous.isRecording != state.isRecording {
+                    if state.isRecording {
+                        self.recordingAudio.begin(self.settings.recordingAudioBehavior, volume: self.settings.recordingDuckVolume)
+                    } else {
+                        self.recordingAudio.end()
+                    }
+                }
+                guard !state.isBusy else { continue }
                 self.hasLastResult = await self.services.coordinator.hasRecoverableResult()
                 if Self.shouldReloadHistory(after: previous, now: state) { await self.reloadHistory() }
             }
@@ -254,14 +339,13 @@ final class AppModel {
         observeActivation()
         Task {
             await loadSettings()
+            observeMicrophoneDevices()
             await refreshPermissions()
             await runRetention()
             if !settings.onboardingCompleted {
                 openOnboarding()
-            } else if settings.accessibilityEnhancedMode && !hotkeyActive {
-                // Enhanced mode only: Accessibility may be granted later in System Settings; pick
-                // it up without a relaunch. Copy mode never polls or prompts for it.
-                startPermissionPolling()
+            } else if reopenAfterLoad {
+                openDesktop()
             }
             prewarmIfReady()
             // After the first model status check: finish meetings a crash or power loss
@@ -269,6 +353,26 @@ final class AppModel {
             Task { await self.recoverInterruptedMeetings() }
         }
     }
+
+    private func observeMicrophoneDevices() {
+        microphoneDeviceObserver = MicrophoneDeviceObserver { [weak self] devices in
+            Task { @MainActor in await self?.updateMicrophoneDevices(devices) }
+        }
+    }
+
+    private func updateMicrophoneDevices(_ devices: MicrophoneDevices) async {
+        microphoneDevices = devices
+        guard settingsLoaded else { return }
+        async let dictation: Void = services.recorder.routeChanged(devices)
+        async let meeting: Void = services.meetingCapture.microphoneRouteChanged(devices)
+        _ = await (dictation, meeting)
+    }
+
+    #if DEBUG
+    func setMicrophoneDevicesForQA(_ devices: MicrophoneDevices) {
+        microphoneDevices = devices
+    }
+    #endif
 
     /// For the app's lifetime: whenever BellaVox becomes active again (typically after the
     /// user granted Accessibility in System Settings), refresh permissions and reconcile active
@@ -298,48 +402,51 @@ final class AppModel {
     /// Loads the speech model in the background once it is verified, so the first dictation
     /// does not pay the cold Core ML loads.
     func prewarmIfReady() {
-        guard asrStatus == .ready else { return }
-        let services = self.services
-        Task { await services.prewarmASR() }
+        guard asrStatus == .ready, !speechModelLoaded, !removingModels.contains(.asr) else { return }
+        Task { try? await loadInstalledModel(.asr) }
     }
 
-    // MARK: - Meeting poll
+    // MARK: - Meeting clock and source health
 
-    /// Level poll: makes a silently-denied system audio tap visible (plan §8.1 #10) and drives the
-    /// capsule's level bars and the elapsed timers. Started on recording, cancelled on idle.
-    private func startMeetingPoll() {
-        guard meetingPoll == nil else { return }
-        meetingPoll = Task { [weak self] in
-            while !Task.isCancelled {
-                try? await Task.sleep(for: .milliseconds(200))
-                guard let self, !Task.isCancelled else { return }
-                if self.meetingState.isRecording {
-                    let levels = await self.services.meetingSession.sourceLevels()
-                    self.meetingLevels = levels
-                    if levels.contains(where: { $0.source == .systemAudio && $0.looksDigitallySilent }) {
-                        self.systemAudioSilenceSeen = true
-                    }
-                }
-                if let started = self.meetingStartedAt {
-                    let elapsed = Date().timeIntervalSince(started).rounded(.down)
-                    if elapsed != self.meetingElapsed { self.meetingElapsed = elapsed }
-                }
-            }
+    private func startMeetingClock() {
+        guard meetingClock == nil else { return }
+        let timer = Timer(timeInterval: OverlayMotion.meetingClockInterval, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.updateMeetingClock() }
+        }
+        meetingClock = timer
+        RunLoop.main.add(timer, forMode: .common)
+        updateMeetingClock()
+    }
+
+    private func updateMeetingClock() {
+        if let started = meetingStartedAt {
+            let elapsed = Date().timeIntervalSince(started).rounded(.down)
+            if elapsed != meetingElapsed { meetingElapsed = elapsed }
+        }
+        guard meetingHealthTask == nil, case .recording(let id, _, _) = meetingState else { return }
+        meetingHealthTask = Task { [weak self] in
+            guard let self else { return }
+            let levels = await self.services.meetingSession.sourceLevels()
+            guard !Task.isCancelled else { return }
+            self.meetingHealthTask = nil
+            guard case .recording(let current, _, _) = self.meetingState, current == id else { return }
+            let now = Date.now
+            let silent = Dictionary(uniqueKeysWithValues: levels.filter(\.looksDigitallySilent).map { level in
+                (level.source, self.silentMeetingSources[level.source] ?? now.addingTimeInterval(-level.silentSeconds))
+            })
+            if silent != self.silentMeetingSources { self.silentMeetingSources = silent }
+            if silent[.systemAudio] != nil { self.systemAudioSilenceSeen = true }
         }
     }
 
-    private func stopMeetingPoll() {
-        meetingPoll?.cancel()
-        meetingPoll = nil
+    private func stopMeetingClock() {
+        meetingClock?.invalidate()
+        meetingClock = nil
+        meetingHealthTask?.cancel()
+        meetingHealthTask = nil
     }
 
     // MARK: - Status
-
-    /// Live `MM:SS` shown beside the menu bar icon while a meeting records.
-    var menuBarElapsedText: String? {
-        guard meetingStartedAt != nil, meetingState != .idle else { return nil }
-        return ElapsedFormat.string(meetingElapsed)
-    }
 
     var menuBarBrandState: BrandMenuState {
         if meetingState.isRecording { return meetingMicMuted ? .muted : .recording }
@@ -347,7 +454,7 @@ final class AppModel {
         case .recording(_, let muted): return muted ? .muted : .recording
         case .transcribing, .cleaning, .delivering: return .processing
         case .held, .modelMissing, .failed: return .attention
-        case .copied: return .ready
+        case .copied, .delivered: return .ready
         case .idle, .noSpeech: return asrStatus == .ready ? .ready : .attention
         }
     }
@@ -371,6 +478,7 @@ final class AppModel {
         case .transcribing: return "Transcribing…"
         case .cleaning: return "Cleaning up…"
         case .delivering: return enhancedModeActive ? "Pasting…" : "Copying…"
+        case .delivered: return "Pasted"
         case .copied: return "Copied — press ⌘V to paste"
         case .held(.copyFailed): return "Couldn't copy: use Copy Last"
         case .held: return enhancedModeActive ? "Held: Paste Last available" : "Held: use Copy Last"
@@ -389,6 +497,8 @@ final class AppModel {
         // A model that is no longer present (or changed size) loses its verified state.
         for kind in ModelKind.allCases where status(of: kind) != .ready {
             modelVerification[kind] = nil
+            modelLoadErrors[kind] = nil
+            if kind == .asr { speechModelLoaded = false }
         }
     }
 
@@ -399,7 +509,7 @@ final class AppModel {
     /// Full size + SHA-256 verification of every present model, off the main actor (hashing
     /// ~700 MB takes a while). Models already verified this session are skipped unless `force`.
     func verifyModels(force: Bool = false) {
-        guard let assets = services.assets else { return }
+        guard let assets = services.assetStore else { return }
         refreshModelStatus()
         for kind in ModelKind.allCases where status(of: kind) == .ready && !importing.contains(kind) {
             switch modelVerification[kind] {
@@ -411,7 +521,7 @@ final class AppModel {
             Task {
                 let result: ModelVerificationState = await Task.detached(priority: .utility) {
                     do {
-                        _ = try assets.verify(kind)
+                        _ = try assets.verify(kind, useReceipt: !force)
                         return .verified
                     } catch let error as ModelError {
                         return .failed(error)
@@ -426,9 +536,27 @@ final class AppModel {
         }
     }
 
+    private func readAccessibilityTrust() -> PermissionState {
+        #if DEBUG
+        let environment = ProcessInfo.processInfo.environment
+        if environment["LV_UI_QA"] != nil, environment["LV_DATA_DIR"] != nil,
+           environment["LV_UI_QA_AX_DENIED"] == "1" { return .denied }
+        #endif
+        return services.permissions.accessibility()
+    }
+
     func refreshPermissions() async {
         microphonePermission = await services.permissions.microphone()
-        accessibilityPermission = services.permissions.accessibility()
+        await updateMicrophoneDevices(.current())
+        accessibilityPermission = readAccessibilityTrust()
+        if accessibilityPermission == .granted, settingsLoaded {
+            awaitingAccessibility = false
+            if !settings.accessibilityEnhancedMode {
+                settings.accessibilityEnhancedMode = true
+                persistSettings()
+                await settingsSave.flush()
+            }
+        }
         calendarAccess = services.calendarMonitor.access()
         reconcileInputShortcuts()
         updateCalendarReminderMonitoring()
@@ -487,9 +615,8 @@ final class AppModel {
         await services.coordinator.toggleManual()
     }
 
-    func pasteLast() async {
-        // Let the menu close so focus is back on the user's app before the safety gates run.
-        try? await Task.sleep(for: .milliseconds(200))
+    func pasteLast(fromMenu: Bool = true) async {
+        if fromMenu { try? await Task.sleep(for: .milliseconds(200)) }
         await services.coordinator.pasteLast()
     }
 
@@ -525,8 +652,8 @@ final class AppModel {
                 switch intent {
                 case .cancelArmed:
                     await self?.hud?.showHint("Press Esc again to discard")
-                case .openPasteLastPicker:
-                    await self?.openPasteLastPicker()
+                case .pasteLastShortcut(let event):
+                    await self?.pasteLastPicker?.handleShortcut(event)
                 default:
                     break
                 }
@@ -537,14 +664,17 @@ final class AppModel {
 
     func requestMicrophone() async {
         microphonePermission = await services.permissions.requestMicrophone()
+        if settingsLoaded { await services.recorder.refreshIdleMicrophone() }
     }
 
-    /// Explicit user action only (Settings / Setup "Enhanced mode"); never called automatically.
+    // Hex src/rune_ui/settings/grants.rs. Request only from the Allow Accessibility button.
     func promptAccessibility() {
         #if DEBUG
         accessibilityPromptCount += 1
         #endif
+        awaitingAccessibility = true
         services.permissions.promptAccessibility()
+        if services.permissions.accessibility() != .granted { openSystemSettings(.accessibility) }
         startPermissionPolling()
     }
 
@@ -558,10 +688,15 @@ final class AppModel {
     func reconcileInputShortcuts(forceRetryCopyShortcut: Bool = false) {
         guard settingsLoaded, let inputController else { return }
         if settings.accessibilityEnhancedMode {
-            accessibilityPermission = services.permissions.accessibility()
+            accessibilityPermission = readAccessibilityTrust()
+        }
+        var effectiveSettings = settings
+        if shortcutsPaused {
+            effectiveSettings.accessibilityEnhancedMode = false
+            effectiveSettings.copyShortcut.isEnabled = false
         }
         inputController.reconcile(
-            settings: settings,
+            settings: effectiveSettings,
             isAccessibilityGranted: accessibilityPermission == .granted,
             isRecordingShortcut: recordingCopyShortcut,
             forceRetryCopyShortcut: forceRetryCopyShortcut
@@ -577,6 +712,11 @@ final class AppModel {
         } else {
             hud?.setCopyShortcut(nil)
         }
+    }
+
+    func toggleShortcutsPaused() {
+        shortcutsPaused.toggle()
+        reconcileInputShortcuts()
     }
 
     func retryCopyShortcutRegistration() {
@@ -643,7 +783,7 @@ final class AppModel {
 
     private func installCopyShortcutCaptureMonitor() {
         removeCopyShortcutCaptureMonitor()
-        guard let window = windows.window(id: "settings") else { return }
+        guard let window = windows.window(id: WindowManager.mainID) else { return }
         let targetWindowNumber = window.windowNumber
         shortcutCaptureMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             let windowNumber = event.windowNumber
@@ -685,6 +825,13 @@ final class AppModel {
         shortcutWindowObservers.removeAll()
     }
 
+    var hasPendingRecordingAudio: Bool { recordingAudio.hasPendingEffect }
+
+    func restoreRecordingAudio() async {
+        recordingAudio.end()
+        await recordingAudio.flush()
+    }
+
     /// Releases global input registrations and observers cleanly on app quit.
     func shutdown() {
         removeCopyShortcutCaptureMonitor()
@@ -716,8 +863,7 @@ final class AppModel {
                 guard let self else { return }
                 await self.refreshPermissions()
                 let setupOpen = self.windows.isOpen(id: Self.onboardingWindowID)
-                // Copy mode never waits for Accessibility: stop once nothing else is pending.
-                let accessibilitySettled = self.accessibilityPermission == .granted || !self.settings.accessibilityEnhancedMode
+                let accessibilitySettled = self.accessibilityPermission == .granted || !self.awaitingAccessibility
                 if accessibilitySettled && (self.microphonePermission == .granted || !setupOpen) { break }
                 try? await Task.sleep(for: .seconds(setupOpen ? 2 : 5))
             }
@@ -727,44 +873,148 @@ final class AppModel {
 
     // MARK: - Models
 
-    func importModel(_ kind: ModelKind) {
-        guard let store = services.assetStore else {
-            importMessage = "The bundled model manifest is missing or invalid, so models cannot be imported."
-            return
-        }
-        // Never swap model files under a running job (Neon review #9). The scheduler builds a
-        // fresh, re-verified engine on its next load after a failed or replaced pack.
-        guard !dictationState.isBusy, !isDictating, !meetingState.isRecording, finalizeTasks.isEmpty else {
-            importMessage = "Finish dictation, meeting recording and finalizing before importing a model."
-            return
-        }
-        let panel = NSOpenPanel()
-        panel.canChooseDirectories = true
-        panel.canChooseFiles = false
-        panel.allowsMultipleSelection = false
-        panel.prompt = "Import"
-        panel.message = "Choose the folder that contains the \(Self.modelName(kind)) files listed in the manifest."
-        guard panel.runModal() == .OK, let folder = panel.url else { return }
+    var canRemoveModel: Bool {
+        !dictationState.isBusy && !togglingDictation && !meetingState.isRecording && !meetingLifecycleBusy
+            && finalizeTasks.isEmpty && importing.isEmpty && removingModels.isEmpty && !modelPreparation.isBusy
+    }
 
-        importing.insert(kind)
-        modelVerification[kind] = nil
-        importMessage = "Importing and verifying \(Self.modelName(kind))…"
-        Task {
-            do {
-                try await AppServices.importModel(from: folder, kind: kind, store: store)
-                self.importMessage = "\(Self.modelName(kind)) imported and verified."
-                self.modelVerification[kind] = .verified
-                if kind == .asr {
-                    self.refreshModelStatus()
-                    self.prewarmIfReady()
-                }
-            } catch let error as ModelError {
-                self.importMessage = "Import failed: \(Self.describe(error))"
-            } catch {
-                self.importMessage = "Import failed."
+    var canModifyModels: Bool { importing.isEmpty && removingModels.isEmpty }
+
+    func startSetupDownload() {
+        #if DEBUG
+        if ProcessInfo.processInfo.environment["LV_UI_QA"] != nil { return }
+        #endif
+        guard !settings.onboardingCompleted, !attemptedSetupDownload, !modelPreparation.isBusy else { return }
+        refreshModelStatus()
+        guard let store = services.assetStore, (try? store.checkApproval()) != nil else { return }
+        let missing = ModelKind.allCases.filter { status(of: $0) != .ready }
+        guard !missing.isEmpty else { return }
+        attemptedSetupDownload = true
+        downloadModels(missing)
+    }
+
+    func downloadSetupModels() {
+        let kinds = ModelKind.allCases.filter {
+            switch modelState($0) {
+            case .missing, .error: true
+            default: false
             }
-            self.importing.remove(kind)
-            self.refreshModelStatus()
+        }
+        downloadModels(kinds)
+    }
+
+    func downloadModels(_ kinds: [ModelKind]) {
+        guard canModifyModels, !kinds.isEmpty, kinds != modelPreparation.requested,
+              let store = services.assetStore else { return }
+        for kind in kinds { modelLoadErrors[kind] = nil }
+        importMessage = nil
+        let downloader = ModelDownloader(store: store)
+        modelPreparation.start(kinds) { [weak self] requested, progress in
+            guard let self else { return }
+            try await downloader.download(requested, progress: progress) { component in
+                // If cancellation reached us after publication, still load the installed copy.
+                try await Task { @MainActor in
+                    self.refreshModelStatus()
+                    try await self.loadInstalledModel(component.component.kind, reloading: true)
+                }.value
+            }
+        }
+    }
+
+    private func loadInstalledModel(_ kind: ModelKind, reloading: Bool = false) async throws {
+        guard status(of: kind) == .ready else {
+            let failure = ModelError.unavailable(component: kind.rawValue, reason: "The installed model is unavailable in the active model folder.")
+            modelLoadErrors[kind] = failure.descriptionForModelUI
+            throw failure
+        }
+        if !loadingModels.insert(kind).inserted { return }
+        defer { loadingModels.remove(kind) }
+        do {
+            try await services.scheduler.prewarmModel(kind, reloading: reloading)
+            modelVerification[kind] = .verified
+            modelLoadErrors[kind] = nil
+            if kind == .asr { speechModelLoaded = true }
+        } catch {
+            if kind == .asr { speechModelLoaded = false }
+            if let modelError = error as? ModelError {
+                modelLoadErrors[kind] = modelError.descriptionForModelUI
+                modelVerification[kind] = .failed(modelError)
+            } else {
+                modelLoadErrors[kind] = "The model could not be loaded. Try again."
+            }
+            throw error
+        }
+    }
+
+    func canDelete(_ kind: ModelKind) -> Bool {
+        guard let store = services.assetStore, let root = store.importRoot,
+              let component = store.manifest.component(kind), let installed = store.locate(component) else { return false }
+        return installed.deletingLastPathComponent().standardizedFileURL.path == root.standardizedFileURL.path
+    }
+
+    func confirmDeleteModel(_ kind: ModelKind) {
+        guard canRemoveModel, canDelete(kind) else { return }
+        let alert = NSAlert()
+        alert.messageText = "Delete \(Self.componentName(kind))?"
+        alert.informativeText = "This frees \(modelSize(kind)) of disk space. You can download the model again."
+        alert.addButton(withTitle: "Delete").hasDestructiveAction = true
+        let cancel = alert.addButton(withTitle: "Cancel")
+        cancel.keyEquivalent = "\u{1b}"
+        guard alert.runModal() == .alertFirstButtonReturn, canRemoveModel, canDelete(kind),
+              let store = services.assetStore else { return }
+        removingModels.insert(kind)
+        Task {
+            defer { removingModels.remove(kind) }
+            do {
+                try await services.scheduler.removeModel(kind) { try ModelDownloader.remove(kind, from: store) }
+                modelPreparation.clearError(kind)
+                modelVerification[kind] = nil
+                modelLoadErrors[kind] = nil
+                if kind == .asr { speechModelLoaded = false }
+            } catch {
+                importMessage = ModelDownloader.message(for: error)
+                if kind == .asr { speechModelLoaded = false }
+            }
+            refreshModelStatus()
+        }
+    }
+
+    static func componentName(_ kind: ModelKind) -> String { kind == .asr ? "Parakeet" : "Sortformer" }
+
+    static func byteCount(_ bytes: Int64) -> String {
+        ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+    }
+
+    func modelSize(_ kind: ModelKind) -> String {
+        Self.byteCount(services.assetStore?.manifest.component(kind)?.files.reduce(0) { $0 + $1.bytes } ?? 0)
+    }
+
+    var modelStatesAreSimulated: Bool {
+        #if DEBUG
+        return modelStatesForQA != nil
+        #else
+        return false
+        #endif
+    }
+
+    func modelState(_ kind: ModelKind) -> SpeechModelState {
+        #if DEBUG
+        if let status = modelStatesForQA?[kind] { return status }
+        #endif
+        if removingModels.contains(kind) { return .working("Deleting…") }
+        if importing.contains(kind) { return .working("Importing…") }
+        if loadingModels.contains(kind) { return .working("Loading…") }
+        if let progress = modelPreparation.progress, progress.kind == kind {
+            return progress.stage == .downloading ? .downloading(progress) : .verifying
+        }
+        if let message = modelLoadErrors[kind] ?? modelPreparation.errors[kind] { return .error(message) }
+        if modelPreparation.requested.contains(kind), status(of: kind) != .ready { return .queued }
+        if modelVerification[kind] == .verifying { return .verifying }
+        if case .failed(let error) = modelVerification[kind] { return .error(error.descriptionForModelUI) }
+        switch status(of: kind) {
+        case .ready: return .installed(modelSize(kind))
+        case .notProvisioned: return .missing
+        case .invalid(let error): return .error(error.descriptionForModelUI)
         }
     }
 
@@ -776,7 +1026,7 @@ final class AppModel {
             importMessage = "The bundled model manifest is missing or invalid, so models cannot be imported."
             return
         }
-        guard !dictationState.isBusy, !isDictating, !meetingState.isRecording, finalizeTasks.isEmpty else {
+        guard canRemoveModel else {
             importMessage = "Finish dictation, meeting recording and finalizing before importing a model."
             return
         }
@@ -810,7 +1060,10 @@ final class AppModel {
             }
             self.importMessage = results.joined(separator: "\n")
             self.refreshModelStatus()
-            self.prewarmIfReady()
+            for kind in kinds where self.modelVerification[kind] == .verified {
+                self.modelPreparation.clearError(kind)
+                try? await self.loadInstalledModel(kind, reloading: true)
+            }
         }
     }
 
@@ -821,7 +1074,7 @@ final class AppModel {
         }
     }
 
-    static func describe(_ error: ModelError) -> String {
+    nonisolated static func describe(_ error: ModelError) -> String {
         switch error {
         case .notProvisioned: return "model not provisioned"
         case .missingFile(_, let path): return "missing file \(path)"
@@ -848,9 +1101,13 @@ final class AppModel {
 
     func loadSettings() async {
         settings = await services.settingsStore.loadSettings()
+        services.updateDictationSettings(settings)
+        lastSubmittedSettings = settings
         dictionary = await services.settingsStore.loadDictionary()
         settingsLoaded = true
         applyOverlayPrivacy()
+        hud?.setPlacement(settings.dictationHUDPosition, state: dictationState)
+        if shortcutsPaused && !settings.desktopLabs[.pause] { shortcutsPaused = false }
         updateCallMonitoring()
         updateCalendarReminderMonitoring()
         reconcileInputShortcuts()
@@ -859,40 +1116,56 @@ final class AppModel {
         await reloadHistory()
     }
 
-    func persistSettings() {
-        guard settingsLoaded else { return }
-        applyOverlayPrivacy()
-        updateCallMonitoring()
-        updateCalendarReminderMonitoring()
-        reconcileInputShortcuts()
-        let snapshot = settings
-        let store = services.settingsStore
-        Task {
-            await self.services.applySettings(snapshot)
+    private func makeSettingsDebouncer() -> SettingsDebounce<AppSettings> {
+        SettingsDebounce { [weak self] snapshot in
+            guard let self else { return }
             do {
-                try await store.saveSettings(snapshot)
+                try await self.services.settingsStore.saveSettings(snapshot)
+                self.settingsError = nil
             } catch {
                 LVLog.storage.error("settings save failed")
+                self.settingsError = "BellaVox could not apply this change."
             }
             await self.refreshCleanupAvailability()
         }
     }
 
-    /// Debounced so typing in the dictionary editor does not write on every keystroke.
+    private func makeDictionaryDebouncer() -> SettingsDebounce<[DictionaryEntry]> {
+        SettingsDebounce(delay: .milliseconds(600)) { [store = services.settingsStore] entries in
+            do { try await store.saveDictionary(entries) }
+            catch { LVLog.storage.error("dictionary save failed") }
+        }
+    }
+
+    func persistSettings() {
+        guard settingsLoaded, settings != lastSubmittedSettings else { return }
+        lastSubmittedSettings = settings
+        services.updateDictationSettings(settings)
+        applyOverlayPrivacy()
+        hud?.setPlacement(settings.dictationHUDPosition, state: dictationState)
+        if shortcutsPaused && !settings.desktopLabs[.pause] { shortcutsPaused = false }
+        updateCallMonitoring()
+        updateCalendarReminderMonitoring()
+        reconcileInputShortcuts()
+        settingsSave.submit(settings)
+        // Push overlay and hotkey configuration immediately; only disk writes are debounced.
+        let snapshot = settings
+        Task {
+            guard snapshot == self.settings else { return }
+            await self.services.applySettings(snapshot)
+        }
+    }
+
     func persistDictionary() {
         guard settingsLoaded else { return }
-        dictionarySave?.cancel()
-        let store = services.settingsStore
-        dictionarySave = Task { [weak self] in
-            try? await Task.sleep(for: .milliseconds(600))
-            guard !Task.isCancelled, let self else { return }
-            let entries = self.dictionary
-            do {
-                try await store.saveDictionary(entries)
-            } catch {
-                LVLog.storage.error("dictionary save failed")
-            }
-        }
+        dictionarySave.submit(dictionary)
+    }
+
+    var hasPendingSettingsWrites: Bool { settingsSave.hasPendingWork || dictionarySave.hasPendingWork }
+
+    func flushSettingsWrites() async {
+        await settingsSave.flush()
+        await dictionarySave.flush()
     }
 
     // MARK: - Vocabulary CSV
@@ -955,8 +1228,13 @@ final class AppModel {
         cleanupAvailability = await services.cleaner.availability()
     }
 
+    private var historyReloadGeneration = 0
+
     func reloadHistory() async {
+        historyReloadGeneration += 1
+        let generation = historyReloadGeneration
         let entries = (try? await services.historyStore.recent(limit: 1_000)) ?? []
+        guard generation == historyReloadGeneration else { return }
         history = entries
         historyIndex = Self.historyIndex(entries)
     }
@@ -1018,15 +1296,37 @@ final class AppModel {
     }
 
     func deleteAllHistory() async {
-        try? await services.historyStore.deleteAll()
+        do {
+            try await services.coordinator.clearHistory()
+            hasLastResult = await services.coordinator.hasRecoverableResult()
+        } catch {
+            settingsError = "BellaVox could not clear history."
+        }
+        await reloadHistory()
+    }
+
+    func setDictationRetention(_ days: Int) {
+        guard days != settings.historyRetentionDays else { return }
+        settings.historyRetentionDays = days
+        persistSettings()
+        Task {
+            guard days == settings.historyRetentionDays else { return }
+            await pruneDictationHistory()
+        }
+    }
+
+    private func pruneDictationHistory(now: Date = Date()) async {
+        do {
+            try await services.retention.applyDictationRetention(days: settings.historyRetentionDays, now: now)
+        } catch {
+            settingsError = "BellaVox could not apply this change."
+        }
         await reloadHistory()
     }
 
     func runRetention() async {
         let now = Date()
-        if settings.historyRetentionDays > 0 {
-            try? await services.historyStore.purge(olderThan: now.addingTimeInterval(-Double(settings.historyRetentionDays) * 86_400))
-        }
+        await pruneDictationHistory(now: now)
         if settings.meetingRetentionDays > 0 {
             try? await services.meetingStore.purge(olderThan: now.addingTimeInterval(-Double(settings.meetingRetentionDays) * 86_400))
         }
@@ -1096,7 +1396,7 @@ final class AppModel {
     @discardableResult
     func startMeeting(title: String? = nil, calendar: MeetingCalendarContext? = nil) async -> Bool {
         // Ignore overlapping Start clicks (e.g. while the permission dialog is up).
-        guard !startingMeeting else { return false }
+        guard !meetingLifecycleBusy else { return false }
         startingMeeting = true
         defer { startingMeeting = false }
         if microphonePermission != .granted {
@@ -1139,7 +1439,7 @@ final class AppModel {
         // One stop per recording: a manual Stop, quitting and a total source loss can race; the
         // first owns the drain and the single finalize, the rest wait for that drain here.
         // A stop aimed at a specific recording never falls through to whatever is active now.
-        let target = expected ?? activeMeetingID
+        let target = expected ?? activeMeetingID ?? stopGate.inFlight
         if let expected, let active = activeMeetingID, active != expected { return }
         if let target, !stopGate.begin(target) {
             // Another path owns this stop: wait for its drain (not its finalize) to finish.
@@ -1149,6 +1449,10 @@ final class AppModel {
             return
         }
         defer {
+            if deferredMeetingIdle {
+                deferredMeetingIdle = false
+                meetingStateChanged(.idle)
+            }
             let waiters = stopWaiters
             stopWaiters.removeAll()
             for waiter in waiters { waiter.resume() }
@@ -1158,9 +1462,6 @@ final class AppModel {
         // Captured before `stop()`, whose `.idle` state resets the flag.
         let callEnded = callEndedWhileRecording
         let silenceSeen = systemAudioSilenceSeen
-        // Live transcription first: cancels any in-flight rolling ASR unit, so Stop is never
-        // blocked by it (finalize re-transcribes the full tracks anyway).
-        await stopRollingTranscription()
         let summary: MeetingRecordingSummary
         do {
             if let target {
@@ -1177,16 +1478,29 @@ final class AppModel {
             }
             summary = last
         } catch {
+            // The header write can fail after the session has already closed its track writers.
+            if let target, let stopped = await services.meetingSession.lastStopSummary, stopped.header.id == target,
+               rollingMeetingID == target {
+                await stopRollingTranscription()
+            }
             abandonStop(target)
             lastMeetingMessage = "The meeting could not be stopped cleanly."
             return
         }
+        if rollingMeetingID == summary.header.id { await stopRollingTranscription() }
         stopGate.end(summary.header.id)
+        if deferredMeetingIdle {
+            deferredMeetingIdle = false
+            meetingStateChanged(.idle)
+        }
         let warning = Self.captureWarning(summary, systemAudioSilenceSeen: silenceSeen)
         lastMeetingMessage = warning
         meetingChanged(summary.header.id)
         // A meeting that lost every source before producing audio has nothing to transcribe.
-        if finalizeAfter, !summary.header.sources.isEmpty { finalize(summary.header.id) }
+        if finalizeAfter, !summary.header.sources.isEmpty {
+            menuTranscribingMeeting = summary.header.id
+            finalize(summary.header.id)
+        }
         capsule?.showFinished(summary.header.id, title: summary.header.title, duration: duration, callEnded: callEnded, warning: warning)
     }
 
@@ -1230,7 +1544,7 @@ final class AppModel {
         guard requested else { return nil }
         if !active.contains(source) || issues.contains(where: { $0.source == source }) { return .failed }
         if source == .microphone && meetingMicMuted { return .muted }
-        if meetingLevels.first(where: { $0.source == source })?.looksDigitallySilent == true { return .silent }
+        if silentMeetingSources[source] != nil { return .silent }
         return .ok
     }
 
@@ -1254,6 +1568,10 @@ final class AppModel {
     }
 
     private func meetingStateChanged(_ state: MeetingSessionState) {
+        if state == .idle, let following = rollingMeetingID, stopGate.inFlight == following {
+            deferredMeetingIdle = true
+            return
+        }
         let wasIdle = meetingState == .idle
         meetingState = state
         switch state {
@@ -1265,7 +1583,7 @@ final class AppModel {
             // A visible calendar reminder is answered by any recording start.
             activeReminder = nil
             capsule?.showRecording()
-            startMeetingPoll()
+            startMeetingClock()
             if active.isEmpty, sourceLossHandled != id {
                 // Every source failed: the session is stopping itself. Surface it and show the
                 // finished card (with whatever audio was captured before) like a manual stop.
@@ -1276,8 +1594,8 @@ final class AppModel {
         case .stopping:
             break
         case .idle:
-            stopMeetingPoll()
-            meetingLevels = []
+            stopMeetingClock()
+            silentMeetingSources = [:]
             meetingStartedAt = nil
             meetingMicMuted = false
             callEndedWhileRecording = false
@@ -1287,8 +1605,9 @@ final class AppModel {
             // Normally already stopped by `stopMeeting`; covers any other way a session ends.
             if let following = rollingMeetingID {
                 Task {
-                    guard self.rollingMeetingID == following, self.activeMeetingID != following else { return }
-                    await self.stopRollingTranscription()
+                    guard self.rollingMeetingID == following, self.activeMeetingID != following,
+                          self.stopGate.inFlight != following else { return }
+                    await self.stopMeeting(finalizeAfter: true, expecting: following)
                 }
             }
         }
@@ -1326,47 +1645,62 @@ final class AppModel {
         rollingTranscriber = transcriber
         rollingMeetingID = id
         liveRollingRevision = -1
+        liveChapterRevision = -1
+        liveRollingUpdate = nil
+        liveIntelligenceHeader = nil
         liveRollingCoveredSeconds = 0
         liveRollingSegmentCount = 0
         liveRollingError = nil
         await transcriber.start(meetingID: id, origin: header.origin, sources: header.sources)
     }
 
-    /// Stops live transcription at once (an in-flight unit is cancelled) and clears its UI state.
+    /// Drains the draft after capture closes the tracks and clears the recording-only status.
     private func stopRollingTranscription() async {
-        let transcriber = rollingTranscriber
+        guard let transcriber = rollingTranscriber, let id = rollingMeetingID else { return }
+        if let tail = await transcriber.stop(), rollingMeetingID == id {
+            handleRollingUpdate(RollingTranscriber.Update(meetingID: id, transcript: tail))
+        }
+        guard rollingMeetingID == id else { return }
         rollingTranscriber = nil
         rollingMeetingID = nil
         liveRollingRevision = -1
         liveRollingCoveredSeconds = 0
         liveRollingSegmentCount = 0
         liveRollingError = nil
-        if let transcriber { await transcriber.stop() }
     }
 
     private func handleRollingUpdate(_ update: RollingTranscriber.Update) {
         let id = update.meetingID
         guard id == rollingMeetingID, rollingTranscriber != nil else { return }
-        // Updates hop to the main actor in separate tasks; never let an older one win.
-        guard update.transcript.revision >= liveRollingRevision else { return }
-        liveRollingRevision = update.transcript.revision
-        liveRollingCoveredSeconds = update.transcript.coveredSeconds
-        liveRollingSegmentCount = update.transcript.segments.count
-        liveRollingError = update.transcript.errorMessage
-        if !update.transcript.segments.isEmpty { draftTranscripts.insert(id) }
-        // An open editor reloads the draft; the list itself does not change.
-        meetingRevisions[id, default: 0] += 1
-        meetingSearchIndex = nil
+        // Publish and intelligence callbacks arrive separately. Move the draft forward only.
+        if update.transcript.revision > liveRollingRevision {
+            liveRollingRevision = update.transcript.revision
+            liveRollingCoveredSeconds = update.transcript.coveredSeconds
+            liveRollingSegmentCount = update.transcript.segments.count
+            liveRollingError = update.transcript.errorMessage
+            if !update.transcript.segments.isEmpty { draftTranscripts.insert(id) }
+            liveRollingUpdate = update
+            meetingSearchIndex = nil
+        }
         if update.provisionalNotes != nil || update.chapters != nil {
             let session = services.meetingSession
-            let notes = update.provisionalNotes
-            let chapters = update.chapters
             Task {
-                // The session owns the header while recording; it rejects a stopped meeting.
-                guard await session.currentMeeting == id else { return }
+                guard await session.currentMeeting == id, self.rollingMeetingID == id else { return }
+                let chapters: [MeetingChapter]?
+                if let newer = update.chapters, update.transcript.revision >= self.liveChapterRevision {
+                    self.liveChapterRevision = update.transcript.revision
+                    chapters = newer
+                } else {
+                    chapters = nil
+                }
+                let notes = update.provisionalNotes
+                guard notes != nil || chapters != nil else { return }
                 do {
-                    try await session.updateIntelligence(notes: notes, chapters: chapters)
-                    self.meetingChanged(id)
+                    let header = try await session.updateIntelligence(notes: notes, chapters: chapters)
+                    guard self.rollingMeetingID == id else { return }
+                    self.liveIntelligenceHeader = header
+                    self.meetingsRevision += 1
+                    self.meetingSearchIndex = nil
                 } catch {
                     LVLog.meetings.info("live meeting intelligence not saved")
                 }
@@ -1425,7 +1759,7 @@ final class AppModel {
             }
             if meetingFromCallOffer, isMeetingRecording, recordingCallAppID == detection.appID {
                 callEndedWhileRecording = true
-                capsule?.state.expanded = true
+                capsule?.expandRecording()
             }
         }
     }
@@ -1549,6 +1883,13 @@ final class AppModel {
         }
         let started = await startMeeting(title: reminder.title, calendar: reminder)
         if !started, case .reminder = capsule?.state.mode { capsule?.hide() }
+    }
+
+    func joinCalendarMeeting(_ meeting: MeetingCalendarContext) {
+        guard let url = meeting.joinURL, Self.isOpenableJoinURL(url) else { return }
+        dismissedReminderIDs.insert(Self.reminderKey(meeting))
+        if activeReminder.map(Self.reminderKey) == Self.reminderKey(meeting) { dismissCalendarReminder() }
+        NSWorkspace.shared.open(url)
     }
 
     func dismissCalendarReminder() {
@@ -1773,6 +2114,7 @@ final class AppModel {
                 self.finalizeStates[id] = FinalizeUIState(job: job, progress: nil, running: false, errorMessage: self.finalizeMessage(for: error))
             }
             self.finalizeTasks[id] = nil
+            if self.menuTranscribingMeeting == id { self.menuTranscribingMeeting = nil }
             // The cached editor stays: its next load re-reads the new derived output and keeps
             // any edits made meanwhile (dropping it could race an in-flight edits save).
             self.meetingChanged(id)
@@ -1848,7 +2190,7 @@ final class AppModel {
             let before = document.header
             let lines = document.visibleTranscriptLines
             let outcome: MeetingNotesOutcome? = lines.isEmpty || !targets.notes ? nil : await generator.finalNotes(from: lines, calendar: before.calendar)
-            let chapters = lines.isEmpty || !targets.chapters ? [] : await MeetingChapterDetector.detectChapters(from: lines, judge: judge)
+            let chapters = lines.isEmpty || !targets.chapters ? [] : await MeetingChapterDetector.detectChapters(from: document.rows, judge: judge)
             guard !Task.isCancelled, self.intelligenceGeneration[id, default: 0] == generation else { return }
             // Re-read right before writing so a concurrent header change is not clobbered.
             guard var header = try? await store.loadDocument(id).header else { return }
@@ -1945,6 +2287,7 @@ final class AppModel {
 
     /// False while `id` is the meeting being recorded or stopped.
     func canModifyMeeting(_ id: MeetingID) -> Bool {
+        guard stopGate.inFlight != id else { return false }
         switch meetingState {
         case .recording(let current, _, _), .stopping(let current): return current != id
         case .idle: return true
@@ -1986,7 +2329,7 @@ final class AppModel {
     nonisolated static func meetingRecord(_ document: MeetingDocumentModel) -> MeetingRecord {
         let segments = document.rows.map { row in
             MeetingRecord.Segment(id: row.id, start: row.start, end: row.end, speaker: row.speakerLabel,
-                                  source: row.source.rawValue, text: row.text)
+                                  source: row.source.rawValue, text: row.text, speakerKey: row.speaker)
         }
         return MeetingRecord(header: document.header, segments: segments)
     }
@@ -2101,7 +2444,7 @@ final class AppModel {
             // A missing diarizer no longer fails finalize (words are published unattributed), so
             // a model error here is about the speech model first.
             if asrStatus != .ready {
-                return "Speech model not provisioned. The recording is kept; import the speech model and finalize again."
+                return "The recording is saved. Download Parakeet in Speech Models, then finalize again."
             }
             return "Finalize failed: \(Self.describe(modelError))."
         }
@@ -2121,32 +2464,50 @@ final class AppModel {
     // MARK: - Windows
 
     static let onboardingWindowID = "onboarding"
+    let onboarding = OnboardingNavigation()
 
     func openOnboarding() {
-        windows.show(id: Self.onboardingWindowID, title: "Welcome to BellaVox", size: NSSize(width: 640, height: 600), minSize: NSSize(width: 520, height: 420)) {
+        if !windows.isOpen(id: Self.onboardingWindowID) { onboarding.reset() }
+        windows.show(id: Self.onboardingWindowID, title: "Welcome to BellaVox",
+                     size: NSSize(width: 570, height: 495), minSize: NSSize(width: 570, height: 495), headerless: true) {
             OnboardingView(model: self)
         }
         startPermissionPolling()
     }
 
-    func openSettings() {
-        windows.show(id: "settings", title: "BellaVox Settings", size: NSSize(width: 620, height: 680), minSize: NSSize(width: 480, height: 360)) {
-            SettingsView(model: self)
+    func reopenDesktop() {
+        guard settingsLoaded else { reopenAfterLoad = true; return }
+        if windows.isOpen(id: Self.onboardingWindowID) {
+            openOnboarding()
+        } else {
+            openDesktop()
         }
-        Task { await loadSettings() }
+    }
+
+    func openDesktop(_ pane: DesktopPane? = nil) {
+        if let pane { windows.navigation.select(pane) }
+        windows.show(id: WindowManager.mainID, title: Brand.name,
+                     size: NSSize(width: 980, height: 760), minSize: NSSize(width: 860, height: 560), autosave: true) {
+            DesktopView(model: self)
+        }
+    }
+
+    func openSettings() { openDesktop(.general) }
+
+    func openSpeechModels() {
+        openSettings()
+        windows.navigation.sheet = .models
+    }
+
+    func openVocabulary(addTerm: Bool = false) {
+        openDesktop(.general)
+        windows.navigation.sheet = addTerm ? .addTerm : .vocabulary
     }
 
     func openMeetings(selecting id: MeetingID? = nil) {
         if let id { meetingsSelectionRequest = id }
-        windows.show(id: "meetings", title: "Meetings", size: NSSize(width: 980, height: 680), minSize: NSSize(width: 760, height: 440)) {
-            MeetingsView(model: self)
-        }
+        openDesktop(.meetings)
     }
 
-    func openHistory() {
-        windows.show(id: "history", title: "Dictation History", size: NSSize(width: 940, height: 620), minSize: NSSize(width: 620, height: 400)) {
-            HistoryView(model: self)
-        }
-        Task { await reloadHistory() }
-    }
+    func openHistory() { openDesktop(.history) }
 }

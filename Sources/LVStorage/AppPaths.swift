@@ -7,6 +7,7 @@ import LVCore
 /// Config/settings.json        versioned envelope {schemaVersion, payload: AppSettings}
 /// Config/dictionary.json      versioned envelope {schemaVersion, payload: [DictionaryEntry]}
 /// History/history.json        versioned envelope {schemaVersion, items: [DictationEntry]}
+/// History/Recordings/<id>.caf  optional retained dictation audio
 /// Meetings/<id>/meeting.json  versioned envelope {schemaVersion, payload: MeetingHeader}
 ///                             (includes calendar context, generated notes and chapters)
 /// Meetings/<id>/tracks/<source>.caf           16 kHz mono Int16 LPCM CAF
@@ -39,6 +40,12 @@ public struct AppPaths: Sendable, Equatable {
 
     public var settingsFile: URL { configDirectory.appendingPathComponent("settings.json") }
     public var dictionaryFile: URL { configDirectory.appendingPathComponent("dictionary.json") }
+    public var dictationRecordingsDirectory: URL { historyDirectory.appendingPathComponent("Recordings", isDirectory: true) }
+
+    public func dictationRecordingFile(_ id: UUID) -> URL {
+        dictationRecordingsDirectory.appendingPathComponent(id.uuidString).appendingPathExtension("caf")
+    }
+
     public var historyFile: URL { historyDirectory.appendingPathComponent("history.json") }
 
     public func meetingDirectory(_ id: MeetingID) -> URL {

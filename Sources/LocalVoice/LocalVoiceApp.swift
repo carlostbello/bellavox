@@ -3,17 +3,15 @@ import LVCore
 import LVMeetings
 import SwiftUI
 
-/// Menu bar app (LSUIElement). No network, no URL schemes, no login items.
+// Hex src/macos_rune/launch.rs and main_menu.rs.
 @main
-struct LocalVoiceApp: App {
-    @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
-
-    var body: some Scene {
-        MenuBarExtra {
-            MenuContent(model: appDelegate.model)
-        } label: {
-            MenuBarLabel(model: appDelegate.model)
-        }
+enum LocalVoiceApp {
+    @MainActor
+    static func main() {
+        let app = NSApplication.shared
+        let delegate = AppDelegate()
+        app.delegate = delegate
+        withExtendedLifetime(delegate) { app.run() }
     }
 }
 
@@ -23,26 +21,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// override of `NSObject.init()`.
     private(set) lazy var model = AppModel(services: AppServices())
 
+    private var statusMenu: StatusItemController?
+    private var quitting = false
+
     func applicationDidFinishLaunching(_ notification: Notification) {
-        NSApp.setActivationPolicy(.accessory)
+        installMainMenu()
+        statusMenu = StatusItemController(model: model)
+        model.windows.statusItemAvailable = statusMenu?.isAvailable == true
+        model.windows.applyActivationPolicy()
         model.start()
         #if DEBUG
-        UIQA.runIfRequested(model)
+        UIQA.runIfRequested(model) { [weak self] url in
+            self?.statusMenu?.renderMenuForQA(to: url)
+        }
         #endif
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        // A recording must never be killed silently: close the tracks and header first. This also
-        // covers a meeting that is still starting or already stopping (Neon review 4, #2).
-        guard model.meetingLifecycleBusy else { return .terminateNow }
-        let model = self.model
+        guard !quitting else { return .terminateLater }
+        guard model.meetingLifecycleBusy || model.hasPendingSettingsWrites || model.isDictating || model.hasPendingRecordingAudio else { return .terminateNow }
+        quitting = true
         Task {
-            // Let an in-flight start finish (bounded), then stop; a stop already in progress is
-            // joined by MeetingSession.stop() rather than raced.
             for _ in 0..<100 where model.startingMeeting { try? await Task.sleep(for: .milliseconds(50)) }
             if model.meetingState != .idle {
                 await model.stopMeeting(finalizeAfter: false)
             }
+            if model.isDictating { await model.cancelDictation() }
+            await model.restoreRecordingAudio()
+            await model.flushSettingsWrites()
             NSApp.reply(toApplicationShouldTerminate: true)
         }
         return .terminateLater
@@ -51,109 +57,77 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationWillTerminate(_ notification: Notification) {
         model.shutdown()
     }
-}
 
-/// Menu bar icon, plus the live `MM:SS` of a recording meeting beside it.
-struct MenuBarLabel: View {
-    let model: AppModel
-
-    private var mark: Image {
-        Image(nsImage: Brand.menuImages[model.menuBarBrandState] ?? Brand.mark)
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        model.reopenDesktop()
+        return false
     }
 
-    var body: some View {
-        if let elapsed = model.menuBarElapsedText {
-            HStack(spacing: 4) {
-                mark
-                Text(elapsed).monospacedDigit()
-            }
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel("BellaVox, meeting recording \(elapsed)")
-            .accessibilityValue(model.meetingMicMuted ? "Microphone muted" : "")
-        } else {
-            mark
-                .accessibilityLabel("BellaVox")
-                .accessibilityValue(model.menuBarBrandState.accessibilityStatus)
+    func applicationDidBecomeActive(_ notification: Notification) {
+        if NSApp.activationPolicy() == .regular, NSApp.keyWindow == nil,
+           NSApp.orderedWindows.allSatisfy({ !$0.isVisible || $0 is NSPanel }) {
+            model.reopenDesktop()
         }
     }
-}
 
-struct MenuContent: View {
-    let model: AppModel
+    private func installMainMenu() {
+        let main = NSMenu()
+        let app = NSMenu(title: Brand.name)
+        let appRoot = NSMenuItem()
+        main.addItem(appRoot)
+        appRoot.submenu = app
+        app.addItem(withTitle: "About BellaVox", action: #selector(about), keyEquivalent: "").target = self
+        app.addItem(.separator())
+        app.addItem(withTitle: "Settings…", action: #selector(settings), keyEquivalent: ",").target = self
+        app.addItem(.separator())
+        app.addItem(withTitle: "Hide BellaVox", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+        app.addItem(withTitle: "Quit BellaVox", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
 
-    var body: some View {
-        Text(model.statusLine)
-        if let message = model.lastMeetingMessage {
-            Text(message)
+        let editRoot = NSMenuItem()
+        main.addItem(editRoot)
+        let edit = NSMenu(title: "Edit")
+        editRoot.submenu = edit
+        edit.addItem(withTitle: "Undo", action: Selector(("undo:")), keyEquivalent: "z")
+        let redo = edit.addItem(withTitle: "Redo", action: Selector(("redo:")), keyEquivalent: "z")
+        redo.keyEquivalentModifierMask = [.command, .shift]
+        edit.addItem(.separator())
+        edit.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        edit.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        edit.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        edit.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+
+        let windowRoot = NSMenuItem()
+        main.addItem(windowRoot)
+        let window = NSMenu(title: "Window")
+        windowRoot.submenu = window
+        window.addItem(withTitle: "Close Window", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        window.addItem(withTitle: "Find a setting or lab…", action: #selector(findSetting), keyEquivalent: "k").target = self
+        window.addItem(.separator())
+        for (index, pane) in DesktopPane.keyboardOrder.enumerated() {
+            let item = window.addItem(withTitle: pane.rawValue, action: #selector(selectPane(_:)), keyEquivalent: String(index + 1))
+            item.target = self
+            item.tag = index
         }
-        ForEach(model.meetingLevels, id: \.source) { level in
-            let name = level.source == .microphone ? "Mic" : "System"
-            if level.looksDigitallySilent {
-                if level.source == .systemAudio {
-                    Text("⚠︎ System: no audio for \(Int(level.silentSeconds)) s. If others are talking, check System Settings › Privacy & Security › Screen & System Audio Recording.")
-                } else {
-                    Text("⚠︎ Mic: no audio for \(Int(level.silentSeconds)) s. Check that the microphone is not muted.")
-                }
-            } else {
-                let bars = min(10, Int((level.peak * 10).rounded(.up)))
-                Text("\(name) level: \(bars > 0 ? String(repeating: "▮", count: bars) : "—")")
-            }
-        }
-        Divider()
-        Button(model.isDictating ? "Stop Dictation" : "Start Dictation") {
-            Task { await model.toggleDictation() }
-        }
-        .disabled(model.asrStatus != .ready)
-        // Esc without the hotkey: discards the recording or the dictation still processing.
-        Button("Cancel Dictation") {
-            Task { await model.cancelDictation() }
-        }
-        .disabled(!model.dictationState.isBusy)
-        // Paste needs Accessibility (enhanced mode). Copy mode copies, then you press ⌘V.
-        if model.enhancedModeActive {
-            Button("Paste Last") {
-                Task { await model.pasteLast() }
-            }
-            .disabled(!model.hasLastResult)
-        }
-        Button("Copy Last") {
-            Task { await model.copyLast() }
-        }
-        .disabled(!model.hasLastResult)
-        if model.enhancedModeActive {
-            Button("Paste from History…") { openPicker() }
-                .keyboardShortcut("v", modifiers: [.option, .shift])
-        } else {
-            Button("Copy from History…") { openPicker() }
-        }
-        Button("Dictation History…") { model.openHistory() }
-        Divider()
-        Button(model.startingMeeting ? "Starting Meeting…" : model.isMeetingStopping ? "Stopping Meeting…" : model.isMeetingRecording ? "Stop Meeting (\(ElapsedFormat.string(model.meetingElapsed)))" : "Start Meeting") {
-            Task { await model.toggleMeeting() }
-        }
-        .disabled(model.startingMeeting || model.isMeetingStopping)
-        Button("Meetings…") { model.openMeetings() }
-        Divider()
-        Toggle("Demo Mode", isOn: Binding(
-            get: { model.demoMode },
-            set: { model.setDemoMode($0) }
-        ))
-        Button("About BellaVox") { Brand.showAbout() }
-        Button("Settings…") { model.openSettings() }
-        Button("Run Setup Assistant…") {
-            // Order the setup window after the status menu finishes handling the click.
-            DispatchQueue.main.async { model.openOnboarding() }
-        }
-        Divider()
-        Button("Quit BellaVox") { NSApp.terminate(nil) }
-            .keyboardShortcut("q")
+        NSApp.windowsMenu = window
+        NSApp.mainMenu = main
     }
 
-    private func openPicker() {
-        // Let the menu close first so the picker opens over the user's app.
-        Task {
-            try? await Task.sleep(for: .milliseconds(150))
-            model.openPasteLastPicker()
-        }
+    @objc private func about() { Brand.showAbout() }
+    @objc private func settings() { model.openSettings() }
+
+    private var hasModalLayer: Bool {
+        model.windows.navigation.sheet != nil || NSApp.keyWindow === model.windows.window(id: AppModel.onboardingWindowID)
+            && NSApp.keyWindow != nil
+    }
+
+    @objc private func findSetting() {
+        guard !hasModalLayer else { return }
+        model.openDesktop()
+        model.windows.navigation.searchOpen.toggle()
+    }
+
+    @objc private func selectPane(_ sender: NSMenuItem) {
+        guard !hasModalLayer else { return }
+        model.openDesktop(DesktopPane.keyboardOrder[sender.tag])
     }
 }

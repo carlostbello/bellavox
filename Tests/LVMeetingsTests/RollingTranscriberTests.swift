@@ -178,7 +178,7 @@ enum RollingFixtures {
         let final = try #require(await store.rolling[header.id])
         #expect(final.segments.map(\.text) == Self.expectedTexts)
         #expect(Set(final.segments.map(\.id)).count == final.segments.count)
-        #expect(final.segments.allSatisfy { $0.attribution == .unknown(.microphone) && $0.source == .microphone })
+        #expect(final.segments.allSatisfy { $0.attribution == DiarizationAlignment.microphone && $0.source == .microphone })
         #expect(final.coveredSeconds >= 15.8)
         #expect(final.asrModel == MeetingFixtures.asrModel)
         #expect(!final.isIncomplete)
@@ -199,27 +199,27 @@ enum RollingFixtures {
             #expect(save.segments.allSatisfy { Self.expectedTexts.contains($0.text) })
         }
 
-        // Bounded reads: never the whole track, never more than the catch-up window.
+        // Samples reach the chunker exactly once in bounded 20 ms-aligned reads.
         #expect(await store.fullReads == 0)
         for range in await store.rangedReads {
-            #expect(range.count <= Int(14.4 * RollingFixtures.sampleRate))
-            #expect(range.lowerBound % 1_280 == 0)
+            #expect(range.count <= MeetingChunker.readBlock)
+            #expect(range.lowerBound % MeetingChunker.frame == 0)
         }
         let calls = await scheduler.calls
-        #expect(calls.allSatisfy { $0.priority == .meeting && $0.options.allowLongForm == false })
-        #expect(calls.allSatisfy { $0.duration <= 14.4 + 1e-6 })
+        #expect(calls.allSatisfy { $0.priority == .meeting && $0.options.allowLongForm })
+        #expect(calls.allSatisfy { $0.duration <= 16 + 1e-6 })
         #expect(await scheduler.maxInFlight == 1)
     }
 
-    @Test func silentWindowsSkipASRButAdvanceCoverage() async throws {
+    @Test func silentChunksSkipASRButAdvanceCoverage() async throws {
         let (store, scheduler, rolling, header) = await setUp()
-        await store.append(Signals.silence(seconds: 10), to: header.id, source: .microphone)
+        await store.append(Signals.silence(seconds: 14), to: header.id, source: .microphone)
         await rolling.processOnce()
         #expect(await scheduler.calls.isEmpty)
         let snapshot = try #require(await store.rolling[header.id])
         #expect(snapshot.segments.isEmpty)
-        #expect(snapshot.coveredSeconds == 10)
-        #expect(snapshot.coveredSecondsBySource[.microphone] == 10)
+        #expect(snapshot.coveredSeconds == 14)
+        #expect(snapshot.coveredSecondsBySource[.microphone] == 14)
     }
 
     @Test func backlogBeyondLimitIsShedAndMarkedIncomplete() async throws {
@@ -227,10 +227,10 @@ enum RollingFixtures {
         await store.append(RollingFixtures.noise(seconds: 130), to: header.id, source: .microphone)
         await rolling.processOnce()
         let first = try #require(await scheduler.calls.first)
-        // Jumped to available - 14.4 s (115.6 s), window starts 1.6 s earlier.
-        #expect(abs(first.offset - 114.0) < 0.01)
+        // A fresh chunker starts at the catch-up point, with no overlap over the dropped audio.
+        #expect(abs(first.offset - 115.6) < 0.01)
         let reads = await store.rangedReads
-        #expect(reads.allSatisfy { $0.lowerBound >= Int(114 * RollingFixtures.sampleRate) })
+        #expect(reads.allSatisfy { $0.lowerBound >= Int(115.6 * RollingFixtures.sampleRate) })
         let snapshot = try #require(await store.rolling[header.id])
         #expect(snapshot.isIncomplete)
         #expect(snapshot.coveredSeconds >= 115.6)
@@ -238,8 +238,8 @@ enum RollingFixtures {
 
     @Test func atMostOneASRUnitInFlightAtMeetingPriority() async throws {
         let (store, scheduler, rolling, header) = await setUp(sources: [.microphone, .systemAudio], configuration: RollingTranscriber.Configuration(publishThrottleSeconds: 0, echoSuppression: .disabled))
-        await store.append(RollingFixtures.track(seconds: 8), to: header.id, source: .microphone)
-        await store.append(RollingFixtures.track(seconds: 8), to: header.id, source: .systemAudio)
+        await store.append(RollingFixtures.track(seconds: 9), to: header.id, source: .microphone)
+        await store.append(RollingFixtures.track(seconds: 9), to: header.id, source: .systemAudio)
         await scheduler.setBlocking(true)
         let pass = Task { await rolling.processOnce() }
         try await waitUntil { await scheduler.inFlight == 1 }
@@ -253,26 +253,28 @@ enum RollingFixtures {
         await pass.value
         let calls = await scheduler.calls
         #expect(calls.count == 2)
-        #expect(calls.allSatisfy { $0.priority == .meeting && !$0.options.allowLongForm })
+        #expect(calls.allSatisfy { $0.priority == .meeting && $0.options.allowLongForm })
         #expect(await scheduler.maxInFlight == 1)
     }
 
-    @Test func stopCancelsInFlightUnitImmediately() async throws {
-        let (store, scheduler, rolling, header) = await setUp()
-        await store.append(RollingFixtures.track(seconds: 8), to: header.id, source: .microphone)
+    @Test func stopWaitsForInFlightUnitAndDrainsAnUnclosedTail() async throws {
+        let words = [MeetingFixtures.word("opening.", 5, 6.2), MeetingFixtures.word("last", 6.9, 7.1),
+                     MeetingFixtures.word("word", 7.327, 7.345)]
+        let (store, scheduler, rolling, header) = await setUp(script: words)
+        await store.append(RollingFixtures.track(seconds: 7.35, words: words), to: header.id, source: .microphone)
         await scheduler.setBlocking(true)
         let pass = Task { await rolling.processOnce() }
         try await waitUntil { await scheduler.inFlight == 1 }
-        let started = ContinuousClock.now
-        let snapshot = await rolling.stop()
-        #expect(ContinuousClock.now - started < .seconds(1))
-        #expect(snapshot == nil)
-        let job = try #require(await scheduler.calls.first?.job)
-        #expect(await scheduler.cancelled == [job])
+        async let finished = rolling.stop()
+        await scheduler.setBlocking(false)
+        await scheduler.releaseBlocked()
         await pass.value
-        // The cancelled pass publishes nothing after stop.
-        #expect(await store.rollingSaves.isEmpty)
-        #expect(await rolling.latestTranscript == nil)
+        let snapshot = try #require(await finished)
+        #expect(await scheduler.cancelled.isEmpty)
+        #expect(snapshot.segments.map(\.text) == ["opening.", "last word"])
+        #expect(snapshot.coveredSeconds == 7.35)
+        #expect(snapshot.completeBySource == [.microphone: true])
+        #expect(snapshot == (await store.rolling[header.id]))
     }
 
     @Test func pollingLoopPublishesAndStopsCleanly() async throws {
@@ -292,8 +294,8 @@ enum RollingFixtures {
 
     @Test func micBleedIsSuppressedAndLocalSpeechKept() async throws {
         let (store, _, rolling, header) = await setUp(sources: [.microphone, .systemAudio], script: MeetingFixtures.words)
-        await store.append(BleedMeeting.microphone, to: header.id, source: .microphone)
-        await store.append(BleedMeeting.system, to: header.id, source: .systemAudio)
+        await store.append((BleedMeeting.microphone + Signals.silence(seconds: 8)), to: header.id, source: .microphone)
+        await store.append((BleedMeeting.system + Signals.silence(seconds: 8)), to: header.id, source: .systemAudio)
         await rolling.processOnce()
         let snapshot = try #require(await store.rolling[header.id])
         // Same decision as the finalizer: the mic copy of "Hello there." is speaker bleed.
@@ -301,35 +303,37 @@ enum RollingFixtures {
         #expect(snapshot.lastRewriteRevision == 0)
     }
 
-    @Test func delayedSystemCoverageRetractsTimedOutBleedAsRewrite() async throws {
+    @Test func stalledSystemCaptureReleasesMicWithoutRetractingWhenItResumes() async throws {
         let (store, _, rolling, header) = await setUp(sources: [.microphone, .systemAudio], script: MeetingFixtures.words)
-        await store.append(BleedMeeting.microphone, to: header.id, source: .microphone)
+        await store.append((BleedMeeting.microphone + Signals.silence(seconds: 8)), to: header.id, source: .microphone)
         await rolling.processOnce()
-        // No system audio yet: "Hello there." waited 5.1 s of mic audio and was published;
-        // "How are you?" (2 s old) is still held for its echo reference.
         let first = try #require(await store.rolling[header.id])
-        #expect(first.segments.map(\.id) == ["microphone-0"])
-        #expect(first.lastRewriteRevision == 0)
-        #expect(first.lastRewriteFromSeconds == nil)
-        #expect(first.coveredSecondsBySource[.microphone] == 3.0)
+        #expect(first.segments.map(\.id) == ["microphone-0", "microphone-3000"])
+        #expect(first.rewriteHistory == [])
 
-        await store.append(BleedMeeting.system, to: header.id, source: .systemAudio)
+        await store.append((BleedMeeting.system + Signals.silence(seconds: 8)), to: header.id, source: .systemAudio)
         await rolling.processOnce()
         let second = try #require(await store.rolling[header.id])
-        #expect(second.segments.map(\.id) == ["systemAudio-0", "microphone-3000", "systemAudio-3000"])
-        #expect(second.revision > first.revision)
-        #expect(second.lastRewriteRevision == second.revision)
-        #expect(second.lastRewriteFromSeconds == 0)
-        // Every published rewrite is kept for readers holding older revisions.
-        #expect(first.rewriteHistory == [])
+        #expect(second.segments.map(\.id) == ["microphone-0", "systemAudio-0", "microphone-3000", "systemAudio-3000"])
+        #expect(second.segments.filter { $0.source == .microphone } == first.segments)
         #expect(second.rewriteHistory == [RollingRewrite(revision: second.revision, fromSeconds: 0)])
-        #expect(second.rewriteHistoryBaseRevision == 0)
+    }
+
+    @Test func microphoneWaitsForAnAdvancingSystemTrack() async throws {
+        let (store, _, rolling, header) = await setUp(sources: [.microphone, .systemAudio], script: MeetingFixtures.words)
+        await store.append(BleedMeeting.system + Signals.silence(seconds: 4), to: header.id, source: .systemAudio)
+        await store.append(BleedMeeting.microphone + Signals.silence(seconds: 8), to: header.id, source: .microphone)
+        await rolling.processOnce()
+        #expect(await store.rolling[header.id]?.segments.isEmpty == true)
+        await store.append(Signals.silence(seconds: 4), to: header.id, source: .systemAudio)
+        await rolling.processOnce()
+        #expect(await store.rolling[header.id]?.segments.contains { $0.id == "microphone-0" } == false)
     }
 
     @Test func disabledEchoSuppressionPublishesMicImmediately() async throws {
         let configuration = RollingTranscriber.Configuration(publishThrottleSeconds: 0, echoSuppression: .disabled)
         let (store, _, rolling, header) = await setUp(sources: [.microphone, .systemAudio], script: MeetingFixtures.words, configuration: configuration)
-        await store.append(BleedMeeting.microphone, to: header.id, source: .microphone)
+        await store.append((BleedMeeting.microphone + Signals.silence(seconds: 8)), to: header.id, source: .microphone)
         await rolling.processOnce()
         let snapshot = try #require(await store.rolling[header.id])
         #expect(snapshot.segments.map(\.id) == ["microphone-0", "microphone-3000"])
@@ -339,7 +343,7 @@ enum RollingFixtures {
 
     @Test func modelUnavailableSetsContentFreeErrorBacksOffAndRecovers() async throws {
         let (store, scheduler, rolling, header) = await setUp()
-        await store.append(RollingFixtures.track(seconds: 8), to: header.id, source: .microphone)
+        await store.append(RollingFixtures.track(seconds: 9), to: header.id, source: .microphone)
         await scheduler.setPersistentFailure(ModelError.notProvisioned(component: "parakeet"))
         await rolling.processOnce()
         let paused = try #require(await store.rolling[header.id])
@@ -358,7 +362,7 @@ enum RollingFixtures {
 
     @Test func queueFullReportsCatchingUp() async throws {
         let (store, scheduler, rolling, header) = await setUp()
-        await store.append(RollingFixtures.track(seconds: 8), to: header.id, source: .microphone)
+        await store.append(RollingFixtures.track(seconds: 9), to: header.id, source: .microphone)
         await scheduler.enqueueFailure(InferenceError.queueFull)
         await rolling.processOnce()
         #expect(await store.rolling[header.id]?.errorMessage == RollingTranscriber.Message.catchingUp)
@@ -366,18 +370,20 @@ enum RollingFixtures {
 
     @Test func undecodableWindowIsSkippedAndMarkedIncomplete() async throws {
         let (store, scheduler, rolling, header) = await setUp()
-        await store.append(RollingFixtures.track(seconds: 8), to: header.id, source: .microphone)
+        await store.append(RollingFixtures.track(seconds: 9), to: header.id, source: .microphone)
         await scheduler.enqueueFailure(InferenceError.invalidModelOutput("shape"))
         await rolling.processOnce()
         let snapshot = try #require(await store.rolling[header.id])
         #expect(snapshot.isIncomplete)
         #expect(snapshot.errorMessage == nil)
-        #expect(snapshot.coveredSeconds == 8)
+        #expect(snapshot.coveredSeconds >= 6)
+        let drained = await rolling.stop()
+        #expect(drained?.completeBySource == [.microphone: false])
     }
 
     @Test func storeFailuresNeverThrowAndRetryLater() async throws {
         let (store, scheduler, rolling, header) = await setUp()
-        await store.append(RollingFixtures.track(seconds: 8), to: header.id, source: .microphone)
+        await store.append(RollingFixtures.track(seconds: 9), to: header.id, source: .microphone)
         await store.setFrameCountError(StorageError.ioFailure("disk"))
         await rolling.processOnce()
         #expect(await scheduler.calls.isEmpty)
@@ -462,7 +468,8 @@ enum RollingFixtures {
 
         #expect(await counter.calls == 1)
         let lines = await counter.lastLines
-        #expect(lines.first?.text == "Good morning everyone.")
+        #expect(lines.first?.text.hasPrefix("Good morning everyone.") == true)
+        #expect(lines.first?.speakerLabel == "You")
         #expect(lines.map(\.text).joined().count >= 40)
         let updates = log.all
         #expect(updates.allSatisfy { $0.meetingID == header.id })

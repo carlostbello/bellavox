@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "assetSetId": "parakeet-tdt-v2-sortformer-high-v2-pilot-1",
-  "approvalStatus": "candidate",
+  "approvalStatus": "approved",
   "platform": {
     "architecture": "arm64",
     "minimumMacOS": "26.0"

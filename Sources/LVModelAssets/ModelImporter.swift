@@ -1,7 +1,8 @@
+import Darwin
 import Foundation
 import LVCore
 
-/// Explicit, user-initiated local import of one model component. There is no downloader.
+/// Explicit, user-initiated local import of one model component.
 ///
 /// Procedure:
 /// 1. Resolve the source: either the component directory itself, or a folder that contains
@@ -11,10 +12,7 @@ import LVCore
 /// 3. Copy only the manifest-listed files into `<root>/.staging-<uuid>/<directory>/` (same
 ///    volume as the destination so the final step is a rename).
 /// 4. Fully verify the staged copy (tree, sizes, SHA-256).
-/// 5. Publish: move any existing `<root>/<directory>` aside to `<root>/.previous-<uuid>`, rename
-///    the staged directory into place, then delete the previous copy. If the rename fails the
-///    previous copy is moved back, so a valid installed copy is never lost before success.
-///
+/// 5. Publish with a same-volume rename or atomic exchange with the previous copy.
 /// Not handled here: keeping the previous copy alive while a running job still references it.
 /// Callers should import only while no inference job is using the component.
 public enum ModelImporter {
@@ -40,13 +38,8 @@ public enum ModelImporter {
         try ComponentVerifier.scanTree(sourceDirectory, component: component)
         try ComponentVerifier.checkSizes(sourceDirectory, component: component)
 
-        do {
-            try createPrivateDirectory(root)
-        } catch let error as ModelError {
-            throw error
-        } catch {
-            throw ModelError.unavailable(component: id, reason: "cannot create import root")
-        }
+        let lock = try ModelDirectoryLock(root: root)
+        defer { lock.release() }
         let staging = root.appendingPathComponent(".staging-\(UUID().uuidString)", isDirectory: true)
         let stagedComponent = staging.appendingPathComponent(component.directory, isDirectory: true)
         defer { try? fm.removeItem(at: staging) }
@@ -70,24 +63,18 @@ public enum ModelImporter {
         try ComponentVerifier.verify(stagedComponent, component: component)
 
         let destination = root.appendingPathComponent(component.directory, isDirectory: true)
-        let previous = root.appendingPathComponent(".previous-\(UUID().uuidString)", isDirectory: true)
-        var movedPrevious = false
-        if ComponentVerifier.entryType(atPath: destination.path) != .missing {
-            do {
-                try fm.moveItem(at: destination, to: previous)
-                movedPrevious = true
-            } catch {
-                throw ModelError.unavailable(component: id, reason: "cannot move previous copy aside")
-            }
-        }
-        do {
-            try fm.moveItem(at: stagedComponent, to: destination)
-        } catch {
-            if movedPrevious { try? fm.moveItem(at: previous, to: destination) }
-            throw ModelError.unavailable(component: id, reason: "cannot publish imported copy")
-        }
-        if movedPrevious { try? fm.removeItem(at: previous) }
+        try publish(stagedComponent, to: destination)
         return VerifiedComponent(assetSetId: assetSetId, component: component, directory: destination)
+    }
+
+    /// On replacement, one filesystem operation publishes the new directory and moves the
+    /// previous entry to the staging path. A failed exchange leaves the destination intact.
+    static func publish(_ staged: URL, to destination: URL) throws {
+        let exists = ComponentVerifier.entryType(atPath: destination.path) != .missing
+        let flags = exists ? UInt32(RENAME_SWAP) : UInt32(RENAME_EXCL)
+        guard renamex_np(staged.path, destination.path, flags) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
     }
 
     /// `source/<directory>` if it exists as a directory, else `source` itself.
@@ -108,4 +95,33 @@ public enum ModelImporter {
             throw ModelError.unsafePath(component: "import", path: url.lastPathComponent)
         }
     }
+}
+
+/// Shared by downloads, local imports and deletion. Keep the inode in place so every
+/// cooperating process opens the same lock even after a crash or cancellation.
+struct ModelDirectoryLock {
+    private let descriptor: Int32
+
+    init(root: URL) throws {
+        try ModelImporter.createPrivateDirectory(root)
+        let path = root.appendingPathComponent(".download.lock").path
+        let fd = open(path, O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK | O_RDWR, 0o600)
+        guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        var metadata = stat()
+        guard fstat(fd, &metadata) == 0, metadata.st_mode & S_IFMT == S_IFREG else {
+            close(fd)
+            throw ModelError.unsafePath(component: "model storage", path: ".download.lock")
+        }
+        guard flock(fd, LOCK_EX | LOCK_NB) == 0 else {
+            let code = POSIXErrorCode(rawValue: errno) ?? .EIO
+            close(fd)
+            if code == .EWOULDBLOCK {
+                throw ModelError.unavailable(component: "model storage", reason: "Another model download or import is in progress. Try again when it finishes.")
+            }
+            throw POSIXError(code)
+        }
+        descriptor = fd
+    }
+
+    func release() { close(descriptor) }
 }

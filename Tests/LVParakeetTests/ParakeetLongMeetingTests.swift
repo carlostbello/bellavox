@@ -1,12 +1,13 @@
 import Foundation
 import LVCore
+import LVMeetings
 import LVParakeet
+import LVStorage
 import LVTestSupport
 import Testing
 
-/// Real Core ML Parakeet on fully synthetic audio shaped like a long meeting finalize: every
-/// `ASRUnitPlanner` unit is ≤ 30 s and decoded with `allowLongForm: true`. Skips unless
-/// `LV_MODELS_DIR` is set. No real recordings are used.
+/// Real Core ML Parakeet on synthetic decoder stress inputs and a long offline meeting.
+/// Skips unless `LV_MODELS_DIR` is set.
 @Suite("Parakeet long-meeting units (synthetic)", .serialized)
 struct ParakeetLongMeetingTests {
     static let sampleRate = 16_000
@@ -15,14 +16,11 @@ struct ParakeetLongMeetingTests {
         try engine.transcribe(AudioSpan(samples: samples, start: HostTime(nanos: 0)), options: ASROptions(allowLongForm: true), isCancelled: { false })
     }
 
-    /// Unit lengths at every window-plan edge: below / at / above one 80 ms frame (the shortest
-    /// trailing unit the planner can emit is ~801 samples), the single-window limit (14.4 s),
-    /// the model input (15 s), ownership multiples plus one sample, and the 30 s unit maximum.
+    /// Short clips and lengths around the 15 s model window, overlaps and the old 30 s planner.
     static let edgeLengths: [Int] = [
         801, 1_279, 1_280, 1_281, 1_600, 2_559, 2_560, 2_561, 4_000, 8_000, 16_000,
         25_600, 25_601, 230_399, 230_400, 230_401, 231_680, 239_999, 240_000, 240_001,
-        179_200 + 25_600 + 1, 358_400, 358_401, 358_400 + 1_280, 383_999, 384_000, 409_600, 409_601,
-        479_999, 480_000,
+        358_400, 358_401, 383_999, 384_000, 409_600, 409_601, 469_760, 469_761, 479_999, 480_000,
     ]
 
     @Test(.enabled(if: IntegrationEnvironment.hasModels))
@@ -77,63 +75,61 @@ struct ParakeetLongMeetingTests {
         #expect(failures.isEmpty, "\(failures)")
     }
 
-    /// One whole synthetic 28 min 42 s track, cut into ≤ 30 s units by the same rule as
-    /// `ASRUnitPlanner.units` (quietest 100 ms frame in the last 5 s), every unit decoded.
-    ///
-    /// On this host the real export hits `decodeLimitExceeded` on one unit (a zero-duration
-    /// symbol loop on one encoder frame near the end of its last window), which used to fail a
-    /// whole meeting finalize. The test applies `MeetingFinalizer`'s recovery rule (split at the
-    /// quietest frame in the middle half, recurse, skip pieces ≤ 4 s) and requires that only
-    /// that typed error ever occurs and that recovery leaves at most a few seconds untranscribed.
-    /// Opt-in (`LV_LONG_TESTS=1`): about 30 s of model time.
-    @Test(.enabled(if: IntegrationEnvironment.hasModels && ProcessInfo.processInfo.environment["LV_LONG_TESTS"] != nil))
-    func everyUnitOfA28Minute42SecondSyntheticTrackDecodesOrRecoversBySplitting() throws {
-        let engine = try IntegrationEnvironment.loadedEngine()
+    /// Exercises the production offline path, including CAF reads, meeting seams and
+    /// decoder-limit recovery. Opt-in with LV_LONG_TESTS=1.
+    @Test(.enabled(if: IntegrationEnvironment.hasModels && ProcessInfo.processInfo.environment["LV_LONG_TESTS"] == "1"))
+    func everyUnitOfA28Minute42SecondSyntheticTrackDecodesOrRecoversBySplitting() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = FileMeetingStore(paths: AppPaths(root: root))
+        let origin = HostTime(nanos: 0)
+        let header = MeetingHeader(title: "Synthetic long meeting", origin: origin, sources: [.microphone], endedAt: Date())
+        try await store.create(header)
+        let writer = try await store.trackWriter(header.id, source: .microphone, origin: origin)
         let track = SyntheticSpeech.conversation([.low, .high], seconds: 28 * 60 + 42, seed: 11).mix
-        let sr = Self.sampleRate
-        let frame = sr / 10
+        try await writer.append(PCMChunk(samples: track, start: origin))
+        _ = try await writer.close()
 
-        func quietest(_ from: Int, _ to: Int) -> Int {
-            var best = to, bestEnergy = Float.greatestFiniteMagnitude
-            var index = from
-            while index + frame <= to {
-                var energy: Float = 0
-                for i in index..<(index + frame) { energy += track[i] * track[i] }
-                if energy < bestEnergy { bestEnergy = energy; best = index + frame / 2 }
-                index += frame / 2
-            }
-            return best
-        }
-
-        var unexpected: [String] = []
-        var budgetFailures: [Int] = []
-        var skippedSamples = 0
-        func decode(_ range: Range<Int>) {
-            do {
-                _ = try Self.transcribe(engine, Array(track[range]))
-            } catch InferenceError.decodeLimitExceeded {
-                budgetFailures.append(range.lowerBound / sr)
-                let n = range.count
-                guard n > 4 * sr else { skippedSamples += n; return }
-                let cut = quietest(range.lowerBound + n / 4 - frame / 2, range.lowerBound + n * 3 / 4 + frame / 2)
-                decode(range.lowerBound..<cut)
-                decode(cut..<range.upperBound)
-            } catch {
-                unexpected.append("\(range.lowerBound / sr)s: \(error)")
-            }
-        }
-
-        var start = 0
-        var units = 0
-        let maxLen = 30 * sr, search = 5 * sr
-        while start < track.count {
-            let end = start + maxLen >= track.count ? track.count : max(quietest(start + maxLen - search, start + maxLen), start + 1)
-            decode(start..<end)
-            units += 1
-            start = end
-        }
-        print("parakeet 28m42s: \(units) units, decoder-limit failures at \(budgetFailures) s, skipped \(Double(skippedSamples) / Double(sr)) s")
-        #expect(unexpected.isEmpty, "\(unexpected)")
-        #expect(skippedSamples <= 8 * sr)
+        let scheduler = LongMeetingScheduler()
+        let clock = ContinuousClock()
+        let start = clock.now
+        let transcript = try await MeetingFinalizer(scheduler: scheduler, store: store).finalize(header.id)
+        let spans = await scheduler.spans
+        print("parakeet 28m42s offline: \(spans.count) calls, decoder limits at \(await scheduler.budgetFailures)s, \(clock.now - start)")
+        #expect(spans.count >= 120)
+        #expect(spans.allSatisfy { $0.count <= 16 * Self.sampleRate })
+        #expect(spans.first?.lowerBound == 0)
+        #expect(spans.map(\.upperBound).max() == track.count)
+        #expect(await store.currentRunID(header.id) == transcript.runID)
     }
+}
+
+private actor LongMeetingScheduler: InferenceScheduling {
+    private var engine: ParakeetEngine?
+    private(set) var spans: [Range<Int>] = []
+    private(set) var budgetFailures: [Int] = []
+
+    func transcribe(_ audio: AudioSpan, job: JobID, priority: InferencePriority, options: ASROptions) async throws -> ASRResult {
+        let engine = try self.engine ?? IntegrationEnvironment.loadedEngine()
+        self.engine = engine
+        let start = Int((audio.start.seconds(since: HostTime(nanos: 0)) * CanonicalAudio.sampleRate).rounded())
+        spans.append(start..<(start + audio.samples.count))
+        do {
+            return try engine.transcribe(audio, options: options, isCancelled: { Task.isCancelled })
+        } catch let error as InferenceError {
+            if case .decodeLimitExceeded = error { budgetFailures.append(start / CanonicalAudio.sampleRateInt) }
+            throw error
+        }
+    }
+
+    func diarize(_ audio: AudioSpan, job: JobID, options: DiarizationOptions,
+                 progress: @escaping @Sendable (Double) -> Void) async throws -> DiarizationResult {
+        Issue.record("The microphone track does not use diarization")
+        return DiarizationResult(turns: [], frameProbabilities: [], framePeriod: 0.08, speakerCount: 0, saturated: false)
+    }
+
+    func cancel(_ job: JobID) async {}
+    func prewarm(_ kinds: Set<ModelKind>) async {}
+    nonisolated func statusUpdates() -> AsyncStream<SchedulerStatus> { AsyncStream { $0.finish() } }
+    func shutdown() async { engine?.unload(); engine = nil }
 }

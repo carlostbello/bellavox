@@ -40,15 +40,20 @@ final class AppServices {
     let assetStore: ModelAssetStore?
     var assets: (any ModelAssetProviding)? { assetStore }
     let settingsStore: any SettingsStoring
+    private let dictationSettings: OSAllocatedUnfairLock<AppSettings>
+    let retention: RetentionManager
     let historyStore: any HistoryStoring
     let meetingStore: any MeetingStoring
-    let scheduler: any InferenceScheduling
-    let recorder: any DictationRecording
-    let meetingCapture: any MeetingCapturing
+    let scheduler: InferenceScheduler
+    let recorder: MicrophoneRecorder
+    let meetingCapture: MeetingCaptureEngine
+    let soundPlayer: DictationSoundPlayer
+    private var settingsGeneration = 0
     let hotkeys: any HotkeyMonitoring
     let copyHotkeys: any CopyShortcutMonitoring
     let delivery: any TextDelivering
     let pasteboardDelivery: PasteboardDelivery
+    let correctionWatch: AXCorrectionWatch
     let probe: any DeliveryTargetProbing
     let permissions: any PermissionChecking
     let rules: any TextRuleApplying
@@ -82,13 +87,16 @@ final class AppServices {
         }
         #endif
         let settingsStore = JSONSettingsStore(paths: paths)
+        let dictationSettings = OSAllocatedUnfairLock(initialState: AppSettings())
+        self.dictationSettings = dictationSettings
         let historyStore = JSONHistoryStore(paths: paths)
         let meetingStore = FileMeetingStore(paths: paths)
         self.settingsStore = settingsStore
+        self.retention = RetentionManager(paths: paths, history: historyStore, meetings: meetingStore)
         self.historyStore = historyStore
         self.meetingStore = meetingStore
 
-        // Model assets: the signed bundle carries the manifest; weights are provisioned outside.
+        // Model assets: the signed bundle carries the manifest; the local store manages separately installed weights.
         var manifest: ModelManifest?
         var assets: ModelAssetStore?
         if let manifestURL = ModelAssetStore.bundledManifestURL() {
@@ -108,12 +116,16 @@ final class AppServices {
         self.assetStore = assets
 
         let scheduler = InferenceScheduler(factory: CoreMLEngineFactory(assets: assets))
-        let recorder = MicrophoneRecorder(config: CaptureConfig())
+        let soundPlayer = DictationSoundPlayer()
+        self.soundPlayer = soundPlayer
+        let recorder = MicrophoneRecorder(config: CaptureConfig(), feedback: soundPlayer)
         let meetingCapture = MeetingCaptureEngine()
         let hotkeys = EventTapHotkeyMonitor()
         let copyHotkeys = CarbonCopyShortcutMonitor()
         // Starts with defaults; `applySettings` pushes the stored settings once loaded.
-        let delivery = PasteboardDelivery(settings: AppSettings())
+        let correctionWatch = AXCorrectionWatch()
+        self.correctionWatch = correctionWatch
+        let delivery = PasteboardDelivery(settings: AppSettings(), correctionWatch: correctionWatch)
         let probe = FrontmostTargetProbe()
         let rules = DictationPipeline()
         let cleaner = FoundationModelsCleaner(isEnabled: {
@@ -144,20 +156,27 @@ final class AppServices {
             delivery: delivery,
             history: historyStore,
             targetProbe: { probe.currentTarget() },
-            settings: { await settingsStore.loadSettings() },
+            settings: { dictationSettings.withLock { $0 } },
             dictionary: { await settingsStore.loadDictionary() },
             clock: SystemHostClock(),
             modelAvailable: { assetsForStatus?.quickStatus(.asr) == .ready },
             onSessionEnded: { hotkeys.sessionEnded() },
             onPipelineEnded: { hotkeys.finalizingEnded() },
+            configuration: .init(recorderIdleDelay: nil),
             clipboardText: { await SystemPasteboard.currentPlainText() },
+            readScreenVocabulary: { target, known in
+                guard let window = AXDictationText.window(pid: target.pid) else { return [] }
+                let documents = window.documentAttributes.compactMap(ScreenVocabulary.documentBasename)
+                return ScreenVocabulary.extract(documents: documents, text: window.text, known: known)
+            },
             // Auto-paste only in the opt-in enhanced mode *and* while Accessibility is trusted
             // (re-checked per dictation, so a revoked grant falls back to copying). The setting
             // is checked first, so copy mode never even queries Accessibility here.
             autoPasteAllowed: { [permissions] in
-                guard await settingsStore.loadSettings().accessibilityEnhancedMode else { return false }
+                guard dictationSettings.withLock({ $0.accessibilityEnhancedMode }) else { return false }
                 return permissions.accessibility() == .granted
-            }
+            },
+            feedback: soundPlayer
         )
         self.meetingSession = MeetingSession(store: meetingStore, capture: meetingCapture)
         // Never treat this app's own capture as a call, whatever its bundle identifier.
@@ -189,19 +208,25 @@ final class AppServices {
         manifest?.approvalStatus == ModelAssetStore.candidateStatus
     }
 
-    /// Loads the ASR engines ahead of the first dictation so it does not pay the cold Core ML
-    /// loads. Failures surface on the next real request.
-    func prewarmASR() async {
-        await scheduler.prewarm([.asr])
+    func updateDictationSettings(_ settings: AppSettings) {
+        dictationSettings.withLock { $0 = settings }
     }
 
     /// Pushes settings to services that hold a settings snapshot.
     func applySettings(_ settings: AppSettings) async {
-        await pasteboardDelivery.update(settings: settings)
+        settingsGeneration &+= 1
+        let generation = settingsGeneration
+        soundPlayer.configure(enabled: settings.soundEffects, set: settings.soundTheme.playing)
         hotkeys.update(settings.hotkey)
+        await pasteboardDelivery.update(settings: settings)
+        guard generation == settingsGeneration else { return }
+        let selection = MicrophoneSelection(settings)
+        await meetingCapture.configureMicrophone(selection)
+        guard generation == settingsGeneration else { return }
+        await recorder.configure(selection: selection, releaseWhileIdle: settings.releaseMicrophoneWhileIdle)
     }
 
-    /// Explicit, user-initiated import of a local model folder (no downloads). Copies to staging,
+    /// Explicit, user-initiated import of a local model folder. Copies to staging,
     /// verifies sizes and SHA-256, then publishes atomically (LVModelAssets). Runs off the main
     /// actor because hashing ~700 MB takes a while.
     nonisolated static func importModel(from folder: URL, kind: ModelKind, store: ModelAssetStore) async throws {

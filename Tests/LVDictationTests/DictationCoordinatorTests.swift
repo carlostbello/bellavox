@@ -1,6 +1,7 @@
 import Foundation
 import LVCore
 import LVTestSupport
+import Synchronization
 import Testing
 @testable import LVDictation
 
@@ -30,8 +31,20 @@ final class SessionEndCounter: @unchecked Sendable {
     var count: Int { lock.lock(); defer { lock.unlock() }; return value }
 }
 
+private final class CueLog: DictationFeedback {
+    private let log = Mutex<[DictationCue]>([])
+    var cues: [DictationCue] { log.withLock { $0 } }
+
+    func play(_ cue: DictationCue, job: JobID?) { log.withLock { $0.append(cue) } }
+
+    func playCaptureCue(_ cue: DictationCue, job: JobID, provisional: Bool,
+                        willPlay: @escaping @Sendable (Range<HostTime>) -> Void) {}
+
+    func retractStart(for job: JobID) {}
+}
+
 struct Harness {
-    let recorder = FakeDictationRecorder()
+    let recorder: FakeDictationRecorder
     let sessionEnds = SessionEndCounter()
     let clipboardReads = SessionEndCounter()
     let scheduler: FakeScheduler
@@ -48,6 +61,7 @@ struct Harness {
         delayMilliseconds: UInt64 = 0,
         deliveryOutcome: DeliveryOutcome = .pasted,
         cleanupEnabled: Bool = false,
+        historyRetentionDays: Int = AppSettings().historyRetentionDays,
         cleanupOutcome: CleanupOutcome = .unchanged(.disabled),
         target: DeliveryTarget? = Harness.target,
         modelAvailable: Bool = true,
@@ -56,8 +70,11 @@ struct Harness {
         rules: any TextRuleApplying = UppercaseRules(),
         clipboard: String? = nil,
         autoPaste: @escaping @Sendable () async -> Bool = { true },
-        copySucceeds: Bool = true
+        copySucceeds: Bool = true,
+        samples: [Float] = Signals.sine(frequency: 220, seconds: 1),
+        feedback: (any DictationFeedback)? = nil
     ) {
+        recorder = FakeDictationRecorder(samples: samples)
         scheduler = FakeScheduler(asrResult: asr, delayNanoseconds: delayMilliseconds * 1_000_000)
         delivery = FakeDelivery(outcome: deliveryOutcome, copySucceeds: copySucceeds)
         cleaner = StubCleaner(outcome: cleanupOutcome)
@@ -73,7 +90,9 @@ struct Harness {
             delivery: delivery,
             history: history,
             targetProbe: { probeTarget },
-            settings: { AppSettings(appleIntelligenceCleanup: cleanupEnabled, output: finalOutput) },
+            settings: {
+                AppSettings(appleIntelligenceCleanup: cleanupEnabled, historyRetentionDays: historyRetentionDays, output: finalOutput)
+            },
             dictionary: { [] },
             clock: clock,
             modelAvailable: { modelAvailable },
@@ -83,7 +102,8 @@ struct Harness {
                 clipboardReads.increment()
                 return clipboard
             },
-            autoPasteAllowed: autoPaste
+            autoPasteAllowed: autoPaste,
+            feedback: feedback
         )
     }
 
@@ -96,10 +116,53 @@ struct Harness {
 }
 
 @Suite struct DictationCoordinatorTests {
-    @Test func happyPathPastesRulesOutputAndRecordsHistory() async throws {
-        let h = Harness()
+    @Test func onlyExplicitCancellationPlaysTheCancelCue() async {
+        let feedback = CueLog()
+        let h = Harness(feedback: feedback)
+        await h.coordinator.handle(.start(at: h.at(1)))
+        await h.coordinator.handle(.cancel(at: h.at(1.01), discard: true))
+        #expect(feedback.cues.isEmpty)
+
+        await h.coordinator.handle(.start(at: h.at(2)))
+        await h.coordinator.handle(.cancel(at: h.at(3), discard: false))
+        #expect(feedback.cues == [.cancel])
+
+        await h.coordinator.toggleManual()
+        await h.coordinator.cancelManual()
+        #expect(feedback.cues == [.cancel, .cancel])
+    }
+
+    @Test func quietSpeechReachesTheSchedulerAndGetsOneAndAHalfSecondsOfInput() async throws {
+        let room = Signals.sine(frequency: 200, seconds: 0.3, amplitude: 0.000_15)
+        let speech = Signals.sine(frequency: 240, seconds: 0.3, amplitude: 0.001_4)
+        let capture = room + speech + room
+        let h = Harness(samples: capture)
         await h.dictate()
         await h.coordinator.awaitPendingWork()
+        let input = try #require(await h.scheduler.transcribed.first?.1.samples)
+        #expect(input.count == 24_000)
+        #expect(input.prefix(capture.count).elementsEqual(capture))
+        #expect(input.dropFirst(capture.count).allSatisfy { $0 == 0 })
+    }
+
+    @Test func roomNoiseDoesNotReachTheScheduler() async {
+        let room = Signals.sine(frequency: 200, seconds: 1, amplitude: 0.001)
+        let h = Harness(samples: room)
+        await h.dictate()
+        await h.coordinator.awaitPendingWork()
+        #expect(await h.scheduler.transcribed.isEmpty)
+        #expect(await h.coordinator.state == .noSpeech)
+    }
+
+    @Test func happyPathPastesRulesOutputAndRecordsHistory() async throws {
+        let h = Harness()
+        var updates = await h.coordinator.stateUpdates().makeAsyncIterator()
+        #expect(await updates.next() == .idle)
+        await h.dictate()
+        await h.coordinator.awaitPendingWork()
+        var completedStates: [DictationState] = []
+        while let next = await updates.next(), next != .idle { completedStates.append(next) }
+        #expect(completedStates.suffix(2) == [.delivering, .delivered])
 
         let delivered = await h.delivery.delivered
         #expect(delivered.map { $0.1 } == ["HELLO WORLD"])
@@ -358,6 +421,20 @@ struct Harness {
         #expect(await h.history.entries.first?.targetBundleID == "com.example.notes")
     }
 
+    @Test func historyOffKeepsTheArchiveAndSkipsNewDictations() async throws {
+        let h = Harness(historyRetentionDays: DictationRetention.off)
+        let entry = DictationEntry(rawText: "old", finalText: "old", cleanupApplied: false, outcome: "pasted", durationSeconds: 1)
+        try await h.history.append(entry)
+        #expect(!(await h.coordinator.hasRecoverableResult()))
+        await h.dictate()
+        await h.coordinator.awaitPendingWork()
+        #expect(await h.history.entries == [entry])
+        #expect(await h.coordinator.hasRecoverableResult())
+        try await h.coordinator.clearHistory()
+        #expect(await h.history.entries.isEmpty)
+        #expect(!(await h.coordinator.hasRecoverableResult()))
+    }
+
     @Test func cleanupRunsOnlyForPolishedStyle() async {
         for style in [DictationStyle.casual, .notes, .verbatim] {
             let h = Harness(cleanupEnabled: true, cleanupOutcome: .cleaned("Cleaned."), style: style)
@@ -387,11 +464,83 @@ struct Harness {
         let h = Harness()
         await h.coordinator.handle(.start(at: h.at(1)))
         await h.coordinator.handle(.cancelArmed(at: h.at(2)))
-        await h.coordinator.handle(.openPasteLastPicker)
+        await h.coordinator.handle(.pasteLastShortcut(.pressed(at: h.at(2))))
         #expect(await h.coordinator.state == .recording(mode: .pushToTalk, muted: false))
         await h.coordinator.handle(.stop(at: h.at(3)))
         await h.coordinator.awaitPendingWork()
         #expect(await h.delivery.delivered.count == 1)
+    }
+
+    @Test func rapidRepeatStartsScreenReadEvenWhilePreviousScreenReadIsStillExiting() async {
+        let firstStarted = DispatchSemaphore(value: 0)
+        let releaseFirst = DispatchSemaphore(value: 0)
+        let secondFinished = DispatchSemaphore(value: 0)
+        let callCount = Mutex(0)
+        actor CapturingScheduler: InferenceScheduling {
+            var screenTerms: [[String]] = []
+            func prewarm(_ kinds: Set<ModelKind>) async {}
+            func transcribe(_ audio: AudioSpan, job: JobID, priority: InferencePriority, options: ASROptions) async throws -> ASRResult {
+                screenTerms.append(options.screenTerms)
+                return ASRResult(text: "hello world", words: [], meanConfidence: 0.9)
+            }
+            func diarize(_ audio: AudioSpan, job: JobID, options: DiarizationOptions, progress: @escaping @Sendable (Double) -> Void) async throws -> DiarizationResult {
+                DiarizationResult(turns: [], frameProbabilities: [], framePeriod: 0.08, speakerCount: 0, saturated: false)
+            }
+            func cancel(_ job: JobID) async {}
+            func shutdown() async {}
+            nonisolated func statusUpdates() -> AsyncStream<SchedulerStatus> { AsyncStream { $0.finish() } }
+        }
+        let scheduler = CapturingScheduler()
+        let recorder = FakeDictationRecorder(samples: Signals.sine(frequency: 220, seconds: 1))
+        let coordinator = DictationCoordinator(
+            recorder: recorder,
+            scheduler: scheduler,
+            rules: UppercaseRules(),
+            cleaner: StubCleaner(outcome: .unchanged(.disabled)),
+            delivery: FakeDelivery(outcome: .pasted),
+            history: MemoryHistoryStore(),
+            targetProbe: { Harness.target },
+            settings: { AppSettings() },
+            dictionary: { [] },
+            clock: ManualClock(),
+            readScreenVocabulary: { _, _ in
+                let call = callCount.withLock { count -> Int in
+                    count += 1
+                    return count
+                }
+                if call == 1 {
+                    firstStarted.signal()
+                    _ = releaseFirst.wait(timeout: .now() + .seconds(2))
+                    return ["FirstTerm"]
+                }
+                secondFinished.signal()
+                return ["SecondTerm"]
+            }
+        )
+
+        // Start job 1 and wait until its detached screen read is running, then cancel job 1
+        // so its task is cancelled but still blocked before its defer runs.
+        await coordinator.handle(.start(at: HostTime(nanos: 1_000_000_000)))
+        let started = await withCheckedContinuation { continuation in
+            DispatchQueue.global().async { continuation.resume(returning: firstStarted.wait(timeout: .now() + .seconds(2))) }
+        }
+        #expect(started == .success)
+        await coordinator.handle(.cancel(at: HostTime(nanos: 1_500_000_000), discard: false))
+
+        // Immediately start job 2 while job 1's screen read is still blocked.
+        await coordinator.handle(.start(at: HostTime(nanos: 2_000_000_000)))
+        let finished = await withCheckedContinuation { continuation in
+            DispatchQueue.global().async { continuation.resume(returning: secondFinished.wait(timeout: .now() + .seconds(2))) }
+        }
+        #expect(finished == .success)
+        // Release job 1's screen read now so its defer runs while job 2 is active.
+        releaseFirst.signal()
+        try? await Task.sleep(for: .milliseconds(20))
+        await coordinator.handle(.stop(at: HostTime(nanos: 3_000_000_000)))
+        await coordinator.awaitPendingWork()
+
+        #expect(callCount.withLock { $0 } == 2)
+        #expect(await scheduler.screenTerms == [["SecondTerm"]])
     }
 }
 

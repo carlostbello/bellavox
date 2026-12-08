@@ -56,21 +56,19 @@ public enum MeetingEditOperation: Sendable, Equatable {
 ///
 /// While a meeting is recording (or was interrupted before finalize) and only a rolling draft
 /// exists, the model projects the draft (`isLiveDraft`): rows come from the rolling segments,
-/// unattributed rows read "Mic (live)" / "System (live)", and edit operations are ignored
+/// unattributed rows read "You" / "Them", and edit operations are ignored
 /// (edits are keyed to finalized derived segments only). Once a `DerivedTranscript` is
 /// published it always wins and the draft is no longer shown.
 ///
 /// Default speaker names are "Speaker N", numbered by first appearance of the model's speaker in
-/// this meeting (across both tracks). Numbers are stable under merges and reassignment, so a
-/// merge never renumbers other speakers. Every speaker carries a source badge (Mic / System):
-/// the track is an attribute, never the label.
+/// the system track. Numbers are stable under merges and reassignment. The microphone is You.
 public struct MeetingDocumentModel: Sendable, Equatable {
-    public let header: MeetingHeader
+    public private(set) var header: MeetingHeader
     public let derived: DerivedTranscript?
     public private(set) var edits: MeetingEdits
     public let trackURLs: [CaptureSourceID: URL]
     /// Live rolling draft, shown only while no derived transcript exists.
-    public let rolling: RollingTranscript?
+    public private(set) var rolling: RollingTranscript?
     /// The meeting's `active.lock` is held (it is recording right now).
     public let isRecordingActive: Bool
     private let numbering: [SpeakerKey: Int]
@@ -89,6 +87,20 @@ public struct MeetingDocumentModel: Sendable, Equatable {
         self.init(header: document.header, derived: document.derived, edits: document.edits, trackURLs: document.trackURLs, rolling: document.rolling, isRecordingActive: document.isRecordingActive)
     }
 
+    /// Applies a newer live snapshot to an open document in memory (no disk reload).
+    public mutating func applyRollingUpdate(_ update: RollingTranscriber.Update) {
+        guard derived == nil, update.meetingID == header.id else { return }
+        let next = update.transcript
+        if let current = rolling, current.sessionID == next.sessionID, next.revision <= current.revision { return }
+        rolling = next
+    }
+
+    public mutating func applyLiveIntelligence(_ updated: MeetingHeader) {
+        guard derived == nil, header.endedAt == nil, updated.id == header.id else { return }
+        header.notes = updated.notes
+        header.chapters = updated.chapters
+    }
+
     public static func sourceBadge(_ source: CaptureSourceID) -> String {
         switch source {
         case .microphone: return "Mic"
@@ -97,7 +109,7 @@ public struct MeetingDocumentModel: Sendable, Equatable {
     }
 
     public var hasTranscript: Bool { derived != nil }
-    public var saturatedSources: [CaptureSourceID] { derived?.saturatedSources ?? [] }
+    public var saturatedSources: [CaptureSourceID] { derived?.saturatedSources.filter { $0 == .systemAudio } ?? [] }
     /// Finalized segments, or the live draft's settled segments before finalize.
     public var segments: [TranscriptSegment] { derived?.segments ?? rolling?.segments ?? [] }
 
@@ -136,17 +148,20 @@ public struct MeetingDocumentModel: Sendable, Equatable {
         var visited: Set<SpeakerKey> = [key]
         while let next = edits.speakerMerges[current], !visited.contains(next) {
             visited.insert(next)
+            guard next.source == key.source else { break }
             current = next
         }
         return current
     }
 
     public func defaultLabel(for key: SpeakerKey) -> String {
+        if key.source == .microphone { return "You" }
         if let n = numbering[key] { return "Speaker \(n)" }
         return "Speaker ?"
     }
 
     public func label(for key: SpeakerKey) -> String {
+        if key.source == .microphone { return "You" }
         let c = canonical(key)
         if let name = edits.speakerNames[c], !name.isEmpty { return name }
         return defaultLabel(for: c)
@@ -185,13 +200,17 @@ public struct MeetingDocumentModel: Sendable, Equatable {
         segments.filter { !edits.deletedSegments.contains($0.id) }.map(row(for:))
     }
 
-    /// The visible, edited transcript in time order: deleted segments excluded, corrected text
-    /// instead of the model's, blank rows dropped. The input for notes, chapters and search.
+    /// The visible, edited transcript, coalesced in timeline order.
+    public var turns: [TranscriptTurn] {
+        Self.turns(from: rows)
+    }
+
+    public static func turns(from rows: [MeetingRow]) -> [TranscriptTurn] {
+        TranscriptTurnBuilder.build(rows.map(TranscriptTurn.init))
+    }
+
     public var visibleTranscriptLines: [MeetingTranscriptLine] {
-        rows
-            .sorted { ($0.start, $0.end) < ($1.start, $1.end) }
-            .filter { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-            .map { MeetingTranscriptLine(start: $0.start, end: $0.end, text: $0.text) }
+        turns.filter { !$0.text.isEmpty }.map(\.line)
     }
 
     /// Unsaved row-text drafts worth keeping across a reload: the row still exists and the
@@ -217,7 +236,9 @@ public struct MeetingDocumentModel: Sendable, Equatable {
         let label: String
         var isOverlap = false
         var isUnknown = false
-        if let reassigned {
+        if segment.source == .microphone {
+            label = "You"
+        } else if let reassigned, reassigned.source == .systemAudio {
             speaker = canonical(reassigned)
             label = self.label(for: reassigned)
         } else {
@@ -231,13 +252,9 @@ public struct MeetingDocumentModel: Sendable, Equatable {
                 var unique: [String] = []
                 for n in names where !unique.contains(n) { unique.append(n) }
                 label = unique.isEmpty ? "Overlap" : "Overlap: " + unique.joined(separator: " & ")
-            case .unknown(let source):
+            case .unknown:
                 isUnknown = true
-                if isLiveDraft {
-                    label = source == .microphone ? "Mic (live)" : "System (live)"
-                } else {
-                    label = "Unknown speaker"
-                }
+                label = "Them"
             }
         }
         return MeetingRow(
@@ -251,7 +268,7 @@ public struct MeetingDocumentModel: Sendable, Equatable {
             text: override ?? segment.text,
             modelText: segment.text,
             isTextEdited: override != nil,
-            isReassigned: reassigned != nil,
+            isReassigned: segment.source == .systemAudio && reassigned?.source == .systemAudio,
             isOverlap: isOverlap,
             isUnknown: isUnknown
         )
@@ -271,6 +288,7 @@ public struct MeetingDocumentModel: Sendable, Equatable {
                 edits.textOverrides[id] = text
             }
         case .renameSpeaker(let key, let name):
+            guard key.source == .systemAudio else { return }
             let c = canonical(key)
             let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
             if trimmed.isEmpty || trimmed == defaultLabel(for: c) {
@@ -279,6 +297,7 @@ public struct MeetingDocumentModel: Sendable, Equatable {
                 edits.speakerNames[c] = trimmed
             }
         case .mergeSpeaker(let from, let into):
+            guard from.source == .systemAudio, into.source == .systemAudio else { return }
             let a = canonical(from)
             let b = canonical(into)
             guard a != b else { return }
@@ -286,8 +305,9 @@ public struct MeetingDocumentModel: Sendable, Equatable {
         case .unmergeSpeaker(let key):
             edits.speakerMerges[key] = nil
         case .reassignSegment(let id, let target):
-            guard let segment = segments.first(where: { $0.id == id }) else { return }
+            guard let segment = segments.first(where: { $0.id == id }), segment.source == .systemAudio else { return }
             if let target {
+                guard target.source == .systemAudio else { return }
                 if case .speaker(let original) = segment.attribution, original == target {
                     edits.segmentSpeaker[id] = nil
                 } else {
@@ -313,12 +333,12 @@ public struct MeetingDocumentModel: Sendable, Equatable {
         var numbering: [SpeakerKey: Int] = [:]
         var next = 1
         func assign(_ key: SpeakerKey) {
-            if numbering[key] == nil {
+            if key.source == .systemAudio, numbering[key] == nil {
                 numbering[key] = next
                 next += 1
             }
         }
-        for segment in SegmentBuilder.merge(derived?.segments ?? []) {
+        for segment in SegmentBuilder.merge(derived?.segments ?? []) where segment.source == .systemAudio {
             switch segment.attribution {
             case .speaker(let key): assign(key)
             case .overlap(let keys): keys.forEach(assign)

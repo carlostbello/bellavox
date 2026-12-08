@@ -9,6 +9,8 @@ public protocol DictationRecording: Sendable {
     /// Release the input device when idle (privacy indicator off).
     func idle() async
     func begin(_ job: JobID, pressedAt: HostTime) async throws
+    func begin(_ job: JobID, pressedAt: HostTime, provisional: Bool) async throws
+    func markIntentional(_ job: JobID) async
     /// Muted samples between `at(true)` and `at(false)` are dropped before any consumer.
     func setMuted(_ muted: Bool, at: HostTime, job: JobID) async
     /// Returns post-excision canonical audio for `[pressedAt - preRoll, releasedAt + tail]`.
@@ -17,6 +19,14 @@ public protocol DictationRecording: Sendable {
     func cancel(_ job: JobID) async
     /// Latest post-excision RMS (0...1) for the HUD meter. Cheap, lock-free read.
     func currentLevel() -> Float
+}
+
+public extension DictationRecording {
+    func begin(_ job: JobID, pressedAt: HostTime, provisional: Bool) async throws {
+        try await begin(job, pressedAt: pressedAt)
+    }
+
+    func markIntentional(_ job: JobID) async {}
 }
 
 /// Meeting capture: independent microphone and system-audio tracks on one host-time timeline.
@@ -42,6 +52,12 @@ public enum DictationMode: String, Sendable, Codable, Equatable {
 }
 
 /// High-level intents produced by the hotkey state machine (LVInput) for the dictation coordinator.
+public enum PasteLastShortcutEvent: Sendable, Equatable {
+    case pressed(at: HostTime)
+    case released(held: Bool)
+    case cancelled
+}
+
 public enum DictationIntent: Sendable, Equatable {
     /// Trigger pressed in idle: start capturing now (target identity is captured at this moment).
     case start(at: HostTime)
@@ -56,28 +72,49 @@ public enum DictationIntent: Sendable, Equatable {
     /// First Esc during a long dictation when confirmation is on: nothing is cancelled yet; a
     /// second Esc within `HotkeyConfiguration.cancelConfirmWindowSeconds` cancels. UI hint only.
     case cancelArmed(at: HostTime)
-    /// The global Paste Last picker shortcut (Option-Shift-V) was pressed. UI signal only; the
-    /// dictation coordinator ignores it.
-    case openPasteLastPicker
+    /// Option-Shift-V gesture edges owned by the picker, outside the dictation coordinator.
+    case pasteLastShortcut(PasteLastShortcutEvent)
 }
 
 public struct HotkeyConfiguration: Sendable, Codable, Equatable {
     public enum Trigger: String, Sendable, Codable, CaseIterable {
         case rightOption, rightCommand, function, leftControlOption
     }
+    public enum ShortcutSide: String, Sendable, Codable, CaseIterable {
+        case left = "Left"
+        case either = "Either"
+        case right = "Right"
+    }
+
+    public enum ShortcutMode: String, Sendable, CaseIterable {
+        case hold = "Hold"
+        case tap = "Tap"
+        case holdOrTap = "Hold or tap"
+    }
+
     /// Dictations at least this long ask for a second Esc before discarding (when enabled).
     public static let longDictationSeconds: Double = 15
     /// How long the first Esc stays armed.
     public static let cancelConfirmWindowSeconds: Double = 3
 
     public var trigger: Trigger
+    public var shortcutSide = ShortcutSide.right
+    private var tapOnly = false
+    public var shortcutMode: ShortcutMode {
+        get { tapOnly ? .tap : tapTogglesHandsFree ? .holdOrTap : .hold }
+        set {
+            tapOnly = newValue == .tap
+            tapTogglesHandsFree = newValue == .holdOrTap
+        }
+    }
+
     public var holdThresholdSeconds: Double
     public var tapTogglesHandsFree: Bool
     public var holdSpaceToMute: Bool
     public var escapeCancels: Bool
     /// Require a second Esc to discard a dictation longer than `longDictationSeconds`.
     public var confirmLongCancel: Bool
-    /// Recognize Option-Shift-V system-wide to open the Paste Last picker.
+    /// Recognize Option-Shift-V system-wide to paste on tap or browse on hold.
     public var pasteLastPickerShortcut: Bool
     public init(trigger: Trigger = .rightOption, holdThresholdSeconds: Double = 0.25, tapTogglesHandsFree: Bool = true, holdSpaceToMute: Bool = true, escapeCancels: Bool = true, confirmLongCancel: Bool = true, pasteLastPickerShortcut: Bool = true) {
         self.trigger = trigger
@@ -91,7 +128,7 @@ public struct HotkeyConfiguration: Sendable, Codable, Equatable {
 
     private enum CodingKeys: String, CodingKey {
         case trigger, holdThresholdSeconds, tapTogglesHandsFree, holdSpaceToMute, escapeCancels
-        case confirmLongCancel, pasteLastPickerShortcut
+        case confirmLongCancel, pasteLastPickerShortcut, shortcutSide, tapOnly
     }
 
     /// Tolerant decoding: keys added after the first release take their defaults.
@@ -99,6 +136,8 @@ public struct HotkeyConfiguration: Sendable, Codable, Equatable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         let d = HotkeyConfiguration()
         trigger = (try? c.decodeIfPresent(Trigger.self, forKey: .trigger)) ?? d.trigger
+        shortcutSide = (try? c.decodeIfPresent(ShortcutSide.self, forKey: .shortcutSide)) ?? d.shortcutSide
+        tapOnly = (try? c.decodeIfPresent(Bool.self, forKey: .tapOnly)) ?? d.tapOnly
         holdThresholdSeconds = try c.decodeIfPresent(Double.self, forKey: .holdThresholdSeconds) ?? d.holdThresholdSeconds
         tapTogglesHandsFree = try c.decodeIfPresent(Bool.self, forKey: .tapTogglesHandsFree) ?? d.tapTogglesHandsFree
         holdSpaceToMute = try c.decodeIfPresent(Bool.self, forKey: .holdSpaceToMute) ?? d.holdSpaceToMute
@@ -425,12 +464,26 @@ public protocol DeliveryTargetProbing: Sendable {
 public protocol TextDelivering: Sendable {
     /// Guarded paste. `isCurrent` is re-checked immediately before the paste keystroke.
     func deliver(_ text: String, job: JobID, to target: DeliveryTarget, isCurrent: @escaping @Sendable () async -> Bool) async -> DeliveryOutcome
+    /// Reports the paste keystroke before waiting for clipboard restoration.
+    func deliver(_ text: String, job: JobID, to target: DeliveryTarget,
+                 isCurrent: @escaping @Sendable () async -> Bool,
+                 onPastePosted: @escaping @Sendable () async -> Void) async -> DeliveryOutcome
     /// Explicit user action (or copy mode): copy without transient markers. Returns false when
     /// the clipboard did not end up holding `text`.
     @discardableResult
     func copyForRecovery(_ text: String) async -> Bool
     /// Explicit user action: paste into the current frontmost app after the same safety gates.
     func pasteLast(_ text: String) async -> DeliveryOutcome
+}
+
+extension TextDelivering {
+    public func deliver(_ text: String, job: JobID, to target: DeliveryTarget,
+                        isCurrent: @escaping @Sendable () async -> Bool,
+                        onPastePosted: @escaping @Sendable () async -> Void) async -> DeliveryOutcome {
+        let outcome = await deliver(text, job: job, to: target, isCurrent: isCurrent)
+        if outcome == .pasted { await onPastePosted() }
+        return outcome
+    }
 }
 
 // MARK: - Permissions

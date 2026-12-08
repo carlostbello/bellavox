@@ -78,7 +78,14 @@ public struct MeetingChapterDetector: Sendable {
     }
 
     private func window(until end: Double) -> MeetingTopicWindow {
-        let lines = pending.filter { $0.start < end }
+        // Hex src/meeting/chapters.rs coalesces the selected window. Sentences after the
+        // boundary remain available for the next window, even during a long monologue.
+        let entries = pending.prefix { $0.start < end }.enumerated().map { index, line in
+            TranscriptTurn(id: String(index), source: line.source?.rawValue ?? String(index),
+                           speaker: line.speaker, speakerLabel: line.speakerLabel ?? "",
+                           start: line.start, end: line.end, text: line.text)
+        }
+        let lines = TranscriptTurnBuilder.build(entries).map(\.line)
         return MeetingTopicWindow(
             currentChapterTitle: chapters.last?.title,
             previousExcerpt: previousExcerpt,
@@ -188,7 +195,7 @@ extension MeetingChapterDetector {
         configuration: Configuration = Configuration(),
         endSeconds: Double? = nil
     ) async -> [MeetingChapter] {
-        let lines = rows.map { MeetingTranscriptLine(start: $0.start, end: $0.end, text: $0.text) }
+        let lines = rows.map { TranscriptTurn($0).line }
         return await detectChapters(from: lines, judge: judge, configuration: configuration, endSeconds: endSeconds)
     }
 }

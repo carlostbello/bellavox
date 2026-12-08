@@ -130,7 +130,7 @@ public struct ModelAssetStore: ModelAssetProviding {
         case Self.candidateStatus where allowCandidate:
             return
         case Self.candidateStatus:
-            throw ModelError.unavailable(component: manifest.assetSetId, reason: "candidate assets are not allowed in this build")
+            throw ModelError.unavailable(component: manifest.assetSetId, reason: "This build only loads approved speech models. Use a debug build or launch with LV_ALLOW_CANDIDATE_ASSETS=1 to try unapproved ones.")
         default:
             throw ModelError.manifestInvalid("unknown approvalStatus \(manifest.approvalStatus)")
         }
@@ -157,12 +157,16 @@ public struct ModelAssetStore: ModelAssetProviding {
     // MARK: - ModelAssetProviding
 
     public func verify(_ kind: ModelKind) throws -> VerifiedComponent {
+        try verify(kind, useReceipt: true)
+    }
+
+    public func verify(_ kind: ModelKind, useReceipt: Bool) throws -> VerifiedComponent {
         try checkApproval()
         let component = try self.component(kind)
         guard let directory = locate(component) else {
             throw ModelError.notProvisioned(component: component.id)
         }
-        try ComponentVerifier.verify(directory, component: component)
+        try ComponentVerifier.verify(directory, component: component, useReceipt: useReceipt)
         return VerifiedComponent(assetSetId: manifest.assetSetId, component: component, directory: directory)
     }
 

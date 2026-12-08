@@ -1,6 +1,7 @@
 import Foundation
 import LVCore
 import LVDSP
+import LVText
 import os
 
 public struct FinalizeProgress: Sendable, Equatable {
@@ -51,47 +52,15 @@ public enum MeetingFinalizeError: Error, Sendable, Equatable {
     }
 }
 
-/// Post-call pipeline: per track, diarize and transcribe the whole track at meeting priority,
-/// align words to speakers, build segments, merge sources, then publish atomically.
-///
-/// - Speaker labels are never faked, but a broken diarizer does not cost the user their
-///   transcript: if diarization throws any `ModelError` (not provisioned, missing or corrupt
-///   files / hash mismatch, unexpected files, load failure, ...), finalize logs a warning, still
-///   transcribes every track with ASR, attributes every word as `Attribution.unknown(source)` and
-///   publishes with `diarizerModel: nil`. Other errors (cancellation, scheduler failures) still
-///   fail the run. Raw tracks are never touched.
-/// - Memory: only one track is decoded at a time, and only for the stages that need it whole
-///   (diarization, echo energies, ASR unit planning). The full buffer is released before ASR,
-///   which reads each ≤ 30 s unit back through `MeetingStoring.readTrack(_:source:frames:)`, so
-///   the long transcription stage holds one unit instead of the whole track.
-/// - Cancellation (task cancellation or `cancel(job)`) throws before `publishDerived`, so the
-///   previously published derived run stays current.
-/// - Scheduler fairness (plan §3 invariant 3): each track is transcribed as a series of bounded
-///   units (≤ 30 s, cut at the quietest point near the end, see `ASRUnitPlanner`), so a dictation
-///   job waits at most one unit. Diarization is one call per track, but the scheduler runs queued
-///   dictation ASR between Sortformer chunks (`InferenceScheduler.diarize`).
-/// - Decoder budget: the TDT decoder throws `InferenceError.decodeLimitExceeded` on a runaway
-///   zero-duration symbol loop (more than `maxSymbolsPerFrame` symbols on one encoder frame).
-///   The real Parakeet export does this on roughly one 30 s unit per half hour of synthetic
-///   speech-like audio, and the loop depends on where the unit was cut. A failing unit is split
-///   at its quietest point near the middle and each piece retried, recursively; a piece of
-///   `minimumRetrySamples` or less that still fails is skipped (no words, treated as a gap, logged
-///   without content). If more than a quarter of a track would be skipped, the stage fails as
-///   before (`stageFailed(.transcribe…, "speech decoder reached its safety limit")`).
-///
-/// Cross-track echo: when the microphone picks up the speakers, the far end would otherwise be
-/// transcribed twice. With `echoSuppression` enabled (the default) and both tracks present, each
-/// microphone segment is classified against the system track by `EchoBleedClassifier` (frame
-/// energies, lag, bleed gain and a reverberation tail) and segments that are pure speaker bleed
-/// are dropped from the derived transcript. Double-talk survives: any segment with enough frames
-/// louder than the predicted bleed is kept. Raw tracks are never modified.
+/// Reuses complete rolling tracks or streams them from CAF through the same
+/// chunker and sentence assembler. Sortformer only labels system sentences.
+/// Cancellation or a stage failure leaves the previously published run current.
 public struct MeetingFinalizer: Sendable {
     private let scheduler: any InferenceScheduling
     private let store: any MeetingStoring
     private let asrModel: ModelDescriptor
     private let diarizerModel: ModelDescriptor?
     private let attribute: WordAttributor
-    private let segmentation: SegmentBuilder.Options
     private let echoSuppression: EchoSuppression
 
     /// Audio this short (4 s) that still hits the decoder budget is skipped instead of split again.
@@ -103,7 +72,6 @@ public struct MeetingFinalizer: Sendable {
         asrModel: ModelDescriptor = ModelDescriptor(kind: .asr, assetSetId: "unknown", componentId: "asr", revision: "unknown"),
         diarizerModel: ModelDescriptor? = nil,
         attribute: @escaping WordAttributor = DiarizationAlignment.sortformer,
-        segmentation: SegmentBuilder.Options = SegmentBuilder.Options(),
         echoSuppression: EchoSuppression = EchoSuppression()
     ) {
         self.scheduler = scheduler
@@ -111,7 +79,6 @@ public struct MeetingFinalizer: Sendable {
         self.asrModel = asrModel
         self.diarizerModel = diarizerModel
         self.attribute = attribute
-        self.segmentation = segmentation
         self.echoSuppression = echoSuppression
     }
 
@@ -128,196 +95,221 @@ public struct MeetingFinalizer: Sendable {
         guard !sources.isEmpty else { throw MeetingFinalizeError.noTracks }
         LVLog.meetings.info("finalize start job=\(job.description, privacy: .public) sources=\(sources.count, privacy: .public)")
 
+        // Hex src/meeting/transcript.rs: keep complete tracks and decode only the missing ones.
+        var frameCounts: [CaptureSourceID: Int] = [:]
+        var reusable: Set<CaptureSourceID> = []
+        let draft = document.rolling
+        for source in sources {
+            let frames = try await Self.atStage(.readAudio(source)) {
+                Int(clamping: try await store.trackFrameCount(id, source: source))
+            }
+            frameCounts[source] = frames
+            if header.endedAt != nil, !document.isRecordingActive, draft?.completeBySource?[source] == true,
+               let covered = draft?.coveredSecondsBySource[source],
+               covered >= Double(frames) / CanonicalAudio.sampleRate,
+               frames > 0 {
+                reusable.insert(source)
+            }
+        }
+
+        guard frameCounts.values.contains(where: { $0 > 0 }) else { throw MeetingFinalizeError.noTracks }
+
         var segments: [TranscriptSegment] = []
         var saturated: [CaptureSourceID] = []
+        var didDiarize = false
         let count = Double(sources.count)
-        // Frame energies (one Float per 20 ms) for the echo classifier; samples are not retained.
-        let echoEnabled = echoSuppression.enabled && sources.contains(.microphone) && sources.contains(.systemAudio)
+        // A reused mic track already passed live echo reconciliation, including the rule that a
+        // sentence released after a stall stays visible. Only offline mic text needs this pass.
+        let echoEnabled = echoSuppression.enabled && !reusable.contains(.microphone)
+            && (frameCounts[.microphone] ?? 0) > 0 && (frameCounts[.systemAudio] ?? 0) > 0
         var energies: [CaptureSourceID: EchoFrameEnergies] = [:]
-
-        // Set once diarization reports a speaker-model failure; later tracks skip it.
-        var diarizerMissing = false
 
         for (index, source) in sources.enumerated() {
             try Task.checkCancellation()
+            guard let frames = frameCounts[source], frames > 0 else { continue }
             let base = Double(index) / count
             let share = 1.0 / count
             progress(FinalizeProgress(stage: .reading, source: source, fraction: base))
-
             let gaps = header.gaps[source] ?? []
-            // Whole-track stages run in a helper so the decoded track is released on return.
-            guard let prepared = try await prepareTrack(
-                id, source: source, origin: header.origin, gaps: gaps, job: job,
-                runDiarizer: !diarizerMissing, echoParameters: echoEnabled ? echoSuppression.parameters : nil,
+            let prepared = try await prepareTrack(
+                id, source: source, origin: header.origin, gaps: gaps, job: job, echoEnabled: echoEnabled,
                 progress: { p in progress(FinalizeProgress(stage: .diarizing, source: source, fraction: base + share * 0.4 * p)) }
-            ) else { continue }
-            if let energy = prepared.energies { energies[source] = energy }
-            if prepared.diarizerMissing { diarizerMissing = true }
+            )
+            energies[source] = prepared.energies
 
-            try Task.checkCancellation()
-            progress(FinalizeProgress(stage: .transcribing, source: source, fraction: base + share * 0.4))
-            var words: [TimedWord] = []
-            var skipped: [Range<Int>] = []
-            let units = prepared.units
-            for (unitIndex, unit) in units.enumerated() {
-                words += try await transcribeUnit(id, source: source, frames: unit, origin: header.origin, job: job, skipped: &skipped)
-                let done = Double(unitIndex + 1) / Double(units.count)
-                progress(FinalizeProgress(stage: .transcribing, source: source, fraction: base + share * (0.4 + 0.5 * done)))
-            }
-            if let first = skipped.first {
-                let skippedSamples = skipped.reduce(0) { $0 + $1.count }
-                let trackSamples = units.last?.upperBound ?? 0
-                // A decoder that loops nearly everywhere is broken, not unlucky: fail as before
-                // rather than replace the previous transcript with an almost empty one.
-                if skippedSamples * 4 > trackSamples {
-                    throw MeetingFinalizeError.stageFailed(
-                        .transcribe(source, startSeconds: first.lowerBound / CanonicalAudio.sampleRateInt),
-                        reason: Self.decodeLimitReason
-                    )
-                }
-                LVLog.meetings.warning("finalize: skipped audio the speech decoder could not transcribe source=\(source.rawValue, privacy: .public) pieces=\(skipped.count, privacy: .public) seconds=\(Double(skippedSamples) / CanonicalAudio.sampleRate, privacy: .public)")
+            var trackSegments: [TranscriptSegment]
+            if reusable.contains(source), let draft {
+                trackSegments = draft.segments.filter { $0.source == source }
+            } else {
+                progress(FinalizeProgress(stage: .transcribing, source: source, fraction: base + share * 0.4))
+                trackSegments = try await transcribeTrack(
+                    id, source: source, frames: frames, header: header, job: job,
+                    progress: { p in progress(FinalizeProgress(stage: .transcribing, source: source, fraction: base + share * (0.4 + 0.5 * p))) }
+                )
             }
 
             try Task.checkCancellation()
             progress(FinalizeProgress(stage: .aligning, source: source, fraction: base + share * 0.9))
-            let attributions: [Attribution]
             if let diarization = prepared.diarization {
-                attributions = attribute(words, diarization, source)
+                didDiarize = true
                 if diarization.saturated { saturated.append(source) }
-            } else {
-                attributions = words.map { _ in .unknown(source) }
+                let labels = attribute(trackSegments.flatMap(\.words), diarization, source)
+                var offset = 0
+                trackSegments = trackSegments.map { segment in
+                    let sentenceLabels = Array(labels.dropFirst(offset).prefix(segment.words.count))
+                    offset += segment.words.count
+                    return SegmentBuilder.labeled(segment, attributions: sentenceLabels)
+                }
             }
-            // Skipped audio counts as a gap, so no segment reads across the missing words.
-            let gapRanges = gaps.map {
-                TimeRange(start: $0.start.seconds(since: header.origin), end: $0.end.seconds(since: header.origin))
-            } + skipped.map {
-                TimeRange(start: Double($0.lowerBound) / CanonicalAudio.sampleRate, end: Double($0.upperBound) / CanonicalAudio.sampleRate)
-            }
-            segments += SegmentBuilder.build(words: words, attributions: attributions, source: source, gaps: gapRanges, options: segmentation)
+            segments += trackSegments
         }
 
         try Task.checkCancellation()
-        if echoEnabled, let mic = energies[.microphone], let system = energies[.systemAudio] {
+        if let mic = energies[.microphone], let system = energies[.systemAudio] {
             let analysis = EchoBleedAnalysis(microphone: mic, system: system, parameters: echoSuppression.parameters)
-            let filtered = SegmentBuilder.suppressingBleed(segments, analysis: analysis)
+            let covered = Double(system.decibels.count) * system.frameSeconds
+            let filtered = SegmentBuilder.suppressingBleed(segments, analysis: analysis, covered: covered)
             segments = filtered.kept
             if !filtered.suppressed.isEmpty {
                 LVLog.meetings.info("finalize suppressed bleed segments=\(filtered.suppressed.count, privacy: .public)")
             }
         }
 
-        try Task.checkCancellation()
+        let decoded = sources.contains { (frameCounts[$0] ?? 0) > 0 && !reusable.contains($0) }
         let transcript = DerivedTranscript(
-            asrModel: asrModel,
-            // Only claim a diarizer when every track was actually diarized.
-            diarizerModel: diarizerMissing ? nil : diarizerModel,
+            asrModel: decoded ? asrModel : draft?.asrModel ?? asrModel,
+            diarizerModel: didDiarize ? diarizerModel : nil,
             segments: SegmentBuilder.merge(segments),
             saturatedSources: saturated
         )
         progress(FinalizeProgress(stage: .publishing, source: nil, fraction: 0.98))
+        try Task.checkCancellation()
         try await Self.atStage(.saveTranscript) { try await store.publishDerived(transcript, for: id) }
         progress(FinalizeProgress(stage: .done, source: nil, fraction: 1))
         LVLog.meetings.info("finalize done job=\(job.description, privacy: .public) segments=\(transcript.segments.count, privacy: .public)")
         return transcript
     }
 
-    /// Output of the whole-track stages; holds no samples.
-    struct PreparedTrack {
-        /// Nil when the diarizer is missing or broken (words become `.unknown(source)`).
-        let diarization: DiarizationResult?
-        let diarizerMissing: Bool
-        let units: [Range<Int>]
-        let energies: EchoFrameEnergies?
-    }
-
-    /// Reads one whole track and runs every stage that needs it at once: echo frame energies,
-    /// diarization (first, so a broken diarizer fails before any long ASR work) and ASR unit
-    /// planning. Returns nil for an empty track. The decoded samples die with this frame.
+    /// Reads a whole track only for the stages that require it. Offline ASR streams bounded reads.
     private func prepareTrack(
         _ id: MeetingID,
         source: CaptureSourceID,
         origin: HostTime,
         gaps: [TimelineGap],
         job: JobID,
-        runDiarizer: Bool,
-        echoParameters: EchoBleedClassifier.Parameters?,
+        echoEnabled: Bool,
         progress: @escaping @Sendable (Double) -> Void
-    ) async throws -> PreparedTrack? {
-        let samples = try await Self.atStage(.readAudio(source)) {
-            try await store.readTrack(id, source: source)
-        }
-        if samples.isEmpty { return nil }
-        let energies = echoParameters.map {
-            EchoFrameEnergies.compute(samples: samples, sampleRate: CanonicalAudio.sampleRate, parameters: $0)
-        }
-
-        var diarization: DiarizationResult?
-        var missing = !runDiarizer
-        if runDiarizer {
-            try Task.checkCancellation()
-            progress(0)
-            do {
-                diarization = try await Self.atStage(.diarize(source)) {
-                    try await scheduler.diarize(AudioSpan(samples: samples, start: origin, gaps: gaps), job: job, options: DiarizationOptions(), progress: { p in
-                        progress(min(max(p, 0), 1))
-                    })
-                }
-            } catch let error as ModelError {
-                // Any model problem (absent, corrupt / hash mismatch, unexpected files, load
-                // failure, ...) degrades to an unattributed transcript instead of losing ASR.
-                LVLog.meetings.warning("finalize: diarizer unavailable (\(Self.describe(error), privacy: .public)); transcribing without speaker labels")
-                missing = true
+    ) async throws -> (diarization: DiarizationResult?, energies: EchoFrameEnergies?) {
+        guard echoEnabled || source == .systemAudio else { return (nil, nil) }
+        let samples = try await Self.atStage(.readAudio(source)) { try await store.readTrack(id, source: source) }
+        let energies = echoEnabled ? EchoFrameEnergies.compute(samples: samples, parameters: echoSuppression.parameters) : nil
+        guard source == .systemAudio, !samples.isEmpty else { return (nil, energies) }
+        try Task.checkCancellation()
+        progress(0)
+        do {
+            let result = try await Self.atStage(.diarize(source)) {
+                try await scheduler.diarize(
+                    AudioSpan(samples: samples, start: origin, gaps: gaps), job: job,
+                    options: DiarizationOptions(), progress: { progress(min(max($0, 0), 1)) }
+                )
             }
+            return (result, energies)
+        } catch let error as ModelError {
+            LVLog.meetings.warning("finalize: diarizer unavailable (\(Self.describe(error), privacy: .public))")
+            return (nil, energies)
         }
-        return PreparedTrack(diarization: diarization, diarizerMissing: missing, units: ASRUnitPlanner.units(samples: samples), energies: energies)
     }
 
-    /// Transcribes `frames` of one track and returns its words in meeting seconds.
-    ///
-    /// The TDT decoder treats a runaway symbol loop as a typed error
-    /// (`InferenceError.decodeLimitExceeded`). The real export can hit it on one encoder frame of
-    /// an otherwise ordinary unit, and the loop depends on exactly where the audio was cut, so a
-    /// failing unit is split at its quietest point near the middle and each piece retried.
-    /// Pieces of `minimumRetrySamples` or less that still fail are appended to `skipped` (no
-    /// words) instead of failing the whole meeting.
-    private func transcribeUnit(
-        _ id: MeetingID,
-        source: CaptureSourceID,
-        frames: Range<Int>,
-        origin: HostTime,
-        job: JobID,
-        skipped: inout [Range<Int>]
-    ) async throws -> [TimedWord] {
-        try Task.checkCancellation()
-        let offset = Double(frames.lowerBound) / CanonicalAudio.sampleRate
-        let samples = try await Self.atStage(.readAudio(source)) {
-            try await store.readTrack(id, source: source, frames: frames)
+    private func transcribeTrack(
+        _ id: MeetingID, source: CaptureSourceID, frames: Int, header: MeetingHeader, job: JobID,
+        progress: (Double) -> Void
+    ) async throws -> [TranscriptSegment] {
+        var chunker = MeetingChunker(source: source)
+        var transcript = MeetingTrackTranscript(source: source)
+        transcript.gaps = SegmentBuilder.gaps(header, source: source)
+        var segments: [TranscriptSegment] = []
+        var skipped: [Range<Int>] = []
+
+        func transcribe(_ chunk: MeetingChunk) async throws {
+            let firstSkip = skipped.count
+            let result = try await transcribeChunk(chunk.samples, start: chunk.start, source: source, origin: header.origin, job: job, skipped: &skipped, unheard: chunk.unheard)
+            for gap in skipped.dropFirst(firstSkip) {
+                transcript.gaps.append(TimeRange(start: Double(gap.lowerBound) / CanonicalAudio.sampleRate,
+                                                 end: Double(gap.upperBound) / CanonicalAudio.sampleRate))
+            }
+            segments += transcript.accept(result, chunk: chunk)
+            progress(Double(chunk.end) / Double(frames))
         }
-        let span = AudioSpan(samples: samples, start: origin.adding(seconds: offset))
+
+        for start in stride(from: 0, to: frames, by: MeetingChunker.readBlock) {
+            try Task.checkCancellation()
+            let end = min(frames, start + MeetingChunker.readBlock)
+            let samples = try await Self.atStage(.readAudio(source)) {
+                let samples = try await store.readTrack(id, source: source, frames: start..<end)
+                guard samples.count == end - start else { throw StorageError.corrupt("short audio read") }
+                return samples
+            }
+            for chunk in chunker.push(samples) { try await transcribe(chunk) }
+        }
+        if let tail = chunker.finish() { try await transcribe(tail) }
+        segments += transcript.finish()
+
+        // Overlapped decoder retries can skip the same audio twice. Count its union.
+        if let first = skipped.min(by: { $0.lowerBound < $1.lowerBound }) {
+            var through = 0
+            var skippedSamples = 0
+            for range in skipped.sorted(by: { $0.lowerBound < $1.lowerBound }) {
+                skippedSamples += max(0, range.upperBound - max(through, range.lowerBound))
+                through = max(through, range.upperBound)
+            }
+            if skippedSamples > frames / 4 {
+                throw MeetingFinalizeError.stageFailed(
+                    .transcribe(source, startSeconds: first.lowerBound / CanonicalAudio.sampleRateInt),
+                    reason: Self.decodeLimitReason
+                )
+            }
+            LVLog.meetings.warning("finalize: skipped audio the decoder could not transcribe source=\(source.rawValue, privacy: .public) samples=\(skippedSamples, privacy: .public)")
+        }
+        return segments
+    }
+
+    /// The decoder budget may depend on where the audio is cut. Retry shorter slices at the
+    /// quietest point in the middle half, keeping their word times relative to the parent chunk.
+    private func transcribeChunk(
+        _ samples: [Float], start: Int, source: CaptureSourceID, origin: HostTime, job: JobID,
+        skipped: inout [Range<Int>], unheard: Bool? = nil
+    ) async throws -> ASRResult {
+        try Task.checkCancellation()
+        guard !MeetingChunkLevel.isSilent(samples[...]) else { return .silence }
+        let offset = Double(start) / CanonicalAudio.sampleRate
         let result: ASRResult? = try await Self.atStage(.transcribe(source, startSeconds: Int(offset))) {
             do {
-                return try await scheduler.transcribe(span, job: job, priority: .meeting, options: ASROptions(allowLongForm: true))
+                return try await scheduler.transcribe(
+                    AudioSpan(samples: samples, start: origin.adding(seconds: offset)), job: job, priority: .meeting,
+                    options: ASROptions(silenceRMSThreshold: 0)
+                )
             } catch InferenceError.decodeLimitExceeded {
                 return nil
             }
         }
         if let result {
-            return result.words.map {
+            return QuietPieceTranscript.filter(result, unheard: unheard ?? QuietPieceAudio.heardNothing(samples[...]))
+        }
+        guard samples.count > Self.minimumRetrySamples else {
+            skipped.append(start..<(start + samples.count))
+            return .silence
+        }
+
+        var words: [TimedWord] = []
+        for piece in ASRUnitPlanner.split(samples: samples) {
+            let retry = try await transcribeChunk(Array(samples[piece]), start: start + piece.lowerBound,
+                                                  source: source, origin: origin, job: job, skipped: &skipped)
+            let offset = Double(piece.lowerBound) / CanonicalAudio.sampleRate
+            words += retry.words.map {
                 TimedWord(text: $0.text, start: $0.start + offset, end: $0.end + offset, confidence: $0.confidence)
             }
         }
-        let pieces = samples.count > Self.minimumRetrySamples ? ASRUnitPlanner.split(samples: samples) : []
-        guard !pieces.isEmpty else {
-            skipped.append(frames.lowerBound..<(frames.lowerBound + samples.count))
-            return []
-        }
-        LVLog.meetings.info("finalize: decoder limit; retrying in pieces source=\(source.rawValue, privacy: .public) start=\(Int(offset), privacy: .public)s")
-        var words: [TimedWord] = []
-        for piece in pieces {
-            let range = (frames.lowerBound + piece.lowerBound)..<(frames.lowerBound + piece.upperBound)
-            words += try await transcribeUnit(id, source: source, frames: range, origin: origin, job: job, skipped: &skipped)
-        }
-        return words
+        return ASRResult(text: words.map(\.text).joined(separator: " "), words: words, meanConfidence: 0)
     }
 
     static let decodeLimitReason = "speech decoder reached its safety limit"

@@ -51,6 +51,7 @@ public enum KeyCode {
     public static let space: UInt16 = 49
     public static let escape: UInt16 = 53
     public static let rightCommand: UInt16 = 54
+    public static let leftCommand: UInt16 = 55
     public static let leftOption: UInt16 = 58
     public static let leftControl: UInt16 = 59
     public static let rightOption: UInt16 = 61
@@ -61,7 +62,7 @@ public enum KeyCode {
 /// One keyboard event as seen by the tap, reduced to plain values.
 public struct HotkeyEvent: Sendable, Equatable {
     public enum Kind: Sendable, Equatable {
-        case keyDown, keyUp, flagsChanged, tapDisabled
+        case keyDown, keyUp, flagsChanged, mouseDown, tapDisabled
     }
 
     public var kind: Kind
@@ -103,7 +104,7 @@ public struct HotkeyDecision: Sendable, Equatable {
 /// - Esc in any active state -> `.cancel(discard: false)`, swallowed (down, repeats and up).
 ///   With `confirmLongCancel`, a session older than `longDictationSeconds` first emits
 ///   `.cancelArmed` and only a second Esc within `cancelConfirmWindowSeconds` cancels.
-/// - Option-Shift-V (no Command/Control) -> `.openPasteLastPicker`, swallowed. Inside the
+/// - Option-Shift-V (no Command/Control) drives Paste Last tap/hold and is swallowed. Inside the
 ///   trigger's chord window it also cancels the blip like any other chord.
 /// - Space in hands-free, bare, no secure input -> swallowed; `.mute(true)` on down,
 ///   `.mute(false)` on up. Any exit while muted emits `.mute(false)` first.
@@ -133,6 +134,9 @@ public struct HotkeyStateMachine: Sendable {
     private var swallowEscapeUntilUp = false
     private var swallowSpaceUntilUp = false
     private var swallowPickerKeyUntilUp = false
+    private var pickerPressedAt: HostTime?
+    public static let pickerHoldSeconds = 0.2
+    public var pickerVisible = false
     /// When the current session started (trigger press from idle/finalizing).
     private var sessionStart: HostTime?
     /// First Esc of a long-dictation cancel confirmation.
@@ -155,7 +159,7 @@ public struct HotkeyStateMachine: Sendable {
     }
 
     public mutating func update(_ configuration: HotkeyConfiguration) {
-        if configuration.trigger != self.configuration.trigger {
+        if configuration.trigger != self.configuration.trigger || configuration.shortcutSide != self.configuration.shortcutSide {
             triggerDown = false
             if case .chordSuppressed = state { state = .idle }
         }
@@ -181,10 +185,19 @@ public struct HotkeyStateMachine: Sendable {
     }
 
     public mutating func handle(_ event: HotkeyEvent) -> HotkeyDecision {
+        let pickerEdge = finishPickerGesture(on: event)
+        var decision = handleDictation(event)
+        if let pickerEdge { decision.intents.insert(.pasteLastShortcut(pickerEdge), at: 0) }
+        return decision
+    }
+
+    private mutating func handleDictation(_ event: HotkeyEvent) -> HotkeyDecision {
         expireFinalizing(at: event.time)
         switch event.kind {
         case .tapDisabled:
             return handleTapDisabled(event)
+        case .mouseDown:
+            return .pass
         case .flagsChanged:
             return handleFlagsChanged(event)
         case .keyDown:
@@ -217,6 +230,10 @@ public struct HotkeyStateMachine: Sendable {
     private mutating func triggerPressed(at time: HostTime) -> HotkeyDecision {
         switch state {
         case .idle, .finalizing:
+            if pickerVisible {
+                state = .chordSuppressed
+                return .pass
+            }
             state = .pressed(since: time)
             sessionStart = time
             cancelArmedAt = nil
@@ -235,11 +252,11 @@ public struct HotkeyStateMachine: Sendable {
     private mutating func triggerReleased(at time: HostTime) -> HotkeyDecision {
         switch state {
         case .pressed(let since):
-            if time.seconds(since: since) >= configuration.holdThresholdSeconds {
+            if configuration.shortcutMode != .tap, time.seconds(since: since) >= configuration.holdThresholdSeconds {
                 state = .finalizing(since: time)
                 return HotkeyDecision(intents: [.stop(at: time)])
             }
-            if configuration.tapTogglesHandsFree {
+            if configuration.shortcutMode != .hold {
                 state = .handsFree
                 return HotkeyDecision(intents: [.continueHandsFree])
             }
@@ -277,16 +294,16 @@ public struct HotkeyStateMachine: Sendable {
             if swallowPickerKeyUntilUp { return HotkeyDecision(swallow: true) }
             if isPickerShortcut(event) {
                 var intents: [DictationIntent] = []
-                if case .pressed(let since) = state, event.time.seconds(since: since) < configuration.holdThresholdSeconds {
+                if case .pressed(let since) = state,
+                   configuration.shortcutMode == .tap || event.time.seconds(since: since) < configuration.holdThresholdSeconds {
                     // The trigger was the Option half of the chord: drop the blip.
                     state = .chordSuppressed
                     intents.append(.cancel(at: event.time, discard: true))
                 }
-                if case .pressed = state {
-                    // Past the hold threshold this is a real push-to-talk; leave the key alone.
-                } else {
+                if state == .idle || state == .chordSuppressed {
                     swallowPickerKeyUntilUp = true
-                    intents.append(.openPasteLastPicker)
+                    pickerPressedAt = event.time
+                    intents.append(.pasteLastShortcut(.pressed(at: event.time)))
                     return HotkeyDecision(swallow: true, intents: intents)
                 }
             }
@@ -307,7 +324,7 @@ public struct HotkeyStateMachine: Sendable {
         }
 
         if case .pressed(let since) = state, !event.isAutorepeat,
-           event.time.seconds(since: since) < configuration.holdThresholdSeconds {
+           configuration.shortcutMode == .tap || event.time.seconds(since: since) < configuration.holdThresholdSeconds {
             // Trigger + another key before the hold threshold: the user is typing a chord.
             state = .chordSuppressed
             return HotkeyDecision(intents: [.cancel(at: event.time, discard: true)])
@@ -337,6 +354,33 @@ public struct HotkeyStateMachine: Sendable {
 
     // MARK: - Helpers
 
+    // Hex src/paste/gesture.rs. Judge tap/hold from the event timestamps and finish when
+    // either chord modifier is released. Still swallow the V key-up if it comes later.
+    private mutating func finishPickerGesture(on event: HotkeyEvent) -> PasteLastShortcutEvent? {
+        guard let pressed = pickerPressedAt else { return nil }
+        let released: Bool
+        switch event.kind {
+        case .mouseDown, .tapDisabled:
+            pickerPressedAt = nil
+            return .cancelled
+        case .keyDown:
+            guard event.keyCode != KeyCode.v && !event.isAutorepeat else { return nil }
+            pickerPressedAt = nil
+            return .cancelled
+        case .keyUp:
+            released = event.keyCode == KeyCode.v
+        case .flagsChanged:
+            if !event.modifiers.isDisjoint(with: [.command, .control]) {
+                pickerPressedAt = nil
+                return .cancelled
+            }
+            released = !event.modifiers.contains([.option, .shift])
+        }
+        guard released else { return nil }
+        pickerPressedAt = nil
+        return .released(held: event.time.seconds(since: pressed) >= Self.pickerHoldSeconds)
+    }
+
     private func isPickerShortcut(_ event: HotkeyEvent) -> Bool {
         configuration.pasteLastPickerShortcut
             && !event.isAutorepeat
@@ -364,9 +408,11 @@ public struct HotkeyStateMachine: Sendable {
         let m = event.modifiers
         switch configuration.trigger {
         case .rightOption:
-            return sided(m, generic: .option, left: .leftOption, right: .rightOption, keyCode: event.keyCode, triggerKey: KeyCode.rightOption)
+            return triggerSide(m, generic: .option, left: .leftOption, right: .rightOption, keyCode: event.keyCode,
+                               leftKey: KeyCode.leftOption, rightKey: KeyCode.rightOption)
         case .rightCommand:
-            return sided(m, generic: .command, left: .leftCommand, right: .rightCommand, keyCode: event.keyCode, triggerKey: KeyCode.rightCommand)
+            return triggerSide(m, generic: .command, left: .leftCommand, right: .rightCommand, keyCode: event.keyCode,
+                               leftKey: KeyCode.leftCommand, rightKey: KeyCode.rightCommand)
         case .function:
             return m.contains(.function)
         case .leftControlOption:
@@ -380,6 +426,18 @@ public struct HotkeyStateMachine: Sendable {
             case (nil, let o?): return o ? nil : false
             case (nil, nil): return nil
             }
+        }
+    }
+
+    private func triggerSide(_ modifiers: KeyModifiers, generic: KeyModifiers, left: KeyModifiers, right: KeyModifiers,
+                             keyCode: UInt16, leftKey: UInt16, rightKey: UInt16) -> Bool? {
+        switch configuration.shortcutSide {
+        case .left:
+            sided(modifiers, generic: generic, left: right, right: left, keyCode: keyCode, triggerKey: leftKey)
+        case .either:
+            !modifiers.isDisjoint(with: [generic, left, right])
+        case .right:
+            sided(modifiers, generic: generic, left: left, right: right, keyCode: keyCode, triggerKey: rightKey)
         }
     }
 

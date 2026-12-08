@@ -143,6 +143,33 @@ import Testing
         #expect(d10.intents == [.stop(at: at(0.4))])
     }
 
+    @Test func shortcutSideSelectsLeftOrEitherModifier() {
+        var settings = HotkeyConfiguration()
+        settings.shortcutSide = .left
+        var left = HotkeyStateMachine(configuration: settings)
+        let leftPressed = HotkeyEvent(kind: .flagsChanged, keyCode: KeyCode.leftOption,
+                                      modifiers: [.option, .leftOption], time: at(0))
+        #expect(left.handle(rightOptionDown(0)) == .pass)
+        #expect(left.handle(leftPressed).intents == [.start(at: at(0))])
+
+        settings.shortcutSide = .either
+        var either = HotkeyStateMachine(configuration: settings)
+        #expect(either.handle(rightOptionDown(0)).intents == [.start(at: at(0))])
+        #expect(either.handle(rightOptionUp(0.3, extra: [.option, .leftOption])) == .pass)
+        let leftReleased = HotkeyEvent(kind: .flagsChanged, keyCode: KeyCode.leftOption,
+                                       modifiers: [], time: at(0.4))
+        #expect(either.handle(leftReleased).intents == [.stop(at: at(0.4))])
+    }
+
+    @Test func tapModeEntersHandsFreeEvenAfterLongPress() {
+        var settings = HotkeyConfiguration()
+        settings.shortcutMode = .tap
+        var tap = HotkeyStateMachine(configuration: settings)
+        #expect(tap.handle(rightOptionDown(0)).intents == [.start(at: at(0))])
+        #expect(tap.handle(rightOptionUp(1)).intents == [.continueHandsFree])
+        #expect(tap.handle(rightOptionDown(2)).intents == [.stop(at: at(2))])
+    }
+
     @Test func genericFlagWithoutDeviceBitsUsesKeyCode() {
         var m = machine()
         let down = HotkeyEvent(kind: .flagsChanged, keyCode: KeyCode.rightOption, modifiers: [.option], time: at(0))
@@ -403,12 +430,16 @@ import Testing
 
     // MARK: Paste Last picker shortcut
 
-    @Test func optionShiftVOpensPickerAndIsSwallowed() {
+    @Test func optionShiftVDeliversTapAndHoldEdgesAndIsSwallowed() {
         var m = machine()
         let down = m.handle(key(.keyDown, KeyCode.v, 1, mods: [.option, .shift, .leftOption]))
-        #expect(down == HotkeyDecision(swallow: true, intents: [.openPasteLastPicker]))
+        #expect(down == HotkeyDecision(swallow: true, intents: [.pasteLastShortcut(.pressed(at: at(1)))]))
         #expect(m.handle(key(.keyDown, KeyCode.v, 1.1, mods: [.option, .shift], repeat: true)).swallow)
-        #expect(m.handle(key(.keyUp, KeyCode.v, 1.2, mods: [.option, .shift])).swallow)
+        #expect(m.handle(key(.keyUp, KeyCode.v, 1.15, mods: [.option, .shift])) ==
+            HotkeyDecision(swallow: true, intents: [.pasteLastShortcut(.released(held: false))]))
+        _ = m.handle(key(.keyDown, KeyCode.v, 1.5, mods: [.option, .shift]))
+        #expect(m.handle(key(.keyUp, KeyCode.v, 1.8, mods: [.option, .shift])) ==
+            HotkeyDecision(swallow: true, intents: [.pasteLastShortcut(.released(held: true))]))
         #expect(m.handle(key(.keyDown, KeyCode.v, 2)) == .pass)
     }
 
@@ -425,7 +456,7 @@ import Testing
         var m = machine()
         _ = m.handle(rightOptionDown(0, extra: [.shift]))
         let d = m.handle(key(.keyDown, KeyCode.v, 0.1, mods: [.option, .rightOption, .shift]))
-        #expect(d == HotkeyDecision(swallow: true, intents: [.cancel(at: at(0.1), discard: true), .openPasteLastPicker]))
+        #expect(d == HotkeyDecision(swallow: true, intents: [.cancel(at: at(0.1), discard: true), .pasteLastShortcut(.pressed(at: at(0.1)))]))
         #expect(m.state == .chordSuppressed)
     }
 
@@ -434,4 +465,32 @@ import Testing
         _ = m.handle(rightOptionDown(0))
         #expect(m.handle(key(.keyDown, KeyCode.v, 1, mods: [.option, .rightOption, .shift])) == .pass)
     }
+
+    @Test func releasingADictationModifierFinishesThePickerChordOnlyOnce() {
+        var m = machine()
+        _ = m.handle(rightOptionDown(0, extra: [.shift]))
+        _ = m.handle(key(.keyDown, KeyCode.v, 0.1, mods: [.option, .rightOption, .shift]))
+        #expect(m.handle(rightOptionUp(0.2)).intents == [.pasteLastShortcut(.released(held: false))])
+        #expect(m.handle(key(.keyUp, KeyCode.v, 0.3)) == HotkeyDecision(swallow: true))
+    }
+
+    @Test func nextPickerChordDoesNotStartADictationWhileBrowsing() {
+        var m = machine()
+        m.pickerVisible = true
+        #expect(m.handle(rightOptionDown(0)) == .pass)
+        #expect(m.handle(key(.keyDown, KeyCode.v, 0.1, mods: [.option, .rightOption, .shift])).intents ==
+            [.pasteLastShortcut(.pressed(at: at(0.1)))])
+        #expect(m.handle(key(.keyDown, KeyCode.escape, 0.15)).intents == [.pasteLastShortcut(.cancelled)])
+        #expect(m.handle(rightOptionUp(0.2)) == .pass)
+    }
+
+
+    @Test func clickBeforeReleasingPasteLastCancelsWithoutSwallowingTheClick() {
+        var m = machine()
+        _ = m.handle(key(.keyDown, KeyCode.v, 1, mods: [.option, .shift]))
+        let click = m.handle(HotkeyEvent(kind: .mouseDown, time: at(1.1)))
+        #expect(click == HotkeyDecision(intents: [.pasteLastShortcut(.cancelled)]))
+        #expect(m.handle(key(.keyUp, KeyCode.v, 1.12)) == HotkeyDecision(swallow: true))
+    }
+
 }

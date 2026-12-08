@@ -10,7 +10,14 @@ public final class AXFocusInspector: FocusInspector {
     /// Upper bound on any single AX round trip so a hung target app cannot stall delivery.
     public static let messagingTimeoutSeconds: Float = 0.25
 
+    private var inputActivity: PasteInputActivity?
+
     public nonisolated init() {}
+
+    public func continuationRevision() -> UInt64? {
+        if inputActivity == nil, isAccessibilityTrusted() { inputActivity = PasteInputActivity() }
+        return inputActivity?.currentRevision
+    }
 
     public func frontmost() -> FrontmostProcess? {
         guard let app = NSWorkspace.shared.frontmostApplication else { return nil }

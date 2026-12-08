@@ -9,10 +9,11 @@
 #                     the designated requirement every build and silently drop TCC grants.
 #   --skip-build      reuse the existing build products.
 #
-# Environment: LV_VERSION (default 0.1.0), LV_BUILD (default: git commit count).
+# Environment: LV_SIGNING_IDENTITY (optional keychain identity; defaults to a local "BellaVox Dev" identity when present),
+# LV_VERSION (default 0.1.0), LV_BUILD (default: git commit count).
 #
 # Output bundle (exactly): Contents/{Info.plist, MacOS/{BellaVox, lvtool},
-#   Resources/{ModelManifest.json, ThirdPartyNotices.md, AppIcon.icns, Artwork/}, _CodeSignature/}.
+#   Resources/{ModelManifest.json, ThirdPartyNotices.md, AppIcon.icns, Artwork/, Sounds/}, _CodeSignature/}.
 # `lvtool` ships beside the app so users can run
 #   BellaVox.app/Contents/MacOS/lvtool mcp | search ...
 # It is signed (hardened runtime, no entitlements) before the bundle is sealed.
@@ -47,8 +48,13 @@ if [ -z "$IDENTITY" ]; then
     if [ "$ADHOC" -eq 1 ]; then
         IDENTITY="-"
         echo "warning: ad-hoc signing; TCC grants will not survive a rebuild" >&2
+    elif [ -n "${LV_SIGNING_IDENTITY:-}" ]; then
+        IDENTITY="$LV_SIGNING_IDENTITY"
+    elif security find-identity -p codesigning 2>/dev/null | grep -q '"BellaVox Dev"'; then
+        # Local self-signed identity: its leaf certificate keeps TCC grants stable across rebuilds.
+        IDENTITY="BellaVox Dev"
     else
-        echo "error: no signing identity given. Pass an identity (e.g. \"Local Voice Verification\") or --adhoc." >&2
+        echo "error: run Scripts/create-dev-identity.sh once, pass a signing identity, set LV_SIGNING_IDENTITY, or pass --adhoc." >&2
         exit 64
     fi
 fi
@@ -89,6 +95,7 @@ cp Support/ModelManifest.json "$APP/Contents/Resources/ModelManifest.json"
 cp Support/ThirdPartyNotices.md "$APP/Contents/Resources/ThirdPartyNotices.md"
 cp Support/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
 cp -R Sources/LVBrandAssets/Artwork "$APP/Contents/Resources/Artwork"
+cp -R Support/Sounds "$APP/Contents/Resources/Sounds"
 
 sed -e "s|@VERSION@|$VERSION|g" -e "s|@BUILD@|$BUILD|g" -e "s|@GIT_SHA@|$GIT_SHA|g" \
     Support/Info.plist.in > "$APP/Contents/Info.plist"
