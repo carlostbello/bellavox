@@ -772,13 +772,15 @@ struct VocabularySheet: View {
                         }
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.secondary)
-                        ForEach($model.dictionary) { $entry in
+                        // Rows bind by id, not by index: a removed row's fields may still be read
+                        // during the update that deletes it, and an index binding traps there.
+                        ForEach(model.dictionary) { entry in
                             GridRow {
-                                TextField("Spell as", text: $entry.replacement)
+                                TextField("Spell as", text: binding(entry.id, \.replacement))
                                     .focused($focusedTerm, equals: entry.id)
-                                TextField("Misheard as", text: $entry.heard)
+                                TextField("Misheard as", text: binding(entry.id, \.heard))
                                 Button {
-                                    model.dictionary.removeAll { $0.id == entry.id }
+                                    remove(entry.id)
                                 } label: {
                                     Image(systemName: "minus.circle")
                                 }
@@ -809,6 +811,21 @@ struct VocabularySheet: View {
         .onExitCommand { dismiss() }
     }
 
+    private func binding(_ id: UUID, _ field: WritableKeyPath<DictionaryEntry, String>) -> Binding<String> {
+        Binding(
+            get: { model.dictionary.first { $0.id == id }?[keyPath: field] ?? "" },
+            set: { value in
+                guard let index = model.dictionary.firstIndex(where: { $0.id == id }) else { return }
+                model.dictionary[index][keyPath: field] = value
+            }
+        )
+    }
+
+    private func remove(_ id: UUID) {
+        if focusedTerm == id { focusedTerm = nil }
+        model.dictionary.removeAll { $0.id == id }
+    }
+
     private func append() {
         let entry = DictionaryEntry(heard: "", replacement: "")
         model.dictionary.append(entry)
@@ -829,8 +846,15 @@ struct AppRulesSheet: View {
             } else {
                 ScrollView {
                     VStack(spacing: 8) {
-                        ForEach($model.settings.output.appRules) { $rule in
-                            AppRuleEditor(rule: $rule) {
+                        // Bind by id (see VocabularySheet): an index binding traps when a rule is removed.
+                        ForEach(model.settings.output.appRules) { rule in
+                            AppRuleEditor(rule: Binding(
+                                get: { model.settings.output.appRules.first { $0.id == rule.id } ?? rule },
+                                set: { value in
+                                    guard let index = model.settings.output.appRules.firstIndex(where: { $0.id == rule.id }) else { return }
+                                    model.settings.output.appRules[index] = value
+                                }
+                            )) {
                                 model.settings.output.appRules.removeAll { $0.id == rule.id }
                             }
                             Divider()

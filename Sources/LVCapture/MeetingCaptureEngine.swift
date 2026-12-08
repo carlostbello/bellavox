@@ -48,6 +48,7 @@ public actor MeetingCaptureEngine: MeetingCapturing, MeetingMicrophoneMuting {
     private var meetingMicrophoneSelection = MicrophoneSelection()
     private var micPipeline: MeetingSourcePipeline?
     private var micObserver: (any NSObjectProtocol)?
+    private var micRebuildBudget = EngineRebuildBudget()
     private var systemTap: SystemAudioTap?
     private var systemPipeline: MeetingSourcePipeline?
     private var outputListener: DefaultOutputListenerToken?
@@ -243,6 +244,28 @@ public actor MeetingCaptureEngine: MeetingCapturing, MeetingMicrophoneMuting {
     private func restartMicrophone(hostID: ObjectIdentifier) async {
         guard let pipeline = micPipeline, let micHost, ObjectIdentifier(micHost) == hostID else { return }
         LVLog.capture.info("meeting microphone configuration changed; restarting")
+        // Selecting a non-default input makes a fresh engine post a configuration change right
+        // after it starts, so rebuilding on every change loops forever. When the device is
+        // unchanged, re-tap the same engine at its new format instead.
+        if let device = micHost.device, device == MicrophoneDevices.current().resolve(meetingMicrophoneSelection).input {
+            do {
+                let ring = try micHost.restartInPlace()
+                pipeline.emit(.deviceChanged)
+                await pipeline.attach(ring) // the assembler records the host-time gap
+                return
+            } catch {
+                LVLog.capture.error("meeting microphone in-place restart failed: \(String(describing: error), privacy: .public)")
+            }
+        }
+        guard micRebuildBudget.allow(at: clock.now()) else {
+            LVLog.capture.error("meeting microphone kept changing configuration; stopped restarting it")
+            if let micObserver { NotificationCenter.default.removeObserver(micObserver) }
+            self.micObserver = nil
+            micHost.stop()
+            self.micHost = nil
+            pipeline.emit(.failed(.engineStartFailed(status: -1)))
+            return
+        }
         if let micObserver { NotificationCenter.default.removeObserver(micObserver) }
         micObserver = nil
         micHost.stop()
