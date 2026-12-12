@@ -93,7 +93,7 @@ public actor MeetingCaptureEngine: MeetingCapturing, MeetingMicrophoneMuting {
 
     public func microphoneRouteChanged(_ devices: MicrophoneDevices) async {
         guard let host = micHost, host.device != devices.resolve(meetingMicrophoneSelection).input else { return }
-        await restartMicrophone(hostID: ObjectIdentifier(host))
+        await restartMicrophone(hostID: host.id)
     }
 
     public func start(sources: Set<CaptureSourceID>) async throws -> AsyncStream<SourcedCaptureEvent> {
@@ -101,6 +101,7 @@ public actor MeetingCaptureEngine: MeetingCapturing, MeetingMicrophoneMuting {
         // or stop() that runs while we are suspended bumps `generation` and wins.
         generation &+= 1
         let gen = generation
+        micRebuildBudget = EngineRebuildBudget()
         await stopCurrent()
         let (stream, sink) = MeetingEventSink.make(capacity: eventBufferCapacity)
         guard gen == generation else {
@@ -230,7 +231,7 @@ public actor MeetingCaptureEngine: MeetingCapturing, MeetingMicrophoneMuting {
     }
 
     private func observeMicConfiguration(_ host: MicrophoneEngineHost) {
-        let identity = ObjectIdentifier(host)
+        let identity = host.id
         micObserver = NotificationCenter.default.addObserver(
             forName: .AVAudioEngineConfigurationChange,
             object: host.engine,
@@ -241,20 +242,20 @@ public actor MeetingCaptureEngine: MeetingCapturing, MeetingMicrophoneMuting {
         }
     }
 
-    private func restartMicrophone(hostID: ObjectIdentifier) async {
-        guard let pipeline = micPipeline, let micHost, ObjectIdentifier(micHost) == hostID else { return }
+    private func restartMicrophone(hostID: UUID) async {
+        guard let pipeline = micPipeline, let micHost, micHost.id == hostID else { return }
         LVLog.capture.info("meeting microphone configuration changed; restarting")
         // Selecting a non-default input makes a fresh engine post a configuration change right
         // after it starts, so rebuilding on every change loops forever. When the device is
         // unchanged, re-tap the same engine at its new format instead.
         if let device = micHost.device, device == MicrophoneDevices.current().resolve(meetingMicrophoneSelection).input {
             do {
-                let ring = try micHost.restartInPlace()
+                guard let ring = try micHost.restartInPlace() else { return }
                 pipeline.emit(.deviceChanged)
                 await pipeline.attach(ring) // the assembler records the host-time gap
                 return
             } catch {
-                LVLog.capture.error("meeting microphone in-place restart failed: \(String(describing: error), privacy: .public)")
+                LVLog.capture.error("meeting microphone in-place restart failed code=\((error as NSError).code, privacy: .public)")
             }
         }
         guard micRebuildBudget.allow(at: clock.now()) else {

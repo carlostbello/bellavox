@@ -44,7 +44,7 @@ public actor MicrophoneRecorder: DictationRecording {
         self.devices = devices
         if currentJob != nil, let host, let device = host.device,
            !devices.inputs.contains(where: { $0.audioID == device.audioID && !devices.isOffWithLidClosed($0) }) {
-            await handleConfigurationChange(hostID: ObjectIdentifier(host))
+            await handleConfigurationChange(hostID: host.id)
         } else {
             await refreshIdleMicrophone()
         }
@@ -216,7 +216,7 @@ public actor MicrophoneRecorder: DictationRecording {
         // idle() may have stopped this engine while we were attaching: do not observe a dead engine.
         guard host === newHost else { return }
         if let configurationObserver { NotificationCenter.default.removeObserver(configurationObserver) }
-        let identity = ObjectIdentifier(newHost)
+        let identity = newHost.id
         configurationObserver = NotificationCenter.default.addObserver(
             forName: .AVAudioEngineConfigurationChange,
             object: newHost.engine,
@@ -239,14 +239,14 @@ public actor MicrophoneRecorder: DictationRecording {
     /// Device switch (e.g. AirPods 48 kHz <-> 16 kHz HFP): rebuild the engine. The consumer's
     /// assembler sees the host-time jump / rate change and records a `TimelineGap` instead of
     /// stretching timestamps. A job in progress keeps its audio.
-    private func handleConfigurationChange(hostID: ObjectIdentifier) async {
-        guard let host, ObjectIdentifier(host) == hostID else { return }
+    private func handleConfigurationChange(hostID: UUID) async {
+        guard let host, host.id == hostID else { return }
         devices = .current()
         // Same microphone: restart this engine in place. Rebuilding re-selects the device, which
         // itself posts a configuration change (see MicrophoneEngineHost.restartInPlace).
         if let device = host.device, let input = resolvedInput(), device == input {
             do {
-                let ring = try host.restartInPlace()
+                guard let ring = try host.restartInPlace() else { return }
                 let idle = currentJob == nil
                 // Like a rebuild: the assembler sees the new ring's time jump as a gap mid-job.
                 await processor.run {

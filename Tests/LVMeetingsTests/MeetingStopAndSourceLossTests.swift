@@ -188,6 +188,32 @@ actor CustomWriterMeetingStore: MeetingStoring {
         await #expect(throws: MeetingSessionError.notRecording) { try await session.stop() }
     }
 
+    @Test func failedMicrophoneRetapKeepsWritingSystemAudio() async throws {
+        let store = MemoryMeetingStore()
+        let chunk = PCMChunk(samples: Signals.sine(frequency: 220, seconds: 0.2), start: Self.origin)
+        let microphone = SourcedCaptureEvent(source: .microphone, event: .audio(chunk))
+        let capture = ScriptedMeetingCapture(events: [microphone])
+        let session = MeetingSession(store: store, capture: capture, clock: ManualClock(start: Self.origin))
+        _ = try await session.start(title: "Microphone route change")
+        let mic = try #require(await store.writers[.microphone])
+        let system = try #require(await store.writers[.systemAudio])
+        try await MeetingSessionTests.waitUntil { await mic.chunks.count == 1 }
+        let failure = SourcedCaptureEvent(source: .microphone, event: .failed(.engineStartFailed(status: -50)))
+        let audio = PCMChunk(samples: Signals.sine(frequency: 330, seconds: 0.2), start: Self.origin)
+        await capture.send([failure, failure, microphone, SourcedCaptureEvent(source: .systemAudio, event: .audio(audio))])
+        try await MeetingSessionTests.waitUntil { await system.chunks.count == 1 }
+        guard case .recording(_, let active, _) = await session.state else {
+            Issue.record("Healthy system track stopped")
+            return
+        }
+        #expect(active == [.systemAudio])
+        let summary = try await session.stop()
+        #expect(!summary.stoppedForSourceLoss)
+        #expect(summary.issues == [.captureFailed(.microphone, .engineStartFailed(status: -50))])
+        #expect(await mic.chunks.count == 1)
+        #expect(await system.chunks.first?.samples == audio.samples)
+    }
+
     @Test func bothSourcesFailingMidMeetingStopsAndKeepsEarlierAudio() async throws {
         let events = [
             SourcedCaptureEvent(source: .microphone, event: .audio(PCMChunk(samples: Signals.sine(frequency: 220, seconds: 0.2), start: Self.origin))),

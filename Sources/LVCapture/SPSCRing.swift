@@ -181,9 +181,14 @@ public final class StampedSampleRing: Sendable {
         stamps = SPSCRingBuffer<BlockStamp>(capacity: max(1, blockCapacity), zero: .empty)
     }
 
-    /// Capacity sized for `seconds` of audio, rounded up to a power of two.
+    static func supports(rate: Double, channels: Int) -> Bool {
+        (1_000...768_000).contains(rate) && (1...Int(UInt16.max)).contains(channels)
+    }
+
+    /// Capacity sized for `seconds` of audio, rounded up to a power of two and capped at 32 MiB.
     public static func sized(sampleRate: Double, channels: Int, seconds: Double) -> StampedSampleRing {
-        let wanted = max(1 << 14, Int((sampleRate * Double(max(1, channels)) * seconds).rounded(.up)))
+        let requested = sampleRate * Double(max(1, channels)) * seconds
+        let wanted = Int(min(8_388_608, max(16_384, requested.isFinite ? requested.rounded(.up) : 0)))
         var capacity = 1
         while capacity < wanted { capacity <<= 1 }
         return StampedSampleRing(sampleCapacity: capacity)
