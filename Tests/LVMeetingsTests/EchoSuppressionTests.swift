@@ -76,6 +76,10 @@ enum BleedMeeting {
         #expect(!drops(mic, [reference], covered: 21))
         #expect(!drops(sentence("Please close the window.", .microphone), [reference]))
         #expect(!drops(sentence("Yes.", .microphone), [sentence("Yes.", .systemAudio)]))
+        #expect(!drops(sentence("Open the window.", .microphone), [reference]))
+        #expect(!drops(sentence("The window.", .microphone), [reference]))
+        #expect(!drops(sentence("Please open the windows.", .microphone), [reference]))
+        #expect(!drops(sentence("Please open the window.", .microphone), [sentence(text, .systemAudio, at: 19)]))
         var interrupted = microphone
         interrupted[1040] = -12
         let mixed = EchoBleedAnalysis(microphone: .init(decibels: interrupted), system: .init(decibels: system))
