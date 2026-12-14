@@ -154,9 +154,26 @@ public struct EchoSuppression: Sendable, Equatable {
 
     public static let disabled = EchoSuppression(enabled: false)
 
-    static func isBleed(_ segment: TranscriptSegment, analysis: EchoBleedAnalysis, offset: Double, covered: Double) -> Bool {
-        segment.source == .microphone && segment.start >= offset && segment.end <= covered
-            && analysis.classify(start: segment.start - offset, end: segment.end - offset).isBleed
+    static func isBleed(_ segment: TranscriptSegment, analysis: EchoBleedAnalysis, offset: Double, covered: Double,
+                        references: [TranscriptSegment]) -> Bool {
+        guard segment.source == .microphone, segment.start >= offset, segment.end <= covered else { return false }
+        let start = segment.start - offset, end = segment.end - offset
+        if analysis.classify(start: start, end: end).isBleed { return true }
+        guard analysis.parameters.suppressPostMuteCopies, segment.words.count >= 4,
+              let lag = analysis.copyLagAfterSilence(start: start, end: end) else { return false }
+        let words = segment.words.map { MeetingSeam.normalize($0.text) }
+        guard !words.contains("") else { return false }
+        return references.contains { other in
+            guard other.source == .systemAudio, other.start >= offset, other.end <= covered,
+                  other.start + lag <= segment.start + 0.5, other.end + lag >= segment.end - 0.5,
+                  other.words.count >= words.count else { return false }
+            return (0...(other.words.count - words.count)).contains { first in
+                let run = other.words[first..<(first + words.count)]
+                return abs(other.words[first].start + lag - segment.start) <= 0.5
+                    && abs(other.words[run.endIndex - 1].end + lag - segment.end) <= 0.5
+                    && run.elementsEqual(words) { MeetingSeam.normalize($0.text) == $1 }
+            }
+        }
     }
 }
 
@@ -175,7 +192,7 @@ extension SegmentBuilder {
         var suppressed: [TranscriptSegment] = []
         kept.reserveCapacity(segments.count)
         for segment in segments {
-            if EchoSuppression.isBleed(segment, analysis: analysis, offset: 0, covered: covered) {
+            if EchoSuppression.isBleed(segment, analysis: analysis, offset: 0, covered: covered, references: segments) {
                 suppressed.append(segment)
             } else {
                 kept.append(segment)

@@ -45,6 +45,43 @@ enum BleedMeeting {
 }
 
 @Suite struct EchoSuppressionTests {
+    @Test func postMuteCopyRequiresBothSignalAndMatchingSentence() {
+        let system = (0..<1100).map { -Float(20 + ($0 * 37 % 23)) }
+        let microphone = system.enumerated().map { $0.offset < 1000 ? Float(-100) : $0.element - 15 }
+        let baseline = EchoBleedAnalysis(microphone: .init(decibels: microphone), system: .init(decibels: system))
+        var parameters = EchoBleedClassifier.Parameters()
+        parameters.suppressPostMuteCopies = true
+        let analysis = EchoBleedAnalysis(microphone: baseline.microphone, system: baseline.system, parameters: parameters)
+        func sentence(_ text: String, _ source: CaptureSourceID, at start: Double = 20) -> TranscriptSegment {
+            SegmentBuilder.build(words: RollingFixtures.sentence(text, start, start + 2), attributions: [], source: source)[0]
+        }
+        let text = "Please open the window."
+        let mic = sentence(text, .microphone)
+        let reference = sentence(text, .systemAudio)
+        #expect(!baseline.classify(start: mic.start, end: mic.end).isBleed)
+        #expect(SegmentBuilder.suppressingBleed([mic, reference], analysis: baseline).kept == [mic, reference])
+        #expect(SegmentBuilder.suppressingBleed([mic, reference], analysis: analysis).kept == [reference])
+        func drops(_ candidate: TranscriptSegment, _ references: [TranscriptSegment], covered: Double = 22) -> Bool {
+            EchoSuppression.isBleed(candidate, analysis: analysis, offset: 0, covered: covered, references: references)
+        }
+        #expect(drops(mic, [reference]))
+        let longer = sentence("Now please open the window.", .systemAudio)
+        #expect(drops(mic, [longer]))
+        #expect(!drops(sentence("Please open window the.", .microphone), [longer]))
+        #expect(!drops(sentence("Please open the window now.", .microphone), [reference]))
+        #expect(!drops(reference, [reference]))
+        #expect(!drops(mic, []))
+        #expect(!drops(mic, [mic]))
+        #expect(!drops(mic, [sentence(text, .systemAudio, at: 16)]))
+        #expect(!drops(mic, [reference], covered: 21))
+        #expect(!drops(sentence("Please close the window.", .microphone), [reference]))
+        #expect(!drops(sentence("Yes.", .microphone), [sentence("Yes.", .systemAudio)]))
+        var interrupted = microphone
+        interrupted[1040] = -12
+        let mixed = EchoBleedAnalysis(microphone: .init(decibels: interrupted), system: .init(decibels: system))
+        #expect(mixed.copyLagAfterSilence(start: 20, end: 22) == nil)
+    }
+
     private func finalize(_ suppression: EchoSuppression, microphone: [Float] = BleedMeeting.microphone) async throws -> DerivedTranscript {
         let store = MemoryMeetingStore()
         let header = MeetingFixtures.header(sources: [.microphone, .systemAudio])

@@ -212,6 +212,7 @@ public enum EchoBleedClassifier {
         public var minLocalFrames: Int = 5
         /// Below this lag-search correlation the bleed model is not trusted.
         public var minCoupling: Float = 0.2
+        public var suppressPostMuteCopies = false
 
         public init() {}
 
@@ -362,6 +363,36 @@ public struct EchoBleedAnalysis: Sendable {
 
     public func classify(start: Double, end: Double) -> EchoBleedDecision {
         classify(EchoSegment(start: start, end: end))
+    }
+
+    public func copyLagAfterSilence(start: Double, end: Double) -> Double? {
+        let step = microphone.frameSeconds
+        guard step.isFinite, step > 0, start >= 0, end > start, end <= Double(microphone.count) * step,
+              parameters.contextSeconds.isFinite, parameters.contextSeconds > 0 else { return nil }
+        let first = Int((start / step).rounded(.down))
+        let last = min(microphone.count, Int((end / step).rounded(.up)))
+        let history = first - Int(min(Double(first), parameters.contextSeconds / step))..<first
+        let missing = history.count {
+            microphone.decibels[$0] == parameters.floorDB && system.decibels[$0] > parameters.activeSystemDB
+        }
+        guard Double(missing) * step >= 1 else { return nil }
+        let samples = microphone.decibels[first..<last]
+        guard let begin = samples.firstIndex(where: { $0 > parameters.floorDB }),
+              let finish = samples.lastIndex(where: { $0 > parameters.floorDB }) else { return nil }
+        let span = begin..<(finish + 1)
+        let lag = EchoBleedClassifier.estimateLag(microphone: microphone.decibels, system: system.decibels,
+                                                 window: span, parameters: parameters)
+        guard lag.coupling >= 0.98, Double(lag.activeFrames) * step >= 1 else { return nil }
+        let differences = span.compactMap { frame -> Float? in
+            let reference = system[safe: frame - lag.lagFrames]
+            return reference > parameters.activeSystemDB ? microphone.decibels[frame] - reference : nil
+        }
+        guard let gain = EchoBleedClassifier.percentile(differences, 0.5), gain <= -6 else { return nil }
+        for frame in span where microphone.decibels[frame] > parameters.maxNoiseFloorDB {
+            let index = frame - lag.lagFrames
+            guard systemEnvelope.indices.contains(index), microphone.decibels[frame] <= systemEnvelope[index] + gain + 6 else { return nil }
+        }
+        return Double(lag.lagFrames) * step
     }
 
     public func classify(_ segment: EchoSegment) -> EchoBleedDecision {

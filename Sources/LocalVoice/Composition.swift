@@ -65,6 +65,11 @@ final class AppServices {
     let coordinator: DictationCoordinator
     let meetingSession: MeetingSession
     let finalizer: MeetingFinalizer
+    private let meetingEcho: EchoSuppression = {
+        var suppression = EchoSuppression()
+        suppression.parameters.suppressPostMuteCopies = ProcessInfo.processInfo.environment["LV_ECHO_EXPERIMENT"] == "1"
+        return suppression
+    }()
     /// Call detection: Core Audio mic-holding processes through `LVCapture.CallDetector`
     /// (2 s known-app / 20 s generic-browser stability, dropout grace, 3 s call end, 60 s snooze).
     let callMonitor: MicrophoneActivityMonitor
@@ -195,7 +200,8 @@ final class AppServices {
             scheduler: scheduler,
             store: meetingStore,
             asrModel: Self.descriptor(.asr, manifest) ?? ModelDescriptor(kind: .asr, assetSetId: "unknown", componentId: "asr", revision: "unknown"),
-            diarizerModel: Self.descriptor(.diarizer, manifest)
+            diarizerModel: Self.descriptor(.diarizer, manifest),
+            echoSuppression: meetingEcho
         )
     }
 
@@ -253,6 +259,7 @@ final class AppServices {
             asrModel: Self.descriptor(.asr, manifest),
             notesGenerator: provisionalNotes,
             chapterJudge: chapterJudge,
+            configuration: .init(echoSuppression: meetingEcho),
             onUpdate: onUpdate
         )
     }

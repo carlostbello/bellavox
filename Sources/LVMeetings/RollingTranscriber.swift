@@ -565,7 +565,7 @@ public actor RollingTranscriber {
             if segment.end <= systemCovered {
                 if analysis == nil { analysis = buildAnalysis(mic: mic, system: system) }
                 if let (echo, offset) = analysis,
-                   EchoSuppression.isBleed(segment, analysis: echo, offset: offset, covered: systemCovered) {
+                   EchoSuppression.isBleed(segment, analysis: echo, offset: offset, covered: systemCovered, references: published) {
                     bleedDropped += 1
                     continue
                 }
