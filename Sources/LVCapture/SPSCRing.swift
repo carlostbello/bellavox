@@ -153,6 +153,7 @@ public struct BlockStamp: Sendable, Equatable, BitwiseCopyable {
     public var frameCount: UInt32
     public var channelCount: UInt16
     public var flags: UInt16
+    var droppedBefore = 0
 
     public init(hostTicks: UInt64, sampleRate: Double, frameCount: UInt32, channelCount: UInt16, flags: UInt16 = 0) {
         self.hostTicks = hostTicks
@@ -181,9 +182,14 @@ public final class StampedSampleRing: Sendable {
         stamps = SPSCRingBuffer<BlockStamp>(capacity: max(1, blockCapacity), zero: .empty)
     }
 
-    /// Capacity sized for `seconds` of audio, rounded up to a power of two.
+    static func supports(rate: Double, channels: Int) -> Bool {
+        (1_000...768_000).contains(rate) && (1...Int(UInt16.max)).contains(channels)
+    }
+
+    /// Capacity sized for `seconds` of audio, rounded up to a power of two and capped at 32 MiB.
     public static func sized(sampleRate: Double, channels: Int, seconds: Double) -> StampedSampleRing {
-        let wanted = max(1 << 14, Int((sampleRate * Double(max(1, channels)) * seconds).rounded(.up)))
+        let requested = sampleRate * Double(max(1, channels)) * seconds
+        let wanted = Int(min(8_388_608, max(16_384, requested.isFinite ? requested.rounded(.up) : 0)))
         var capacity = 1
         while capacity < wanted { capacity <<= 1 }
         return StampedSampleRing(sampleCapacity: capacity)
@@ -205,6 +211,8 @@ public final class StampedSampleRing: Sendable {
     /// Publishes `sampleCount` staged samples, then the stamp that describes them.
     @inline(__always)
     public func commit(sampleCount: Int, stamp: BlockStamp) {
+        var stamp = stamp
+        stamp.droppedBefore = droppedBlockCount
         samples.publish(sampleCount)
         withUnsafePointer(to: stamp) { stamps.stage($0, count: 1) }
         stamps.publish(1)

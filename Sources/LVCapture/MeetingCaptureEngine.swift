@@ -47,15 +47,16 @@ public actor MeetingCaptureEngine: MeetingCapturing, MeetingMicrophoneMuting {
     private var microphoneSelection = MicrophoneSelection()
     private var meetingMicrophoneSelection = MicrophoneSelection()
     private var micPipeline: MeetingSourcePipeline?
-    private var micObserver: (any NSObjectProtocol)?
     private var micRebuildBudget = EngineRebuildBudget()
     private var systemTap: SystemAudioTap?
+    private var attachingTapID: UUID?
+    private var attachingRateChanged = false
     private var systemPipeline: MeetingSourcePipeline?
     private var outputListener: DefaultOutputListenerToken?
     /// Incremented by start() and stop(); a device-change restart that resumes after a newer
     /// start/stop discards the producer it built instead of storing it (Neon re-review #4).
     private var generation: UInt64 = 0
-    private var systemRestartInFlight = false
+    private var restartingGeneration: UInt64?
     private var pendingSystemRefresh: SystemRefresh?
     private let halQueue = DispatchQueue(label: "app.localvoice.capture.hal")
 
@@ -63,7 +64,7 @@ public actor MeetingCaptureEngine: MeetingCapturing, MeetingMicrophoneMuting {
     public private(set) var systemAudioScope: SystemAudioScope
     public let silenceRefreshPolicy: DigitalSilenceMonitor.Policy
     /// Microphone mute state, applied on the capture queue.
-    private let micMuteGate = MeetingMuteGate()
+    private var micMuteGate = MeetingMuteGate()
     /// Number of in-place system tap refreshes in the current session (diagnostics/tests).
     public private(set) var systemTapRefreshCount = 0
 
@@ -87,13 +88,25 @@ public actor MeetingCaptureEngine: MeetingCapturing, MeetingMicrophoneMuting {
         self.eventBufferCapacity = max(1, eventBufferCapacity)
     }
 
+    deinit {
+        if let outputListener { SystemAudioTap.removeDefaultOutputListener(outputListener) }
+        sink?.finish()
+    }
+
     public func configureMicrophone(_ selection: MicrophoneSelection) {
         microphoneSelection = selection
     }
 
     public func microphoneRouteChanged(_ devices: MicrophoneDevices) async {
-        guard let host = micHost, host.device != devices.resolve(meetingMicrophoneSelection).input else { return }
-        await restartMicrophone(hostID: ObjectIdentifier(host))
+        let gen = generation
+        if let host = micHost, let device = host.device, !devices.canReuse(device, selection: meetingMicrophoneSelection) {
+            await restartMicrophone(hostID: host.id, forceRebuild: devices.serviceRestarted)
+        }
+        if devices.serviceRestarted, gen == generation, systemPipeline != nil {
+            if let outputListener { SystemAudioTap.removeDefaultOutputListener(outputListener) }
+            outputListener = nil
+            await requestSystemRefresh(.deviceChanged)
+        }
     }
 
     public func start(sources: Set<CaptureSourceID>) async throws -> AsyncStream<SourcedCaptureEvent> {
@@ -101,6 +114,7 @@ public actor MeetingCaptureEngine: MeetingCapturing, MeetingMicrophoneMuting {
         // or stop() that runs while we are suspended bumps `generation` and wins.
         generation &+= 1
         let gen = generation
+        micRebuildBudget = EngineRebuildBudget()
         await stopCurrent()
         let (stream, sink) = MeetingEventSink.make(capacity: eventBufferCapacity)
         guard gen == generation else {
@@ -109,7 +123,7 @@ public actor MeetingCaptureEngine: MeetingCapturing, MeetingMicrophoneMuting {
         }
         self.sink = sink
         meetingMicrophoneSelection = microphoneSelection
-        micMuteGate.reset() // every meeting starts unmuted
+        micMuteGate = MeetingMuteGate()
         systemTapRefreshCount = 0
         // Every step re-checks `gen` after suspending: a stop() or newer start() that ran meanwhile
         // wins, and the producer built here is torn down instead of stored (Neon review 3, #1).
@@ -180,11 +194,11 @@ public actor MeetingCaptureEngine: MeetingCapturing, MeetingMicrophoneMuting {
     /// first suspension, so a concurrent start() can never have its new producers or stream
     /// cleared by an older teardown that resumes later (Neon review 4, #1).
     private func stopCurrent() async {
-        if let micObserver { NotificationCenter.default.removeObserver(micObserver) }
-        micObserver = nil
         micHost?.stop()
         micHost = nil
         pendingSystemRefresh = nil
+        attachingTapID = nil
+        attachingRateChanged = false
         if let outputListener { SystemAudioTap.removeDefaultOutputListener(outputListener) }
         outputListener = nil
         systemTap?.stop()
@@ -230,59 +244,54 @@ public actor MeetingCaptureEngine: MeetingCapturing, MeetingMicrophoneMuting {
     }
 
     private func observeMicConfiguration(_ host: MicrophoneEngineHost) {
-        let identity = ObjectIdentifier(host)
-        micObserver = NotificationCenter.default.addObserver(
-            forName: .AVAudioEngineConfigurationChange,
-            object: host.engine,
-            queue: nil
-        ) { [weak self] _ in
+        host.observeChanges { [weak self] identity in
             guard let self else { return }
             Task { await self.restartMicrophone(hostID: identity) }
         }
     }
 
-    private func restartMicrophone(hostID: ObjectIdentifier) async {
-        guard let pipeline = micPipeline, let micHost, ObjectIdentifier(micHost) == hostID else { return }
+    private func restartMicrophone(hostID: UUID, forceRebuild: Bool = false) async {
+        guard let pipeline = micPipeline, let micHost, micHost.id == hostID else { return }
         LVLog.capture.info("meeting microphone configuration changed; restarting")
         // Selecting a non-default input makes a fresh engine post a configuration change right
         // after it starts, so rebuilding on every change loops forever. When the device is
         // unchanged, re-tap the same engine at its new format instead.
-        if let device = micHost.device, device == MicrophoneDevices.current().resolve(meetingMicrophoneSelection).input {
+        if !forceRebuild, let device = micHost.device, device == MicrophoneDevices.current().resolve(meetingMicrophoneSelection).input {
             do {
-                let ring = try micHost.restartInPlace()
+                guard let ring = try micHost.restartInPlace() else { return }
                 pipeline.emit(.deviceChanged)
                 await pipeline.attach(ring) // the assembler records the host-time gap
                 return
             } catch {
-                LVLog.capture.error("meeting microphone in-place restart failed: \(String(describing: error), privacy: .public)")
+                LVLog.capture.error("meeting microphone in-place restart failed code=\((error as NSError).code, privacy: .public)")
             }
         }
         guard micRebuildBudget.allow(at: clock.now()) else {
             LVLog.capture.error("meeting microphone kept changing configuration; stopped restarting it")
-            if let micObserver { NotificationCenter.default.removeObserver(micObserver) }
-            self.micObserver = nil
             micHost.stop()
             self.micHost = nil
             pipeline.emit(.failed(.engineStartFailed(status: -1)))
             return
         }
-        if let micObserver { NotificationCenter.default.removeObserver(micObserver) }
-        micObserver = nil
         micHost.stop()
         self.micHost = nil
         pipeline.emit(.deviceChanged)
         let gen = generation
-        do {
-            let host = MicrophoneEngineHost()
-            let ring = try host.start(device: MicrophoneDevices.current().resolve(meetingMicrophoneSelection).input)
-            await pipeline.attach(ring) // the assembler records the host-time gap
-            guard gen == generation, micPipeline === pipeline, self.micHost == nil else {
-                host.stop() // stop()/start() ran meanwhile, or another restart won: never leak a live engine
-                return
+        let outcome = await SystemRestartBackoff.microphone.run(
+            shouldContinue: { gen == self.generation && self.micPipeline === pipeline && self.micHost == nil },
+            attempt: {
+                let host = MicrophoneEngineHost()
+                let ring = try host.start(device: MicrophoneDevices.current().resolve(self.meetingMicrophoneSelection).input)
+                await pipeline.attach(ring)
+                guard gen == self.generation, self.micPipeline === pipeline, self.micHost == nil else {
+                    host.stop()
+                    return
+                }
+                self.micHost = host
+                self.observeMicConfiguration(host)
             }
-            self.micHost = host
-            observeMicConfiguration(host)
-        } catch {
+        )
+        if case .failed(let error, _) = outcome {
             let captureError = (error as? CaptureError) ?? .engineStartFailed(status: -1)
             pipeline.emit(.failed(captureError))
         }
@@ -309,9 +318,10 @@ public actor MeetingCaptureEngine: MeetingCapturing, MeetingMicrophoneMuting {
                 silencePolicy: silenceRefreshPolicy,
                 onSustainedSilence: { [weak self] in
                     guard let self else { return }
-                    Task { await self.sustainedSilenceDetected() }
+                    Task { await self.sustainedSilenceDetected(generation: gen) }
                 }
             )
+            attachingTapID = tap.id
             await pipeline.attach(ring)
             guard gen == generation, systemTap == nil else {
                 tap.stop()
@@ -319,9 +329,8 @@ public actor MeetingCaptureEngine: MeetingCapturing, MeetingMicrophoneMuting {
                 await pipeline.stop()
                 return
             }
-            systemTap = tap
             systemPipeline = pipeline
-            updateOutputListener(for: scope)
+            await adoptSystemTap(tap, scope: scope)
         } catch {
             tap.stop()
             guard gen == generation else { return }
@@ -331,13 +340,25 @@ public actor MeetingCaptureEngine: MeetingCapturing, MeetingMicrophoneMuting {
         }
     }
 
+    private func adoptSystemTap(_ tap: SystemAudioTap, scope: SystemAudioScope) async {
+        systemTap = tap
+        attachingTapID = nil
+        updateOutputListener(for: scope)
+        if attachingRateChanged {
+            attachingRateChanged = false
+            await requestSystemRefresh(.deviceChanged)
+        } else if scope != systemAudioScope {
+            await requestSystemRefresh(.inPlace)
+        }
+    }
+
     /// Installs (or removes) the default-output listener to match the scope.
     private func updateOutputListener(for scope: SystemAudioScope) {
         if scope.followsDefaultOutput {
             guard outputListener == nil else { return }
-            outputListener = SystemAudioTap.addDefaultOutputListener(queue: halQueue) { [weak self] in
+            outputListener = SystemAudioTap.addDefaultOutputListener(queue: halQueue) { [weak self] listenerID in
                 guard let self else { return }
-                Task { await self.defaultOutputChanged() }
+                Task { await self.defaultOutputChanged(listenerID: listenerID) }
             }
         } else if let outputListener {
             SystemAudioTap.removeDefaultOutputListener(outputListener)
@@ -347,7 +368,8 @@ public actor MeetingCaptureEngine: MeetingCapturing, MeetingMicrophoneMuting {
 }
 
 extension MeetingCaptureEngine {
-    fileprivate func defaultOutputChanged() async {
+    fileprivate func defaultOutputChanged(listenerID: UUID) async {
+        guard outputListener?.id == listenerID else { return }
         await requestSystemRefresh(.deviceChanged)
     }
 
@@ -355,13 +377,17 @@ extension MeetingCaptureEngine {
     /// opens the headset mic). The running IOProc stamps blocks with the old rate, so rebuild
     /// break-before-make; the assembler records the host-time gap. Ignored for a stale tap.
     fileprivate func systemSampleRateChanged(tapID: UUID) async {
+        if attachingTapID == tapID {
+            attachingRateChanged = true
+            return
+        }
         guard let current = systemTap, current.id == tapID else { return }
         LVLog.capture.info("system audio device sample rate changed; restarting tap")
         await requestSystemRefresh(.deviceChanged)
     }
 
-    fileprivate func sustainedSilenceDetected() async {
-        guard systemTap != nil else { return }
+    fileprivate func sustainedSilenceDetected(generation: UInt64) async {
+        guard generation == self.generation, systemTap != nil else { return }
         LVLog.capture.info("system audio digitally silent; refreshing tap in place")
         await requestSystemRefresh(.inPlace)
     }
@@ -370,14 +396,15 @@ extension MeetingCaptureEngine {
     /// at a time, re-run once if more requests arrived meanwhile. A pending device change wins
     /// over an in-place refresh.
     private func requestSystemRefresh(_ kind: SystemRefresh) async {
-        if systemRestartInFlight {
+        let gen = generation
+        if restartingGeneration == gen {
             pendingSystemRefresh = kind.merged(with: pendingSystemRefresh)
             return
         }
-        systemRestartInFlight = true
-        defer { systemRestartInFlight = false }
+        restartingGeneration = gen
+        defer { if restartingGeneration == gen { restartingGeneration = nil } }
         var next: SystemRefresh? = kind
-        while let current = next {
+        while gen == generation, let current = next {
             pendingSystemRefresh = nil
             switch current {
             case .deviceChanged: await restartSystemAudioOnce()
@@ -402,7 +429,8 @@ extension MeetingCaptureEngine {
         let outcome = await SystemRestartBackoff.systemAudio.run(
             shouldContinue: { gen == self.generation && self.systemPipeline === pipeline },
             attempt: { () throws -> Bool in
-                let tap = self.makeSystemTap(scope: self.systemAudioScope)
+                let scope = self.systemAudioScope
+                let tap = self.makeSystemTap(scope: scope)
                 let ring: StampedSampleRing
                 do {
                     ring = try tap.start()
@@ -410,12 +438,13 @@ extension MeetingCaptureEngine {
                     tap.stop()
                     throw error
                 }
+                self.attachingTapID = tap.id
                 await pipeline.attach(ring)
                 guard gen == self.generation, self.systemPipeline === pipeline else {
                     tap.stop() // the meeting stopped (or restarted) while we were attaching
                     return false
                 }
-                self.systemTap = tap
+                await self.adoptSystemTap(tap, scope: scope)
                 return true
             }
         )
@@ -441,15 +470,15 @@ extension MeetingCaptureEngine {
         let tap = makeSystemTap(scope: scope)
         do {
             let ring = try tap.start()
+            attachingTapID = tap.id
             await pipeline.attach(ring)
             guard gen == generation, systemPipeline === pipeline, systemTap === old else {
                 tap.stop() // stopped, restarted or rebuilt by a device change meanwhile
                 return
             }
-            systemTap = tap
             old.stop()
             systemTapRefreshCount += 1
-            updateOutputListener(for: scope)
+            await adoptSystemTap(tap, scope: scope)
         } catch {
             tap.stop()
             LVLog.capture.error("system audio in-place refresh failed; keeping the current tap")
@@ -524,6 +553,8 @@ final class MeetingSourcePipeline: @unchecked Sendable {
     func stop() async {
         await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
             queue.async {
+                defer { done.resume() }
+                guard !self.stopped else { return }
                 self.drainOnQueue()
                 do {
                     self.forward(try self.assembler.flush())
@@ -534,7 +565,6 @@ final class MeetingSourcePipeline: @unchecked Sendable {
                 self.timer = nil
                 self.ring = nil
                 self.stopped = true
-                done.resume()
             }
         }
     }
@@ -569,6 +599,7 @@ final class MeetingSourcePipeline: @unchecked Sendable {
 /// Retry schedule for rebuilding a capture source after a device change: one immediate attempt,
 /// then one retry after each delay (default 250 ms, 500 ms, 1 s).
 struct SystemRestartBackoff: Sendable {
+    static let microphone = SystemRestartBackoff(delays: [.milliseconds(100), .milliseconds(250), .milliseconds(500)])
     static let systemAudio = SystemRestartBackoff(delays: [.milliseconds(250), .milliseconds(500), .milliseconds(1000)])
 
     let delays: [Duration]

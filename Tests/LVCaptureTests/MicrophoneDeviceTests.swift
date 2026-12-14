@@ -8,6 +8,13 @@ import Testing
     private let virtual = MicrophoneDevice(id: "virtual", name: "Loopback", transport: .virtual, audioID: 4)
     private let phone = MicrophoneDevice(id: "phone", name: "iPhone", transport: .continuity, audioID: 5)
 
+    @Test func serviceRestartInvalidatesEvenAnIdenticalDevice() {
+        var devices = MicrophoneDevices(inputs: [builtIn], defaultUID: builtIn.id, lidClosed: false)
+        #expect(devices.canReuse(builtIn, selection: .init()))
+        devices.serviceRestarted = true
+        #expect(!devices.canReuse(builtIn, selection: .init()))
+    }
+
     @Test func systemDefaultAndUIDSelection() {
         let sameName = MicrophoneDevice(id: "usb-2", name: usb.name, transport: .other, audioID: 6)
         let devices = MicrophoneDevices(inputs: [builtIn, usb, sameName], defaultUID: builtIn.id, lidClosed: false)

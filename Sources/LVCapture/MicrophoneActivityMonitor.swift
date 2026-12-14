@@ -120,18 +120,7 @@ public struct ActiveMicrophoneProbe: ActiveMicrophoneProbing {
     }
 
     static func processObjects() -> [AudioObjectID]? {
-        let system = AudioObjectID(kAudioObjectSystemObject)
-        var address = address(kAudioHardwarePropertyProcessObjectList)
-        var size: UInt32 = 0
-        guard AudioObjectGetPropertyDataSize(system, &address, 0, nil, &size) == noErr else { return nil }
-        guard size >= MemoryLayout<AudioObjectID>.size else { return [] }
-        var objects = [AudioObjectID](repeating: AudioObjectID(kAudioObjectUnknown), count: Int(size) / MemoryLayout<AudioObjectID>.size)
-        let status = objects.withUnsafeMutableBytes { buffer in
-            AudioObjectGetPropertyData(system, &address, 0, nil, &size, buffer.baseAddress!)
-        }
-        guard status == noErr else { return nil }
-        // The list can shrink between the size and data calls.
-        return Array(objects.prefix(Int(size) / MemoryLayout<AudioObjectID>.size))
+        AudioObjectList.read(selector: kAudioHardwarePropertyProcessObjectList)
     }
 
     private static func uint32(_ object: AudioObjectID, _ selector: AudioObjectPropertySelector) -> UInt32? {
