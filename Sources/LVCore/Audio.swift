@@ -46,9 +46,11 @@ public struct MuteRange: Sendable, Codable, Hashable {
 public struct PCMChunk: Sendable {
     public let samples: [Float]
     public let start: HostTime
-    public init(samples: [Float], start: HostTime) {
+    public let intentionallySilent: Bool
+    public init(samples: [Float], start: HostTime, intentionallySilent: Bool = false) {
         self.samples = samples
         self.start = start
+        self.intentionallySilent = intentionallySilent
     }
     public var duration: Double { Double(samples.count) / CanonicalAudio.sampleRate }
 }
@@ -70,6 +72,8 @@ public struct AudioSpan: Sendable {
     }
 
     public var duration: Double { Double(samples.count) / CanonicalAudio.sampleRate }
+    /// For a contiguous span, host time immediately after its last sample.
+    public var contiguousEnd: HostTime { start.adding(seconds: duration) }
     public var isEmpty: Bool { samples.isEmpty }
 }
 

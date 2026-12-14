@@ -131,6 +131,12 @@ public enum EchoBleedLabel: String, Sendable, Codable, Equatable {
     case localSpeech
 }
 
+public enum EchoSpeechEvidence: Sendable, Equatable {
+    case bleed
+    case local
+    case uncertain
+}
+
 public struct EchoBleedDecision: Sendable, Equatable {
     public enum Reason: String, Sendable, Codable, Equatable {
         /// Fewer than `minActiveSystemFrames` active system frames near the segment.
@@ -162,6 +168,21 @@ public struct EchoBleedDecision: Sendable, Equatable {
     public let localFrames: Int
 
     public var isBleed: Bool { label == .bleed }
+
+    /// Group-level evidence. Individual sentences still benefit from the stricter local veto.
+    public var speechEvidence: EchoSpeechEvidence {
+        switch reason {
+        case .noSystemActivity: return activeFrames > 0 ? .local : .uncertain
+        case .outOfRange, .lowCoupling, .belowNoiseFloor: return .uncertain
+        case .localEnergy, .explainedBySystem:
+            guard activeFrames > 0 else { return .uncertain }
+            let share = Double(localFrames) / Double(activeFrames)
+            if share >= 0.5 || hasLocalBurst { return .local }
+            return share <= 0.2 ? .bleed : .uncertain
+        }
+    }
+
+    public let hasLocalBurst: Bool
 }
 
 /// A microphone segment to classify, in seconds on the shared timeline.
@@ -213,6 +234,8 @@ public enum EchoBleedClassifier {
         /// Below this lag-search correlation the bleed model is not trusted.
         public var minCoupling: Float = 0.2
         public var suppressPostMuteCopies = false
+        /// Opt-in grouped transcript reconciliation. The legacy binary classifier is unchanged.
+        public var reconcileTranscriptEcho = false
 
         public init() {}
 
@@ -451,18 +474,28 @@ public struct EchoBleedAnalysis: Sendable {
         }
 
         var localFrames = 0
+        var recentLocal: [Int] = []
+        var hasLocalBurst = false
+        let burstWindow = max(1, Int((1 / frameSeconds).rounded()))
+        let burstMinimum = max(1, Int((0.5 / frameSeconds).rounded()))
         for t in first..<last where mic[t] >= activeThreshold {
-            if mic[t] > max(noiseFloor, remote(t) + gain) + p.localMarginDB { localFrames += 1 }
+            guard mic[t] > max(noiseFloor, remote(t) + gain) + p.localMarginDB else { continue }
+            localFrames += 1
+            if !hasLocalBurst {
+                recentLocal.removeAll { $0 <= t - burstWindow }
+                recentLocal.append(t)
+                hasLocalBurst = recentLocal.count >= burstMinimum
+            }
         }
 
         if localFrames >= p.minLocalFrames {
-            return decision(.localSpeech, .localEnergy, lag: lag, gain: gain, floor: noiseFloor, active: activeFrames, local: localFrames)
+            return decision(.localSpeech, .localEnergy, lag: lag, gain: gain, floor: noiseFloor, active: activeFrames, local: localFrames, burst: hasLocalBurst)
         }
         let reason: EchoBleedDecision.Reason = activeFrames == 0 ? .belowNoiseFloor : .explainedBySystem
-        return decision(.bleed, reason, lag: lag, gain: gain, floor: noiseFloor, active: activeFrames, local: localFrames)
+        return decision(.bleed, reason, lag: lag, gain: gain, floor: noiseFloor, active: activeFrames, local: localFrames, burst: hasLocalBurst)
     }
 
-    private func decision(_ label: EchoBleedLabel, _ reason: EchoBleedDecision.Reason, lag: EchoBleedClassifier.LagEstimate, gain: Float, floor: Float, active: Int, local: Int) -> EchoBleedDecision {
-        EchoBleedDecision(label: label, reason: reason, lagFrames: lag.lagFrames, coupling: lag.coupling, bleedGainDB: gain, noiseFloorDB: floor, activeFrames: active, localFrames: local)
+    private func decision(_ label: EchoBleedLabel, _ reason: EchoBleedDecision.Reason, lag: EchoBleedClassifier.LagEstimate, gain: Float, floor: Float, active: Int, local: Int, burst: Bool = false) -> EchoBleedDecision {
+        EchoBleedDecision(label: label, reason: reason, lagFrames: lag.lagFrames, coupling: lag.coupling, bleedGainDB: gain, noiseFloorDB: floor, activeFrames: active, localFrames: local, hasLocalBurst: burst)
     }
 }

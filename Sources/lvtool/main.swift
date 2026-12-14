@@ -1,6 +1,7 @@
 // lvtool: headless CLI. Bundled as BellaVox.app/Contents/MacOS/lvtool, where it serves as the
-// read-only stdio MCP server (`lvtool mcp`) and read-only meetings/search CLI; the asset,
-// transcription and benchmark commands are developer verification tools.
+// read-only stdio MCP server (`lvtool mcp`), read-only meetings/search CLI, and opt-in
+// desktop control client. The asset, transcription and benchmark commands are
+// developer verification tools.
 // Exit codes (docs/implementation-plan.md §7): 0 pass, 2 assertion failed, 3 model missing,
 // 4 hash/size mismatch, 5 unexpected file, 6 model failed to load, 64 usage.
 //
@@ -23,6 +24,7 @@ commands:
   bench         [options]              (see `lvtool bench --help`)
   search        <query> [options]      (see `lvtool search --help`)
   meetings      list|show|chapters|notes|search   read-only meetings CLI (see `lvtool meetings --help`)
+  control       status|open           opt-in desktop control (see `lvtool control --help`)
   mcp           [--root <dir>]         read-only MCP server on stdin/stdout (see `lvtool mcp --help`)
 
 environment:
@@ -53,6 +55,8 @@ case "search":
     exitStatus = await SearchCommand.run(subcommandArguments)
 case "meetings":
     exitStatus = await MeetingsCommand.run(subcommandArguments)
+case "control":
+    exitStatus = await ControlCommand.run(subcommandArguments)
 case "mcp":
     exitStatus = await MCPCommand.run(subcommandArguments)
 case "help", "-h", "--help":

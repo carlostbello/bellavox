@@ -186,3 +186,41 @@ Identical highly correlated simultaneous speech can still be mistaken for a copy
 by default, compare consenting headphone/speakerphone calls with short replies, real mute and
 route changes; independently annotate both sources. Don't widen deletion rules to compensate for
 words the recognizer never emitted.
+
+## Speakerphone Lab
+
+The follow-up experiment uses the same fixtures, pins and marker scoring. With the setup above, run
+
+```sh
+LV_ECHO_RAW=0 LV_ECHO_EXPERIMENT=0 LV_ECHO_PARITY=1 LV_ECHO_REPLAY=1 swift test \
+  -Xswiftc -plugin-path -Xswiftc /Library/Developer/CommandLineTools/usr/lib/swift/host/plugins/testing \
+  --filter SpeakerphoneReplayTests
+```
+
+Enable **Labs → Reduce speakerphone duplicates** before recording. To revert, disable it and
+remove any environment overrides. Existing transcripts stay as published. The earlier
+post-mute experiment is independent and was disabled for this arm.
+
+Like Hex, the Lab groups nearby sentences (up to 700 ms apart) and checks ordered words.
+BellaVox protects local acoustic evidence even when the words match. For uncertain evidence
+it uses a lag-aligned comparison allowing a single plural variation. Rolling transcription
+can reconsider the last 30 seconds when system evidence arrives. Retraction resets affected
+readers. Finalization decodes the microphone again with the full reference, adding ASR cost.
+See `SegmentBuilder.swift`, `RollingTranscriber.swift` and `MeetingFinalizer.swift` under
+`Sources/LVMeetings`. This filters transcript entries. It cannot cancel feedback, recover
+words missing from recognition or identify a person.
+
+| Measure | Build 164 | Earlier experiment | Speakerphone Lab |
+|---|---:|---:|---:|
+| Wrong-track copies across 22 mixes, lower is better | 11 | 6 | 7 |
+| Local turns retained out of 13 | 5 | 5 | 5 |
+| Deliberate repeat proxies retained out of 2 | 1 | 1 | 2 |
+
+Draft, final after live and standalone final agreed on these measures. The Lab removed all
+four ordinary post-mute copies and the copy preceding a separate Yes. One extra copy survived
+in the quiet/soft group compared with stock. Seven copies remained across quiet/soft
+overlap (3), overlapping replies (3) and a mid-phrase dropout (1). Controls, strong double-talk
+and the three basic bleed/offset cases had no copies. All three clipping probes had no mic
+text and system markers remained intact. Eight quiet or short overlapping turns were already
+missing in raw ASR. The two repeat proxies use the same waveform and do not establish safety
+for real replies. Keep the Lab opt-in pending independently labelled speakerphone calls.

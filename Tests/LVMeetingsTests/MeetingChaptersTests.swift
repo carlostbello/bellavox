@@ -80,6 +80,21 @@ private func lines(_ topic: String, from: Double, to: Double) -> [MeetingTranscr
         #expect(detector.chapters == [MeetingChapter(id: "chapter-0", title: "Kickoff", startSeconds: 0, endSeconds: 360)])
     }
 
+    @Test func shiftSnapsToFirstPauseClearOfOverlappingSpeech() {
+        var detector = MeetingChapterDetector()
+        detector.ingest([
+            MeetingTranscriptLine(start: 0, end: 5, text: "Budget"),
+            MeetingTranscriptLine(start: 176, end: 184, text: "Last budget question"),
+            MeetingTranscriptLine(start: 181, end: 187, text: "Answer over the question"),
+            MeetingTranscriptLine(start: 193, end: 205, text: "Hiring"),
+        ], settledThrough: 360)
+        detector.apply(.newChapter(title: "Budget"), to: detector.nextWindow()!)
+        detector.apply(.newChapter(title: "Hiring"), to: detector.nextWindow()!)
+        #expect(detector.chapters.map(\.startSeconds) == [0, 193])
+        #expect(detector.chapters.map(\.endSeconds) == [193, 360])
+        #expect(detector.chapters.last?.id == MeetingChapter.stableID(startSeconds: 193))
+    }
+
     @Test func modelUnavailableThroughoutYieldsNoChapters() {
         var detector = MeetingChapterDetector()
         detector.ingest(lines("x", from: 0, to: 1000), settledThrough: 1000)
@@ -212,6 +227,7 @@ private func lines(_ topic: String, from: Double, to: Double) -> [MeetingTranscr
         let header = try JSONDecoder().decode(MeetingHeader.self, from: legacy)
         #expect(header.title == "Weekly sync")
         #expect(header.notes == nil && header.chapters == nil && header.calendar == nil)
+        #expect(object["tags"] == nil && header.tags == nil)
     }
 
     @Test func intelligenceFieldsRoundTrip() throws {
@@ -219,8 +235,17 @@ private func lines(_ topic: String, from: Double, to: Double) -> [MeetingTranscr
         header.calendar = MeetingCalendarContext(eventIdentifier: "e", title: "Sync", attendees: [MeetingAttendee(name: "Ada", email: "ada@example.com")], start: Date(timeIntervalSince1970: 0), end: Date(timeIntervalSince1970: 1800), provider: .googleMeet, joinURL: URL(string: "https://meet.google.com/abc-defg-hij"))
         header.notes = MeetingNotes(title: "Plan", summary: "We planned.", generatedAt: Date(timeIntervalSince1970: 10), isProvisional: false)
         header.chapters = [MeetingChapter(id: "chapter-0", title: "Plan", startSeconds: 0, endSeconds: 180, summary: nil)]
+        header.tags = ["Planning", "Team sync"]
         let data = try JSONEncoder().encode(header)
         #expect(try JSONDecoder().decode(MeetingHeader.self, from: data) == header)
+    }
+
+    @Test func tagsNormalizeAndCapAtTwentyDistinctLabels() {
+        let tags = MeetingHeader.normalizedTags(["  Team\n sync ", "TEAM SYNC", " ", "Roadmap"]
+            + (1...25).map { "Tag \($0)" })
+        #expect(tags.count == 20)
+        #expect(Array(tags.prefix(3)) == ["Team sync", "Roadmap", "Tag 1"])
+        #expect(tags.last == "Tag 18")
     }
 
     @Test func sessionStoresCalendarAndLiveIntelligence() async throws {

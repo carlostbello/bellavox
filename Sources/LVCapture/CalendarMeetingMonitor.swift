@@ -1,6 +1,7 @@
 import EventKit
 import Foundation
 import LVCore
+import Synchronization
 
 public enum CalendarAccess: String, Sendable, Equatable {
     case notDetermined
@@ -30,8 +31,11 @@ public struct CalendarEventRecord: Sendable, Equatable {
     /// Truncated to `maximumNotesBytes` UTF-8 bytes on a character boundary.
     public var notes: String?
     public var attendees: [MeetingAttendee]
+    public var calendarID: String?
+    public var isFree: Bool
+    public var currentUserUnanswered: Bool
 
-    public init(identifier: String, title: String, start: Date, end: Date, isAllDay: Bool = false, isCancelled: Bool = false, currentUserDeclined: Bool = false, url: URL? = nil, location: String? = nil, notes: String? = nil, attendees: [MeetingAttendee] = []) {
+    public init(identifier: String, title: String, start: Date, end: Date, isAllDay: Bool = false, isCancelled: Bool = false, currentUserDeclined: Bool = false, url: URL? = nil, location: String? = nil, notes: String? = nil, attendees: [MeetingAttendee] = [], calendarID: String? = nil, isFree: Bool = false, currentUserUnanswered: Bool = false) {
         self.identifier = identifier
         self.title = title
         self.start = start
@@ -43,6 +47,9 @@ public struct CalendarEventRecord: Sendable, Equatable {
         self.location = location
         self.notes = notes.map { Self.truncate($0, maxBytes: Self.maximumNotesBytes) }
         self.attendees = attendees
+        self.calendarID = calendarID
+        self.isFree = isFree
+        self.currentUserUnanswered = currentUserUnanswered
     }
 
     /// Longest prefix of whole characters whose UTF-8 encoding fits in `maxBytes`.
@@ -60,6 +67,18 @@ public struct CalendarEventRecord: Sendable, Equatable {
     }
 }
 
+public struct MeetingCalendarChoice: Sendable, Identifiable {
+    public let id: String
+    public let title: String
+    public let account: String
+
+    public init(id: String, title: String, account: String) {
+        self.id = id
+        self.title = title
+        self.account = account
+    }
+}
+
 /// Calendar seam. The EventKit implementation never prompts except from `requestAccess()`.
 public protocol CalendarEventProviding: Sendable {
     func access() -> CalendarAccess
@@ -67,13 +86,18 @@ public protocol CalendarEventProviding: Sendable {
     func requestAccess() async -> CalendarAccess
     /// Events overlapping `[start, end)`. Empty without full access.
     func events(from start: Date, to end: Date) async -> [CalendarEventRecord]
+    func calendars() -> [MeetingCalendarChoice]
+}
+
+public extension CalendarEventProviding {
+    func calendars() -> [MeetingCalendarChoice] { [] }
 }
 
 /// `EKEventStore`-backed provider.
 ///
 /// `@unchecked Sendable`: the only stored property is an `EKEventStore`, used solely through
 /// `authorizationStatus` (a class method), `requestFullAccessToEvents` and synchronous
-/// `events(matching:)` fetches, which EventKit documents as safe from any thread.
+/// calendar and event fetches.
 public final class EventKitCalendarProvider: CalendarEventProviding, @unchecked Sendable {
     private let store: EKEventStore
 
@@ -99,6 +123,13 @@ public final class EventKitCalendarProvider: CalendarEventProviding, @unchecked 
         guard access() == .granted, end > start else { return [] }
         let predicate = store.predicateForEvents(withStart: start, end: end, calendars: nil)
         return store.events(matching: predicate).compactMap(Self.record)
+    }
+
+    public func calendars() -> [MeetingCalendarChoice] {
+        guard access() == .granted else { return [] }
+        return store.calendars(for: .event).map {
+            MeetingCalendarChoice(id: $0.calendarIdentifier, title: $0.title, account: $0.source.title)
+        }
     }
 
     static func map(_ status: EKAuthorizationStatus) -> CalendarAccess {
@@ -135,7 +166,12 @@ public final class EventKitCalendarProvider: CalendarEventProviding, @unchecked 
             url: event.url,
             location: event.location,
             notes: event.hasNotes ? event.notes : nil,
-            attendees: attendees
+            attendees: attendees,
+            calendarID: event.calendar?.calendarIdentifier,
+            isFree: event.availability == .free,
+            currentUserUnanswered: participants.contains {
+                $0.isCurrentUser && $0.url != organizerURL && $0.participantStatus == .pending
+            }
         )
     }
 
@@ -150,7 +186,24 @@ public final class EventKitCalendarProvider: CalendarEventProviding, @unchecked 
 ///
 /// Only non-all-day, non-cancelled events the user has not declined are considered. The call
 /// provider and join link come from the event URL, then location, then (bounded) notes.
-public struct CalendarMeetingMonitor: Sendable {
+public final class CalendarMeetingMonitor: Sendable {
+    public struct Filters: Sendable, Equatable {
+        public var excludedCalendarIDs: Set<String> = []
+        public var hideFreeEvents = false
+        public var hideUnansweredInvites = false
+
+        public init(excludedCalendarIDs: Set<String> = [], hideFreeEvents: Bool = false, hideUnansweredInvites: Bool = false) {
+            self.excludedCalendarIDs = excludedCalendarIDs
+            self.hideFreeEvents = hideFreeEvents
+            self.hideUnansweredInvites = hideUnansweredInvites
+        }
+
+        func includes(_ record: CalendarEventRecord) -> Bool {
+            if let id = record.calendarID, excludedCalendarIDs.contains(id) { return false }
+            return !(hideFreeEvents && record.isFree) && !(hideUnansweredInvites && record.currentUserUnanswered)
+        }
+    }
+
     public struct Configuration: Sendable, Equatable {
         /// A detected call can match an event starting up to this far in the future.
         public var earlyJoin: TimeInterval
@@ -163,6 +216,7 @@ public struct CalendarMeetingMonitor: Sendable {
     }
 
     private let provider: any CalendarEventProviding
+    private let filters = Mutex(Filters())
     public let configuration: Configuration
 
     public init(provider: any CalendarEventProviding = EventKitCalendarProvider(), configuration: Configuration = Configuration()) {
@@ -174,10 +228,28 @@ public struct CalendarMeetingMonitor: Sendable {
 
     public func requestAccess() async -> CalendarAccess { await provider.requestAccess() }
 
+    public func calendars() -> [MeetingCalendarChoice] {
+        guard access() == .granted else { return [] }
+        return provider.calendars().sorted {
+            ($0.account, $0.title, $0.id) < ($1.account, $1.title, $1.id)
+        }
+    }
+
+    public func updateFilters(_ filters: Filters) {
+        self.filters.withLock { $0 = filters }
+    }
+
+    public static func isReminderCandidate(_ meeting: MeetingCalendarContext, now: Date, lead: AppSettings.CalendarReminderLead) -> Bool {
+        let untilStart = meeting.start.timeIntervalSince(now)
+        return meeting.joinURL != nil && meeting.end > now && (-60...lead.seconds).contains(untilStart)
+    }
+
     /// Eligible meetings overlapping `[now - overrun, now + horizon]`, ordered by start time.
     public func upcomingMeetings(now: Date, horizon: TimeInterval = 60 * 60) async -> [MeetingCalendarContext] {
         let records = await provider.events(from: now.addingTimeInterval(-configuration.overrun), to: now.addingTimeInterval(max(horizon, configuration.earlyJoin)))
+        let filters = self.filters.withLock { $0 }
         return records
+            .filter(filters.includes)
             .compactMap(Self.context(from:))
             .filter { $0.end > now.addingTimeInterval(-configuration.overrun) }
             .sorted { ($0.start, $0.eventIdentifier) < ($1.start, $1.eventIdentifier) }

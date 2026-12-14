@@ -49,6 +49,7 @@ public actor MeetingCaptureEngine: MeetingCapturing, MeetingMicrophoneMuting {
     private var micPipeline: MeetingSourcePipeline?
     private var micRebuildBudget = EngineRebuildBudget()
     private var systemTap: SystemAudioTap?
+    private var startingCapture = false
     private var attachingTapID: UUID?
     private var attachingRateChanged = false
     private var systemPipeline: MeetingSourcePipeline?
@@ -65,6 +66,7 @@ public actor MeetingCaptureEngine: MeetingCapturing, MeetingMicrophoneMuting {
     public let silenceRefreshPolicy: DigitalSilenceMonitor.Policy
     /// Microphone mute state, applied on the capture queue.
     private var micMuteGate = MeetingMuteGate()
+    public nonisolated let dictationExclusion = DictationExclusion()
     /// Number of in-place system tap refreshes in the current session (diagnostics/tests).
     public private(set) var systemTapRefreshCount = 0
 
@@ -114,6 +116,8 @@ public actor MeetingCaptureEngine: MeetingCapturing, MeetingMicrophoneMuting {
         // or stop() that runs while we are suspended bumps `generation` and wins.
         generation &+= 1
         let gen = generation
+        startingCapture = true
+        defer { if gen == generation { startingCapture = false } }
         micRebuildBudget = EngineRebuildBudget()
         await stopCurrent()
         let (stream, sink) = MeetingEventSink.make(capacity: eventBufferCapacity)
@@ -139,6 +143,7 @@ public actor MeetingCaptureEngine: MeetingCapturing, MeetingMicrophoneMuting {
 
     public func stop() async {
         generation &+= 1
+        startingCapture = false
         await stopCurrent()
     }
 
@@ -175,13 +180,17 @@ public actor MeetingCaptureEngine: MeetingCapturing, MeetingMicrophoneMuting {
 
     // MARK: System audio scope / refresh
 
-    /// Changes the system-audio scope. While system audio is recording, the tap is rebuilt in
-    /// place with the new scope; if that fails the previous tap keeps running.
-    public func setSystemAudioScope(_ scope: SystemAudioScope) async {
-        guard scope != systemAudioScope else { return }
+    /// Application scope can be selected only while idle. Other scopes support live rebuilds.
+    @discardableResult
+    public func setSystemAudioScope(_ scope: SystemAudioScope) async -> Bool {
+        guard scope != systemAudioScope else { return true }
+        // Pin application scope for the entire session, including tap setup and recovery.
+        if scope.isApplicationScoped || systemAudioScope.isApplicationScoped {
+            guard sink == nil, !startingCapture else { return false }
+        }
         systemAudioScope = scope
-        guard systemTap != nil else { return }
-        await requestSystemRefresh(.inPlace)
+        if systemTap != nil { await requestSystemRefresh(.inPlace) }
+        return true
     }
 
     /// Rebuilds the system tap in place (make-before-break) without dropping audio.
@@ -222,8 +231,10 @@ public actor MeetingCaptureEngine: MeetingCapturing, MeetingMicrophoneMuting {
             try await MicrophoneEngineHost.ensureMicrophonePermission()
             guard gen == generation else { return }
             let host = MicrophoneEngineHost()
+            let exclusion = dictationExclusion.newMeeting(at: clock.now())
             let ring = try host.start(device: MicrophoneDevices.current().resolve(meetingMicrophoneSelection).input)
-            let pipeline = MeetingSourcePipeline(source: .microphone, sink: sink, clock: clock, muteGate: micMuteGate)
+            let pipeline = MeetingSourcePipeline(source: .microphone, sink: sink, clock: clock, muteGate: micMuteGate,
+                                                 exclusion: exclusion)
             await pipeline.attach(ring)
             guard gen == generation, micHost == nil else {
                 host.stop()
@@ -495,6 +506,7 @@ final class MeetingSourcePipeline: @unchecked Sendable {
     private let clock: any HostClock
     private let assembler = CanonicalStreamAssembler()
     private let muteGate: MeetingMuteGate?
+    private let exclusion: MeetingMuteGate?
     private var silenceMonitor: DigitalSilenceMonitor?
     private let onSustainedSilence: (@Sendable () -> Void)?
     private var ring: StampedSampleRing?
@@ -506,6 +518,7 @@ final class MeetingSourcePipeline: @unchecked Sendable {
         sink: MeetingEventSink,
         clock: any HostClock,
         muteGate: MeetingMuteGate? = nil,
+        exclusion: MeetingMuteGate? = nil,
         silencePolicy: DigitalSilenceMonitor.Policy = .disabled,
         onSustainedSilence: (@Sendable () -> Void)? = nil
     ) {
@@ -513,6 +526,7 @@ final class MeetingSourcePipeline: @unchecked Sendable {
         self.sink = sink
         self.clock = clock
         self.muteGate = muteGate
+        self.exclusion = exclusion
         self.silenceMonitor = silencePolicy.enabled && onSustainedSilence != nil ? DigitalSilenceMonitor(policy: silencePolicy) : nil
         self.onSustainedSilence = onSustainedSilence
         self.queue = DispatchQueue(label: "app.localvoice.capture.meeting.\(source.rawValue)", qos: .userInitiated)
@@ -585,7 +599,8 @@ final class MeetingSourcePipeline: @unchecked Sendable {
             switch event {
             case .samples(let samples, let start, _):
                 let gated = muteGate?.apply(samples, start: start) ?? samples
-                emit(.audio(PCMChunk(samples: gated, start: start)))
+                let output = exclusion?.apply(gated, start: start) ?? gated
+                emit(.audio(PCMChunk(samples: output, start: start, intentionallySilent: exclusion?.isMuted == true)))
                 if silenceMonitor?.observe(samples) == true {
                     onSustainedSilence?()
                 }

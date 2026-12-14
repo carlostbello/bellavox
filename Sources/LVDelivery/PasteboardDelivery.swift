@@ -41,10 +41,11 @@ public actor PasteboardDelivery: TextDelivering {
     }
 
     public func deliver(_ text: String, job: JobID, to target: DeliveryTarget, isCurrent: @escaping @Sendable () async -> Bool) async -> DeliveryOutcome {
-        await deliver(text, job: job, to: target, isCurrent: isCurrent, onPastePosted: {})
+        await deliver(text, job: job, to: target, allowCorrectionLearning: true, isCurrent: isCurrent, onPastePosted: {})
     }
 
     public func deliver(_ text: String, job: JobID, to target: DeliveryTarget,
+                        allowCorrectionLearning: Bool,
                         isCurrent: @escaping @Sendable () async -> Bool,
                         onPastePosted: @escaping @Sendable () async -> Void) async -> DeliveryOutcome {
         await acquire()
@@ -52,7 +53,10 @@ public actor PasteboardDelivery: TextDelivering {
         let paster = self.paster
         let (outcome, next) = await paster.deliver(
             text, to: target, after: continuation, isCurrent: isCurrent, onPastePosted: onPastePosted,
-            onInserted: { [correctionWatch] inserted in correctionWatch?.posted(inserted, pid: target.pid) }
+            onInserted: { [correctionWatch] inserted in
+                if allowCorrectionLearning { correctionWatch?.posted(inserted, pid: target.pid) }
+                else { correctionWatch?.supersede() }
+            }
         )
         if outcome == .pasted { continuation = next }
         LVLog.delivery.info("delivery job=\(job.description, privacy: .public) outcome=\(Self.describe(outcome), privacy: .public)")

@@ -42,7 +42,7 @@ public enum TranscriptExporter {
     // MARK: Markdown
 
     public static func markdown(_ model: MeetingDocumentModel) -> String {
-        var out = "# \(model.header.title)\n\n"
+        var out = tagFrontMatter(model.header) + "# \(model.header.title)\n\n"
         out += "Recorded \(isoDate(model.header.createdAt))\n\n"
         if !model.saturatedSources.isEmpty {
             let names = model.saturatedSources.map(MeetingDocumentModel.sourceBadge).joined(separator: ", ")
@@ -53,6 +53,14 @@ public enum TranscriptExporter {
             out += "\(row.text)\n\n"
         }
         return out
+    }
+
+    static func tagFrontMatter(_ header: MeetingHeader) -> String {
+        guard let tags = header.tags, !tags.isEmpty,
+              let encoded = try? JSONEncoder().encode(tags) else { return "" }
+        // A JSON array of quoted strings is also a YAML flow sequence.
+        let yaml = String(decoding: encoded, as: UTF8.self).replacingOccurrences(of: "<", with: "\\u003c")
+        return "---\ntags: \(yaml)\n---\n\n"
     }
 
     // MARK: SRT
@@ -135,6 +143,7 @@ public enum TranscriptExporter {
         let schemaVersion: Int
         let meetingID: String
         let title: String
+        let tags: [String]?
         let createdAt: Date
         let asrModel: String?
         let diarizerModel: String?
@@ -149,6 +158,7 @@ public enum TranscriptExporter {
             schemaVersion: 1,
             meetingID: model.header.id.description,
             title: model.header.title,
+            tags: model.header.tags,
             createdAt: model.header.createdAt,
             asrModel: model.derived.map { "\($0.asrModel.componentId)@\($0.asrModel.revision)" },
             diarizerModel: model.derived?.diarizerModel.map { "\($0.componentId)@\($0.revision)" },

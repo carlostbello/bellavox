@@ -77,7 +77,7 @@ public struct MarkdownAutoExporter: Sendable {
     /// chapters and the edited transcript (deleted rows excluded, corrected text).
     public static func markdown(_ model: MeetingDocumentModel) -> String {
         let header = model.header
-        var out = idMarker(header.id) + "\n\n"
+        var out = TranscriptExporter.tagFrontMatter(header) + idMarker(header.id) + "\n\n"
         out += "# \(header.title)\n\n"
         out += "- Meeting ID: `\(header.id.raw.uuidString)`\n"
         out += "- Started: \(isoDate(header.createdAt))\n"

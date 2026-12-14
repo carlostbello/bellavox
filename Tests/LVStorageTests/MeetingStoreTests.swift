@@ -76,6 +76,58 @@ struct MeetingStoreTests {
         #expect(runs == [first.runID.uuidString])
     }
 
+    @Test func restoreUsesPublishedPredecessorAndInvalidatesTheCursorGeneration() async throws {
+        let root = try TempRoot()
+        defer { root.cleanup() }
+        let store = FileMeetingStore(paths: root.paths)
+        let header = try await makeMeeting(store, endedAt: wholeSecondNow())
+        let first = sampleTranscript(text: "first")
+        let second = sampleTranscript(text: "second")
+        try await store.publishDerived(first, for: header.id)
+        // A run left behind before its pointer switch cannot be restored.
+        let orphan = sampleTranscript(text: "unpublished")
+        let orphanFile = root.paths.derivedRunDirectory(header.id, runID: orphan.runID).appendingPathComponent("transcript.json")
+        try AtomicFile.writeVersioned(orphan, schemaVersion: DerivedTranscript.schemaVersion, to: orphanFile)
+        #expect(await store.previousTranscriptRunID(header.id, current: first.runID) == nil)
+        try await store.publishDerived(second, for: header.id)
+        let edits = MeetingEdits(textOverrides: ["microphone-0": "edited"], deletedSegments: ["microphone-1"])
+        try await store.saveEdits(edits, for: header.id)
+        let reopened = FileMeetingStore(paths: root.paths)
+        let lock = try #require(try await store.acquireActiveLock(header.id))
+        await #expect(throws: StorageError.self) {
+            try await reopened.restorePreviousTranscript(header.id, current: second.runID)
+        }
+        await lock.release()
+        #expect(try await reopened.restorePreviousTranscript(header.id, current: second.runID))
+        #expect(try await reopened.restorePreviousTranscript(header.id, current: second.runID) == false)
+        let document = try await reopened.loadDocument(header.id)
+        let restored = try #require(document.derived)
+        #expect(restored.runID != first.runID && restored.runID != second.runID)
+        #expect(restored.segments == first.segments)
+        #expect(document.edits == edits)
+        #expect(await reopened.previousTranscriptRunID(header.id, current: restored.runID) == second.runID)
+    }
+
+    @Test func retentionKeepsUnpublishedAudioAfterRecoveryAttemptsAreExhausted() async throws {
+        let root = try TempRoot()
+        defer { root.cleanup() }
+        let store = FileMeetingStore(paths: root.paths)
+        let now = wholeSecondNow()
+        var header = try await makeMeeting(store, createdAt: now.addingTimeInterval(-100_000), endedAt: now.addingTimeInterval(-90_000))
+        header.recoveryAttempts = 2
+        header.pendingFinalization = true
+        try await store.updateHeader(header)
+        let writer = try await store.trackWriter(header.id, source: .microphone, origin: header.origin)
+        try await writer.append(PCMChunk(samples: [Float](repeating: 0.2, count: 1_600), start: header.origin))
+        _ = try await writer.close()
+        try await store.purgeAudioTracks(olderThan: now)
+        try await store.purge(olderThan: now)
+        #expect(try await store.trackFrameCount(header.id, source: .microphone) == 1_600)
+        try await store.publishDerived(sampleTranscript(), for: header.id)
+        try await store.purge(olderThan: now)
+        #expect(try await store.list().isEmpty)
+    }
+
     @Test func publishNeverTouchesTracksOrEdits() async throws {
         let root = try TempRoot()
         defer { root.cleanup() }

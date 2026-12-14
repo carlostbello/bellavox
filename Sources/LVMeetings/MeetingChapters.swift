@@ -5,12 +5,11 @@ import LVCore
 ///
 /// Pure value: no model, no clock. The caller ingests settled lines, asks for the next ready
 /// window, obtains a judgement (`MeetingTopicJudging`, usually on-device Foundation Models) and
-/// applies it. Chapters are contiguous and only change at window boundaries, so every chapter is
-/// at least one window long (except a short final one).
+/// applies it. Chapters are contiguous, with confirmed changes snapped to nearby speech onsets.
 ///
 /// Judgement handling:
 /// - `.newChapter(title)` with no chapter yet opens the first chapter at the start of the
-///   uncovered span; otherwise it closes the current chapter at the window start and opens a new
+///   uncovered span; otherwise it closes the current chapter near the window start and opens a new
 ///   one (a title equal to the current one, ignoring case, is treated as a continuation).
 /// - `.continued` extends the current chapter.
 /// - `nil` (model unavailable, timed out, invalid) extends the current chapter, or leaves the
@@ -45,6 +44,7 @@ public struct MeetingChapterDetector: Sendable {
     private var uncoveredStart: Double = 0
     private var pending: [MeetingTranscriptLine] = []
     private var previousExcerpt = ""
+    private var precedingSpeechEnd: Double = 0
     public private(set) var isFinished = false
 
     public init(configuration: Configuration = Configuration()) {
@@ -109,8 +109,9 @@ public struct MeetingChapterDetector: Sendable {
                 if current.title.caseInsensitiveCompare(title) == .orderedSame || chapters.count >= configuration.maximumChapters {
                     extendCurrent(to: end)
                 } else {
-                    chapters[chapters.count - 1].endSeconds = window.windowStart
-                    chapters.append(MeetingChapter(id: MeetingChapter.stableID(startSeconds: window.windowStart), title: title, startSeconds: window.windowStart, endSeconds: end))
+                    let boundary = refinedBoundary(for: window)
+                    chapters[chapters.count - 1].endSeconds = boundary
+                    chapters.append(MeetingChapter(id: MeetingChapter.stableID(startSeconds: boundary), title: title, startSeconds: boundary, endSeconds: end))
                 }
             } else {
                 chapters.append(MeetingChapter(id: MeetingChapter.stableID(startSeconds: uncoveredStart), title: title, startSeconds: uncoveredStart, endSeconds: end))
@@ -122,8 +123,27 @@ public struct MeetingChapterDetector: Sendable {
         if !window.excerpt.isEmpty {
             previousExcerpt = String(window.excerpt.suffix(configuration.previousExcerptCharacters))
         }
+        for line in pending.prefix(while: { $0.start < end }) where !line.text.allSatisfy(\.isWhitespace) {
+            precedingSpeechEnd = max(precedingSpeechEnd, line.end)
+        }
         pending.removeAll { $0.start < end }
         windowStart = end
+    }
+
+    /// Look in the leading part of the judged window for an onset after a pause. Keep the
+    /// nominal cut when it is already between lines and there is no clear pause nearby.
+    private func refinedBoundary(for window: MeetingTopicWindow) -> Double {
+        let start = window.windowStart
+        let lookahead = min(30, (window.windowEnd - start) / 4)
+        var speechEnd = precedingSpeechEnd
+        for line in pending.prefix(while: { $0.start <= start + lookahead })
+        where line.end > line.start && !line.text.allSatisfy(\.isWhitespace) {
+            if line.start >= speechEnd, line.start - speechEnd >= 3 || precedingSpeechEnd > start {
+                return line.start
+            }
+            speechEnd = max(speechEnd, line.end)
+        }
+        return start
     }
 
     /// Closes the last chapter at `endSeconds` and stops accepting input.

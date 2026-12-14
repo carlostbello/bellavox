@@ -21,7 +21,7 @@ public struct DictationTimeline: Sendable {
     }
 
     public let preRollSeconds: Double
-    public let maxDictationSeconds: Double
+    public internal(set) var maxDictationSeconds: Double
     /// Contiguity tolerance when appending without an explicit segment break (~2 samples).
     public var contiguityToleranceSeconds: Double = 0.000_125
 
@@ -178,6 +178,19 @@ public struct DictationTimeline: Sendable {
             mutes[mutes.count - 1] = last.closed(at: time)
         }
         return true
+    }
+
+    public func recentAudio(_ job: JobID, maximumSamples: Int) -> AudioSpan? {
+        guard activeJob == job, let pressedAt, !isMuted, maximumSamples > 0,
+              let segment = segments.last else { return nil }
+        // Keep the timestamp mapping linear for live recognition. Start afresh after a mute
+        // or a gap, including gaps that append() filled with silence inside this segment.
+        let from = max(pressedAt, mutes.last?.end ?? pressedAt, gaps.lazy.map(\.end).max() ?? pressedAt)
+        let count = segment.samples.count
+        let lower = max(count - maximumSamples, SampleClock.clampedIndex(of: from, origin: segment.start, count: count))
+        guard lower < count else { return nil }
+        let start = SampleClock.time(ofIndex: lower, origin: segment.start)
+        return AudioSpan(samples: Array(segment.samples[lower...]), start: start)
     }
 
     /// Returns post-excision audio for `[pressedAt - preRoll, min(end, pressedAt + max))` and ends

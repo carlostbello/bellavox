@@ -1,9 +1,11 @@
 import AppKit
 import LVCapture
 import LVCore
+import LVInput
 import LVAppUI
 import ServiceManagement
 import SwiftUI
+import UniformTypeIdentifiers
 
 // Hex src/rune_ui/general/page.rs, output.rs and list_detail.rs.
 struct SettingsView: View {
@@ -212,12 +214,16 @@ struct SettingsView: View {
                 rowToggle("Copy-mode shortcut", $model.settings.copyShortcut.isEnabled)
             }
             .id("Copy-mode shortcut")
-            if let validation = model.copyShortcutValidationMessage {
+            if model.recordingCopyShortcut, let validation = model.copyShortcutValidationMessage {
                 SettingsRow(validation, icon: "exclamationmark.triangle") { EmptyView() }
             } else if model.copyShortcutStatus.canRetry {
                 SettingsRow("Copy-mode shortcut", icon: "keyboard") {
                     Button("Retry Shortcut") { model.retryCopyShortcutRegistration() }
                 }
+            }
+            ForEach(AdditionalShortcut.allCases, id: \.self) { action in
+                additionalShortcutRow(action)
+                    .id(action.title)
             }
             if model.enhancedModeActive {
                 if model.settings.hotkey.shortcutMode == .hold {
@@ -382,7 +388,7 @@ struct SettingsView: View {
                 rowToggle("Words on screen", $model.settings.screenVocabulary)
             }
             .id("Words on screen")
-            SettingsRow("Learn from corrections", detail: "When you fix a name in text BellaVox just pasted, BellaVox adds the corrected spelling to Vocabulary", icon: "pencil") {
+            SettingsRow("Learn from corrections", detail: "Correct the same spelling in two separate pastes to review it in Output. Only approved terms are saved.", icon: "pencil") {
                 rowToggle("Learn from corrections", $model.settings.learnFromCorrections)
             }
             .id("Learn from corrections")
@@ -410,6 +416,10 @@ struct SettingsView: View {
                     rowToggle("Spoken formatting", $model.settings.spokenFormatting)
                         .disabled(model.settings.dictationStyle == .verbatim)
                 }
+                SettingsRow("Spoken numbers", detail: "Convert spoken numbers to digits.") {
+                    rowToggle("Spoken numbers", $model.settings.output.spokenNumbers)
+                        .disabled(model.settings.dictationStyle == .verbatim)
+                }
                 SettingsRow("Apple Intelligence cleanup", detail: cleanupDescription) {
                     rowToggle("Apple Intelligence cleanup", $model.settings.appleIntelligenceCleanup)
                 }
@@ -419,10 +429,18 @@ struct SettingsView: View {
                 }
             }
             SettingsGroup(title: "Customization") {
-                SettingsRow("Per-app rules", detail: "Set output style and signatures by app.", icon: "app.badge") {
+                SettingsRow("Per-app rules", detail: "Set style, speech formatting, and signatures by app.", icon: "app.badge") {
                     Button("Manage…") { model.windows.navigation.sheet = .appRules }
                 }
                 .id("Per-app rules")
+                ForEach(model.correctionSuggestions, id: \.self) { spelling in
+                    SettingsRow(spelling, detail: "Vocabulary suggestion from repeated corrections") {
+                        HStack {
+                            Button("Dismiss") { model.resolveCorrection(spelling, save: false) }
+                            Button("Add to Vocabulary") { model.resolveCorrection(spelling, save: true) }
+                        }
+                    }
+                }
             }
         }
     }
@@ -430,7 +448,7 @@ struct SettingsView: View {
     private var cleanupDescription: String {
         switch model.cleanupAvailability {
         case .available: "Polish dictation and generate meeting notes on this Mac."
-        case .disabledByUser: "Use on-device rewriting for the Polished style."
+        case .disabledByUser: "Use on-device cleanup for plain prose in the Polished style."
         case .unavailable(let reason): "Unavailable on this Mac (\(reason))."
         }
     }
@@ -442,6 +460,41 @@ struct SettingsView: View {
         case .conflict: return "This combination is already in use."
         case .unavailable: return "macOS could not register this combination."
         default: return nil
+        }
+    }
+
+    private func additionalShortcutRow(_ action: AdditionalShortcut) -> some View {
+        let binding = model.additionalShortcuts[action]
+        let status = model.additionalShortcutStatuses[action]
+        let recording = model.recordingAdditionalShortcut == action
+        let anotherCapture = model.recordingCopyShortcut || (model.recordingAdditionalShortcut != nil && !recording)
+        let purpose = action == .dictationToggle
+            ? "Starts or stops dictation with a press."
+            : "Starts a meeting or stops and saves the current recording."
+        let detail = recording
+            ? model.copyShortcutValidationMessage ?? "Press a Control or Command combination, or Esc to cancel."
+            : status?.detail ?? purpose
+        return SettingsRow(action.title, detail: detail, icon: "keyboard") {
+            if recording {
+                Button("Cancel") { model.cancelRecordingCopyShortcut() }
+            } else {
+                if let binding {
+                    Text(binding.displayString)
+                        .monospaced()
+                        .accessibilityLabel(binding.spokenDescription)
+                    if status?.canRetry == true {
+                        Button("Retry") { model.reconcileInputShortcuts(retryAdditionalShortcut: action) }
+                            .accessibilityLabel("Retry \(action.title.lowercased())")
+                            .disabled(anotherCapture)
+                    }
+                    Button("Remove") { model.setAdditionalShortcut(nil, for: action) }
+                        .accessibilityLabel("Remove \(action.title.lowercased())")
+                        .disabled(anotherCapture)
+                }
+                Button(binding == nil ? "Set Shortcut…" : "Change…") { model.beginRecordingAdditionalShortcut(action) }
+                    .accessibilityLabel("\(binding == nil ? "Set" : "Change") \(action.title.lowercased())")
+                    .disabled(anotherCapture)
+            }
         }
     }
     static func runningApps() -> [(name: String, bundleID: String)] {
@@ -623,6 +676,8 @@ struct SettingsSearchView: View {
         Result(title: "Vocabulary", pane: .general, anchor: "Vocabulary", keywords: "terms dictionary spelling"),
         Result(title: "Launch at login", pane: .general, anchor: "Launch at login", keywords: "startup"),
         Result(title: "Copy-mode shortcut", pane: .general, anchor: "Copy-mode shortcut", keywords: "hotkey keybind"),
+        Result(title: AdditionalShortcut.dictationToggle.title, pane: .general, anchor: AdditionalShortcut.dictationToggle.title, keywords: "second shortcut hotkey keybind"),
+        Result(title: AdditionalShortcut.meetingToggle.title, pane: .general, anchor: AdditionalShortcut.meetingToggle.title, keywords: "start stop recording shortcut hotkey keybind"),
         Result(title: "While dictating", pane: .general, anchor: "While dictating", keywords: "mute lower audio"),
         Result(title: "Paste last dictation", pane: .general, anchor: "Paste last dictation", keywords: "shortcut picker browse clipboard"),
         Result(title: "Dictation HUD", pane: .general, anchor: "Dictation HUD", keywords: "indicator overlay"),
@@ -888,6 +943,8 @@ struct MeetingSettingsSheet: View {
     @Bindable var model: AppModel
     @Environment(\.dismiss) private var dismiss
     @ViewState private var pendingAudioDays: Int?
+    @ViewState private var calendars: [MeetingCalendarChoice] = []
+    @ViewState private var appSelectionError: String?
 
     var body: some View {
         VStack(spacing: 0) {
@@ -901,6 +958,8 @@ struct MeetingSettingsSheet: View {
                         SettingsRow("Live transcription", detail: "Generate a draft transcript during recording.") {
                             rowToggle("Live transcription", $model.settings.liveRollingTranscription)
                         }
+                    }
+                    SettingsGroup(title: "Calendar") {
                         SettingsRow("Calendar access", detail: "Use meeting titles, attendees and call links.") {
                             if model.calendarAccess == .granted {
                                 Label("Allowed", systemImage: "checkmark.circle").foregroundStyle(.secondary)
@@ -912,13 +971,62 @@ struct MeetingSettingsSheet: View {
                             rowToggle("Calendar reminders", $model.settings.showCalendarReminders)
                                 .disabled(model.calendarAccess != .granted)
                         }
+                        SettingsRow("Remind me") {
+                            Picker("Remind me", selection: $model.settings.calendarReminderLead) {
+                                ForEach(AppSettings.CalendarReminderLead.allCases, id: \.self) { lead in
+                                    Text(lead.rawValue == 1 ? "1 minute before" : "\(lead.rawValue) minutes before").tag(lead)
+                                }
+                            }
+                            .labelsHidden()
+                            .fixedSize()
+                            .disabled(model.calendarAccess != .granted || !model.settings.showCalendarReminders)
+                        }
+                        if model.calendarAccess == .granted {
+                            SettingsRow("Skip events marked Free") {
+                                rowToggle("Skip events marked Free", $model.settings.hideFreeCalendarEvents)
+                            }
+                            SettingsRow("Skip unanswered invitations") {
+                                rowToggle("Skip unanswered invitations", $model.settings.hideUnansweredCalendarInvites)
+                            }
+                            DisclosureGroup("Included calendars") {
+                                Text("Used for meeting details, upcoming events and reminders.")
+                                    .foregroundStyle(.secondary)
+                                if calendars.isEmpty {
+                                    Text("No calendars available").foregroundStyle(.secondary)
+                                }
+                                ForEach(calendars) { calendar in
+                                    Toggle("\(calendar.title) · \(calendar.account)", isOn: Binding(
+                                        get: { !model.settings.excludedCalendarIDs.contains(calendar.id) },
+                                        set: { included in
+                                            if included {
+                                                model.settings.excludedCalendarIDs.remove(calendar.id)
+                                            } else {
+                                                model.settings.excludedCalendarIDs.insert(calendar.id)
+                                            }
+                                        }
+                                    ))
+                                }
+                            }
+                            .padding(10)
+                        }
                     }
                     SettingsGroup(title: "Audio") {
-                        SettingsRow("System audio", detail: model.systemAudioTestMessage ?? "Check if macOS is sending system audio.") {
-                            Button(model.testingSystemAudio ? "Testing…" : "Test System Audio") {
-                                model.testSystemAudio()
+                        SettingsRow("Audio for new meetings", detail: appSelectionError ?? meetingAudioDetail) {
+                            Menu(meetingAudioLabel) {
+                                Button("All apps") { selectMeetingAudio(.allApps) }
+                                Button("Microphone only") { selectMeetingAudio(.microphoneOnly) }
+                                Divider()
+                                Button("Choose an app…") { chooseMeetingAudioApp() }
                             }
-                            .disabled(model.testingSystemAudio)
+                            .fixedSize()
+                        }
+                        SettingsRow("System audio access", detail: model.settings.meetingSystemAudio == .allApps ? model.systemAudioTestMessage : nil) {
+                            if model.settings.meetingSystemAudio == .allApps {
+                                Button(model.testingSystemAudio ? "Testing…" : "Test System Audio") {
+                                    model.testSystemAudio()
+                                }
+                                .disabled(model.testingSystemAudio)
+                            }
                             Button("Privacy Settings…") { model.openSystemSettings(.screenAndAudioCapture) }
                         }
                     }
@@ -929,7 +1037,7 @@ struct MeetingSettingsSheet: View {
                         SettingsRow("Export folder", detail: model.settings.autoExportFolderPath ?? "No folder chosen") {
                             Button("Choose…") { model.chooseAutoExportFolder() }
                         }
-                        SettingsRow("Meetings") {
+                        SettingsRow("Meetings", detail: "Unpublished recordings awaiting recovery are kept until finalized or manually deleted.") {
                             RetentionMenu(days: model.settings.meetingRetentionDays) { model.settings.meetingRetentionDays = $0 }
                         }
                         SettingsRow("Meeting audio", detail: "Expired audio can’t be played or reprocessed.") {
@@ -956,8 +1064,51 @@ struct MeetingSettingsSheet: View {
             }
         }
         .frame(width: 595, height: 470)
+        .onChange(of: model.calendarAccess, initial: true) { _, access in
+            calendars = access == .granted ? model.services.calendarMonitor.calendars() : []
+        }
         .onExitCommand {
             if pendingAudioDays != nil { pendingAudioDays = nil } else { dismiss() }
+        }
+    }
+
+    private var meetingAudioLabel: String {
+        switch model.settings.meetingSystemAudio {
+        case .allApps: "All apps"
+        case .microphoneOnly: "Microphone only"
+        case .application(_, let name): name
+        }
+    }
+
+    private var meetingAudioDetail: String {
+        switch model.settings.meetingSystemAudio {
+        case .allApps: "Record your microphone and audio from all apps."
+        case .microphoneOnly: "Record only your microphone."
+        case .application:
+            "Open the app before recording. If its audio is unavailable, recording uses the microphone only. A browser selection can include audio from any tab."
+        }
+    }
+
+    private func selectMeetingAudio(_ selection: AppSettings.MeetingSystemAudio) {
+        appSelectionError = nil
+        model.settings.meetingSystemAudio = selection
+    }
+
+    private func chooseMeetingAudioApp() {
+        let panel = NSOpenPanel()
+        panel.prompt = "Choose App"
+        panel.directoryURL = URL(fileURLWithPath: "/Applications", isDirectory: true)
+        panel.allowedContentTypes = [.applicationBundle]
+        panel.canChooseDirectories = false
+        panel.begin { response in
+            guard response == .OK, let url = panel.url else { return }
+            guard let bundleID = Bundle(url: url)?.bundleIdentifier, !bundleID.isEmpty,
+                  bundleID != Bundle.main.bundleIdentifier else {
+                appSelectionError = "Choose another app with a valid bundle identifier."
+                return
+            }
+            let name = FileManager.default.displayName(atPath: url.path)
+            selectMeetingAudio(.application(bundleID: bundleID, name: name))
         }
     }
 }
@@ -1114,6 +1265,25 @@ private struct AppRuleEditor: View {
                     TextField("Signature line", text: Self.optional($rule.signatureLine), prompt: Text("Optional, added after the dictation"))
                         .labelsHidden()
                 }
+                overrideRow("Remove filler words", $rule.removeFillerWords)
+                overrideRow("Spoken formatting", $rule.spokenFormatting)
+                overrideRow("Spoken numbers", $rule.spokenNumbers)
+                GridRow {
+                    Text("Stop phrase").font(.caption).foregroundStyle(.secondary)
+                    HStack {
+                        Toggle("Use default", isOn: Binding(
+                            get: { rule.stopPhrase == nil },
+                            set: { rule.stopPhrase = $0 ? nil : DictationOutputSettings.defaultStopPhrase }
+                        ))
+                        if rule.stopPhrase != nil {
+                            TextField("Stop phrase", text: Binding(
+                                get: { rule.stopPhrase ?? "" },
+                                set: { rule.stopPhrase = $0 }
+                            ), prompt: Text("Blank disables"))
+                            .labelsHidden()
+                        }
+                    }
+                }
             }
             Toggle("Never use Apple Intelligence cleanup here", isOn: $rule.skipAICleanup)
             if rule.domainContains != nil {
@@ -1135,6 +1305,19 @@ private struct AppRuleEditor: View {
         }
         .opacity(rule.isEnabled ? 1 : 0.6)
         .padding(.vertical, 4)
+    }
+
+    private func overrideRow(_ title: String, _ value: Binding<Bool?>) -> some View {
+        GridRow {
+            Text(title).font(.caption).foregroundStyle(.secondary)
+            Picker(title, selection: value) {
+                Text("Default").tag(Bool?.none)
+                Text("On").tag(Bool?.some(true))
+                Text("Off").tag(Bool?.some(false))
+            }
+            .labelsHidden()
+            .fixedSize()
+        }
     }
 
     /// Edits an optional string as plain text; blank stores nil.

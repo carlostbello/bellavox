@@ -124,6 +124,19 @@ enum LiveFixtures {
 }
 
 @Suite struct TranscriptExporterParityTests {
+    @Test func tagsExportAsYamlAndJson() throws {
+        var header = LiveFixtures.header()
+        header.tags = ["Team sync", #"Plan: "Q4""#, "<internal>"]
+        let model = MeetingDocumentModel(header: header, derived: nil, edits: MeetingEdits())
+        let frontMatter = #"tags: ["Team sync","Plan: \"Q4\"","\u003cinternal>"]"#
+        #expect(TranscriptExporter.markdown(model).hasPrefix("---\n\(frontMatter)\n---\n"))
+        let automatic = MarkdownAutoExporter.markdown(model)
+        #expect(automatic.hasPrefix("---\n\(frontMatter)\n---\n"))
+        #expect(automatic.contains(MarkdownAutoExporter.idMarker(header.id)))
+        let json = try JSONSerialization.jsonObject(with: TranscriptExporter.json(model)) as? [String: Any]
+        #expect(json?["tags"] as? [String] == header.tags)
+    }
+
     private func chaptered() -> MeetingDocumentModel {
         let chapters = [
             MeetingChapter(id: "chapter-0", title: "Greetings", startSeconds: 0, endSeconds: 4, summary: "Everyone joins."),

@@ -11,10 +11,15 @@ public protocol DictationRecording: Sendable {
     func begin(_ job: JobID, pressedAt: HostTime) async throws
     func begin(_ job: JobID, pressedAt: HostTime, provisional: Bool) async throws
     func markIntentional(_ job: JobID) async
+    func recordingDeadline(_ job: JobID) async -> HostTime?
     /// Muted samples between `at(true)` and `at(false)` are dropped before any consumer.
     func setMuted(_ muted: Bool, at: HostTime, job: JobID) async
     /// Returns post-excision canonical audio for `[pressedAt - preRoll, releasedAt + tail]`.
     func finish(_ job: JobID, releasedAt: HostTime) async throws -> AudioSpan
+    /// Recent contiguous, unmuted audio from the active job, excluding pre-roll.
+    func recentAudio(_ job: JobID, maximumSamples: Int) async -> AudioSpan?
+    /// Finish at an already captured boundary, with no adaptive release tail.
+    func finishImmediately(_ job: JobID, at end: HostTime) async throws -> AudioSpan
     /// Discards all audio for the job. Never retained.
     func cancel(_ job: JobID) async
     /// Latest post-excision RMS (0...1) for the HUD meter. Cheap, lock-free read.
@@ -27,6 +32,13 @@ public extension DictationRecording {
     }
 
     func markIntentional(_ job: JobID) async {}
+    func recordingDeadline(_ job: JobID) async -> HostTime? { nil }
+
+    func recentAudio(_ job: JobID, maximumSamples: Int) async -> AudioSpan? { nil }
+
+    func finishImmediately(_ job: JobID, at end: HostTime) async throws -> AudioSpan {
+        try await finish(job, releasedAt: end)
+    }
 }
 
 /// Meeting capture: independent microphone and system-audio tracks on one host-time timeline.
@@ -466,6 +478,7 @@ public protocol TextDelivering: Sendable {
     func deliver(_ text: String, job: JobID, to target: DeliveryTarget, isCurrent: @escaping @Sendable () async -> Bool) async -> DeliveryOutcome
     /// Reports the paste keystroke before waiting for clipboard restoration.
     func deliver(_ text: String, job: JobID, to target: DeliveryTarget,
+                 allowCorrectionLearning: Bool,
                  isCurrent: @escaping @Sendable () async -> Bool,
                  onPastePosted: @escaping @Sendable () async -> Void) async -> DeliveryOutcome
     /// Explicit user action (or copy mode): copy without transient markers. Returns false when
@@ -478,6 +491,7 @@ public protocol TextDelivering: Sendable {
 
 extension TextDelivering {
     public func deliver(_ text: String, job: JobID, to target: DeliveryTarget,
+                        allowCorrectionLearning: Bool,
                         isCurrent: @escaping @Sendable () async -> Bool,
                         onPastePosted: @escaping @Sendable () async -> Void) async -> DeliveryOutcome {
         let outcome = await deliver(text, job: job, to: target, isCurrent: isCurrent)

@@ -127,6 +127,11 @@ public actor RollingTranscriber {
     private var tracks: [CaptureSourceID: TrackState] = [:]
     private var published: [TranscriptSegment] = []
     private var pendingMic: [TranscriptSegment] = []
+    /// Unfiltered mic sentences whose visible decisions can still change.
+    private var echoTail: [TranscriptSegment] = []
+    private var visibleEchoTail: Set<String> = []
+    private var echoEvidenceProgress: (micEnd: Double, systemEnd: Double, systemSettled: Double)?
+    private static let echoRevisitSeconds = 30.0
     private var sessionID = UUID()
     private var revision = 0
     private var errorMessage: String?
@@ -205,6 +210,9 @@ public actor RollingTranscriber {
         tracks = Dictionary(uniqueKeysWithValues: self.sources.map { ($0, TrackState(source: $0)) })
         published = []
         pendingMic = []
+        echoTail = []
+        visibleEchoTail = []
+        echoEvidenceProgress = nil
         sessionID = UUID()
         revision = 0
         errorMessage = nil
@@ -483,18 +491,29 @@ public actor RollingTranscriber {
         if source == .microphone && echoEnabled {
             pendingMic += segments
         } else {
-            segments.forEach(commit)
+            segments.forEach { commit($0) }
         }
     }
 
-    private func commit(_ segment: TranscriptSegment) {
-        if hasPublishedSegments, segment.end <= publishedMaxEnd {
-            pendingRewriteFrom = min(pendingRewriteFrom ?? segment.start, segment.start)
+    private func commit(_ segment: TranscriptSegment, settled: Bool = true) {
+        if hasPublishedSegments, (segment.end * 1000).rounded() <= (publishedMaxEnd * 1000).rounded() {
+            recordRewrite(from: segment.start)
         }
         published.append(segment)
         segmentsDirty = true
+        if settled { settleForIntelligence(segment) }
+    }
+
+    private func settleForIntelligence(_ segment: TranscriptSegment) {
         settledCharacters += segment.text.count
         if chapterTracker != nil { chapterLines.append(MeetingTranscriptLine(segment)) }
+    }
+
+    private func recordRewrite(from start: Double) {
+        // Cursor end positions are millisecond-quantized. Round the invalidation
+        // boundary down so a reader at a rounded-down endpoint still resets.
+        let boundary = (start * 1000).rounded(.down) / 1000
+        pendingRewriteFrom = min(pendingRewriteFrom ?? boundary, boundary)
     }
 
     // MARK: - Echo
@@ -541,19 +560,24 @@ public actor RollingTranscriber {
     }
 
     /// Hex src/meeting/transcript/rolling.rs. Capture progress, rather than age of an individual
-    /// sentence, decides whether to wait for the system track. Published sentences are immutable.
+    /// sentence, decides whether to wait for the system track.
     private func reconcileEcho(finishing: Bool = false) {
         guard echoEnabled, let mic = tracks[.microphone], let system = tracks[.systemAudio] else {
-            pendingMic.forEach(commit)
+            pendingMic.forEach { commit($0) }
             pendingMic = []
             return
         }
-        guard !pendingMic.isEmpty else { return }
         let systemAdvancing = !finishing && !system.unavailable
             && Double(mic.available - system.available) <= configuration.systemStallSeconds * Self.sampleRate
         let systemCursor = Double(system.cursor) / Self.sampleRate
         let systemSettled = min(systemCursor, system.transcript.pending.first?.start ?? systemCursor)
         let systemCovered = energyEndSeconds(system)
+        if configuration.echoSuppression.parameters.reconcileTranscriptEcho {
+            reconcileEchoTail(mic: mic, system: system, systemAdvancing: systemAdvancing,
+                              systemSettled: systemSettled, finishing: finishing)
+            return
+        }
+        guard !pendingMic.isEmpty else { return }
         var analysis: (EchoBleedAnalysis, Double)?
         var stillPending: [TranscriptSegment] = []
         for segment in pendingMic {
@@ -573,6 +597,68 @@ public actor RollingTranscriber {
             commit(segment)
         }
         pendingMic = stillPending
+    }
+
+    private func reconcileEchoTail(mic: TrackState, system: TrackState, systemAdvancing: Bool,
+                                   systemSettled: Double, finishing: Bool) {
+        let parameters = configuration.echoSuppression.parameters
+        let lookahead = SegmentBuilder.echoGroupGap + Double(max(0, -parameters.minLagFrames)) * parameters.frameSeconds
+        var waiting: [TranscriptSegment] = []
+        var newIDs: Set<String> = []
+        for sentence in pendingMic {
+            if systemAdvancing && sentence.end + lookahead > systemSettled {
+                waiting.append(sentence)
+            } else {
+                echoTail.append(sentence)
+                newIDs.insert(sentence.id)
+            }
+        }
+        pendingMic = waiting
+        guard let first = echoTail.first else { return }
+        defer { settleEchoTail(through: finishing ? .infinity : echoTailCutoff) }
+
+        let progress = (micEnd: energyEndSeconds(mic), systemEnd: energyEndSeconds(system), systemSettled: systemSettled)
+        guard finishing || !newIDs.isEmpty || echoEvidenceProgress.map({ $0 != progress }) != false else { return }
+        echoEvidenceProgress = progress
+        let covered = min(progress.micEnd, progress.systemEnd, systemSettled)
+        var kept = visibleEchoTail.union(newIDs)
+        if covered > first.start, let (analysis, offset) = buildAnalysis(mic: mic, system: system) {
+            let candidates = echoTail.filter { $0.start >= offset && $0.end <= covered }
+            let references = published.filter { $0.source == .systemAudio && $0.end >= max(offset, first.start - 3) }
+            let filtered = SegmentBuilder.filterBleed(candidates, references: references, analysis: analysis,
+                                                      offset: offset, covered: covered)
+            kept.formUnion(filtered.kept.map(\.id))
+            kept.subtract(filtered.suppressed.map(\.id))
+        }
+
+        let removed = visibleEchoTail.subtracting(kept)
+        if !removed.isEmpty {
+            if let from = latestTranscript?.segments.lazy.filter({ removed.contains($0.id) }).map(\.start).min() {
+                recordRewrite(from: from)
+            }
+            published.removeAll { removed.contains($0.id) }
+            segmentsDirty = true
+        }
+        let added = kept.subtracting(visibleEchoTail)
+        for sentence in echoTail where added.contains(sentence.id) { commit(sentence, settled: false) }
+        visibleEchoTail = kept
+    }
+
+    private var echoTailCutoff: Double {
+        Double(tracks[.microphone]?.cursor ?? 0) / Self.sampleRate - Self.echoRevisitSeconds
+    }
+
+    /// The audio store provides the evidence for final reconciliation beyond the live tail.
+    private func settleEchoTail(through cutoff: Double) {
+        var settled: [TranscriptSegment] = []
+        echoTail.removeAll { sentence in
+            guard sentence.end <= cutoff else { return false }
+            settled.append(sentence)
+            return true
+        }
+        for sentence in settled where visibleEchoTail.remove(sentence.id) != nil {
+            settleForIntelligence(sentence)
+        }
     }
 
     /// Analysis over the shared span of both energy histories; returns it with its time base.
@@ -732,7 +818,10 @@ public actor RollingTranscriber {
         if let tracker = chapterTracker {
             let lines = chapterLines
             chapterLines = []
-            let updated = await tracker.ingest(lines, settledThrough: coveredOverall)
+            let settledThrough = echoEnabled && configuration.echoSuppression.parameters.reconcileTranscriptEcho
+                ? min(coveredOverall, max(0, min(echoTailCutoff, echoTail.first?.start ?? .infinity)))
+                : coveredOverall
+            let updated = await tracker.ingest(lines, settledThrough: settledThrough)
             guard passEpoch == epoch else { return }
             if updated != chapters {
                 chapters = updated
@@ -743,7 +832,8 @@ public actor RollingTranscriber {
            settledCharacters >= configuration.provisionalTitleMinChars,
            coveredOverall >= configuration.provisionalTitleMinSeconds {
             notesRequested = true
-            let lines = TranscriptTurnBuilder.build(SegmentBuilder.merge(published).map(TranscriptTurn.init)).map(\.line)
+            let stable = published.filter { !visibleEchoTail.contains($0.id) }
+            let lines = TranscriptTurnBuilder.build(SegmentBuilder.merge(stable).map(TranscriptTurn.init)).map(\.line)
             notes = await notesGenerator(lines)
             guard passEpoch == epoch else { return }
         }

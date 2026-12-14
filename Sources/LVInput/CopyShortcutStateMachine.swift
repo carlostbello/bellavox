@@ -29,10 +29,10 @@ public enum CopyShortcutEventDisposition: Sendable, Equatable {
     case toggle
 }
 
-/// Pure press/release/repeat/rapid-toggle state machine for the copy-mode Carbon shortcut.
+/// Pure press/release/repeat/rapid-toggle state machine for a Carbon shortcut.
 ///
 /// Guarantees:
-/// - Only events matching `signature` (`'BVOX'`) AND the current `activeRegistrationID` are owned.
+/// - Only events matching the configured signature and current `activeRegistrationID` are owned.
 /// - `released` clears `isChordHeld` and never toggles dictation (no hold-to-talk stop on release).
 /// - Repeated `pressed` events while `isChordHeld` is true are suppressed; each repeat refreshes
 ///   `lastPressedAt` so holding the chord arbitrarily long never re-triggers.
@@ -47,6 +47,7 @@ public struct CopyShortcutStateMachine: Sendable {
 
     public var minimumToggleIntervalSeconds: Double
     public var lostReleaseRecoverySeconds: Double
+    let eventSignature: UInt32
 
     public private(set) var activeRegistrationID: UInt32?
     public private(set) var isChordHeld = false
@@ -55,10 +56,12 @@ public struct CopyShortcutStateMachine: Sendable {
 
     public init(
         minimumToggleIntervalSeconds: Double = CopyShortcutStateMachine.defaultMinimumToggleIntervalSeconds,
-        lostReleaseRecoverySeconds: Double = CopyShortcutStateMachine.defaultLostReleaseRecoverySeconds
+        lostReleaseRecoverySeconds: Double = CopyShortcutStateMachine.defaultLostReleaseRecoverySeconds,
+        eventSignature: UInt32 = CopyShortcutStateMachine.signature
     ) {
         self.minimumToggleIntervalSeconds = minimumToggleIntervalSeconds
         self.lostReleaseRecoverySeconds = lostReleaseRecoverySeconds
+        self.eventSignature = eventSignature
     }
 
     public mutating func activate(registrationID: UInt32) {
@@ -75,7 +78,7 @@ public struct CopyShortcutStateMachine: Sendable {
 
     public mutating func handle(_ event: CopyShortcutEvent) -> CopyShortcutEventDisposition {
         guard let expectedID = activeRegistrationID,
-              event.signature == Self.signature,
+              event.signature == eventSignature,
               event.registrationID == expectedID else {
             return .notOurs
         }

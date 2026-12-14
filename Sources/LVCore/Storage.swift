@@ -3,6 +3,18 @@ import Foundation
 // MARK: - Settings and history
 
 public struct AppSettings: Sendable, Codable, Equatable {
+    public enum MeetingSystemAudio: Sendable, Codable, Equatable {
+        case allApps
+        case microphoneOnly
+        case application(bundleID: String, name: String)
+    }
+
+    public enum CalendarReminderLead: Int, CaseIterable, Codable, Sendable {
+        case one = 1, two = 2, five = 5, ten = 10, fifteen = 15, thirty = 30
+
+        public var seconds: TimeInterval { TimeInterval(rawValue * 60) }
+    }
+
     public static let schemaVersion = 1
     public var hotkey: HotkeyConfiguration
     public var desktopLabs = DesktopLabs()
@@ -51,6 +63,11 @@ public struct AppSettings: Sendable, Codable, Equatable {
     /// Show a reminder capsule shortly before an upcoming calendar meeting with a recognized call
     /// link, only when Calendar access is already granted (never prompts or auto-records).
     public var showCalendarReminders: Bool
+    public var calendarReminderLead: CalendarReminderLead = .two
+    public var excludedCalendarIDs: Set<String> = []
+    public var hideFreeCalendarEvents = false
+    public var hideUnansweredCalendarInvites = false
+    public var meetingSystemAudio: MeetingSystemAudio = .allApps
     public var soundEffects: Bool
     public var soundTheme: DictationSoundSet
     public var microphoneUID: String?
@@ -144,6 +161,8 @@ public struct AppSettings: Sendable, Codable, Equatable {
         case accessibilityEnhancedMode, copyShortcut
         case liveRollingTranscription, autoExportMarkdown, autoExportFolderPath
         case meetingAudioRetentionDays, showCalendarReminders
+        case calendarReminderLead, excludedCalendarIDs, hideFreeCalendarEvents, hideUnansweredCalendarInvites
+        case meetingSystemAudio
         case soundEffects, soundTheme, microphoneUID, microphoneName
         case avoidBluetoothMicrophone, releaseMicrophoneWhileIdle
     }
@@ -174,6 +193,11 @@ public struct AppSettings: Sendable, Codable, Equatable {
         try c.encodeIfPresent(autoExportFolderPath, forKey: .autoExportFolderPath)
         try c.encode(meetingAudioRetentionDays, forKey: .meetingAudioRetentionDays)
         try c.encode(showCalendarReminders, forKey: .showCalendarReminders)
+        try c.encode(calendarReminderLead, forKey: .calendarReminderLead)
+        try c.encode(excludedCalendarIDs.sorted(), forKey: .excludedCalendarIDs)
+        try c.encode(hideFreeCalendarEvents, forKey: .hideFreeCalendarEvents)
+        try c.encode(hideUnansweredCalendarInvites, forKey: .hideUnansweredCalendarInvites)
+        try c.encode(meetingSystemAudio, forKey: .meetingSystemAudio)
         try c.encode(soundEffects, forKey: .soundEffects)
         try c.encode(soundTheme, forKey: .soundTheme)
         try c.encodeIfPresent(microphoneUID, forKey: .microphoneUID)
@@ -227,6 +251,13 @@ public struct AppSettings: Sendable, Codable, Equatable {
         autoExportFolderPath = (try? c.decodeIfPresent(String.self, forKey: .autoExportFolderPath)) ?? nil
         meetingAudioRetentionDays = max(0, (try? c.decodeIfPresent(Int.self, forKey: .meetingAudioRetentionDays)) ?? 0)
         showCalendarReminders = (try? c.decodeIfPresent(Bool.self, forKey: .showCalendarReminders)) ?? d.showCalendarReminders
+        calendarReminderLead = (try? c.decode(CalendarReminderLead.self, forKey: .calendarReminderLead)) ?? .two
+        excludedCalendarIDs = Set((try? c.decode([String].self, forKey: .excludedCalendarIDs)) ?? [])
+        hideFreeCalendarEvents = (try? c.decode(Bool.self, forKey: .hideFreeCalendarEvents)) ?? false
+        hideUnansweredCalendarInvites = (try? c.decode(Bool.self, forKey: .hideUnansweredCalendarInvites)) ?? false
+        if c.contains(.meetingSystemAudio) {
+            meetingSystemAudio = (try? c.decode(MeetingSystemAudio.self, forKey: .meetingSystemAudio)) ?? .microphoneOnly
+        }
         soundEffects = (try? c.decodeIfPresent(Bool.self, forKey: .soundEffects)) ?? d.soundEffects
         soundTheme = (try? c.decodeIfPresent(DictationSoundSet.self, forKey: .soundTheme)) ?? d.soundTheme
         microphoneUID = try? c.decodeIfPresent(String.self, forKey: .microphoneUID)
@@ -332,10 +363,32 @@ public struct MeetingHeader: Sendable, Codable, Equatable {
     public var notes: MeetingNotes?
     /// Live chapters, ordered by start time.
     public var chapters: [MeetingChapter]?
+    /// User-defined labels. Older headers omit this field.
+    public var tags: [String]?
+    public static let maximumTags = 20
+    public static let maximumTagLength = 80
+
+    public static func tagKey(_ tag: String) -> String {
+        tag.folding(options: .caseInsensitive, locale: Locale(identifier: "en_US_POSIX"))
+    }
+
+    public static func normalizedTags(_ tags: [String]) -> [String] {
+        var seen: Set<String> = []
+        var labels: [String] = []
+        for tag in tags {
+            let collapsed = tag.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+            let label = String(collapsed.unicodeScalars.prefix(maximumTagLength)).trimmingCharacters(in: .whitespaces)
+            guard !label.isEmpty, seen.insert(tagKey(label)).inserted else { continue }
+            labels.append(label)
+            if labels.count == maximumTags { break }
+        }
+        return labels
+    }
     /// Number of automatic launch recovery attempts made for an interrupted recording (max 2).
     /// Optional so headers written before recovery existed decode with `nil`.
     public var recoveryAttempts: Int?
-    public init(id: MeetingID = MeetingID(), title: String, createdAt: Date = Date(), origin: HostTime, sources: [CaptureSourceID], gaps: [CaptureSourceID: [TimelineGap]] = [:], endedAt: Date? = nil, calendar: MeetingCalendarContext? = nil, notes: MeetingNotes? = nil, chapters: [MeetingChapter]? = nil, recoveryAttempts: Int? = nil) {
+    public var pendingFinalization: Bool?
+    public init(id: MeetingID = MeetingID(), title: String, createdAt: Date = Date(), origin: HostTime, sources: [CaptureSourceID], gaps: [CaptureSourceID: [TimelineGap]] = [:], endedAt: Date? = nil, calendar: MeetingCalendarContext? = nil, notes: MeetingNotes? = nil, chapters: [MeetingChapter]? = nil, recoveryAttempts: Int? = nil, tags: [String]? = nil) {
         self.id = id
         self.title = title
         self.createdAt = createdAt
@@ -347,6 +400,7 @@ public struct MeetingHeader: Sendable, Codable, Equatable {
         self.notes = notes
         self.chapters = chapters
         self.recoveryAttempts = recoveryAttempts
+        self.tags = tags
     }
 }
 
@@ -607,6 +661,7 @@ public protocol MeetingStoring: Sendable {
     func isActiveLockHeld(_ id: MeetingID) async -> Bool
     /// Writes derived output to a new run directory then atomically switches `current`.
     func publishDerived(_ transcript: DerivedTranscript, for id: MeetingID) async throws
+    func hasPublication(_ id: MeetingID) async throws -> Bool
     func loadDocument(_ id: MeetingID) async throws -> MeetingDocument
     func meetingHeader(_ id: MeetingID) async throws -> MeetingHeader
     func saveEdits(_ edits: MeetingEdits, for id: MeetingID) async throws
@@ -619,6 +674,10 @@ public protocol MeetingStoring: Sendable {
 }
 
 extension MeetingStoring {
+    public func hasPublication(_ id: MeetingID) async throws -> Bool {
+        try await loadDocument(id).derived != nil
+    }
+
     public func meetingHeader(_ id: MeetingID) async throws -> MeetingHeader { try await loadDocument(id).header }
 
     /// Default: decode the whole track and slice. Stores backed by files override this with a

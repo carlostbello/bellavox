@@ -113,6 +113,12 @@ public struct MeetingFinalizer: Sendable {
         }
 
         guard frameCounts.values.contains(where: { $0 > 0 }) else { throw MeetingFinalizeError.noTracks }
+        let hasEchoTracks = (frameCounts[.microphone] ?? 0) > 0 && (frameCounts[.systemAudio] ?? 0) > 0
+        if hasEchoTracks, echoSuppression.enabled, echoSuppression.parameters.reconcileTranscriptEcho {
+            // A durable draft contains only visible mic text. Decode the raw mic again so
+            // the full reference can rescue or suppress sentences outside the live tail.
+            reusable.remove(.microphone)
+        }
 
         var segments: [TranscriptSegment] = []
         var saturated: [CaptureSourceID] = []
@@ -121,7 +127,7 @@ public struct MeetingFinalizer: Sendable {
         // A reused mic track already passed live echo reconciliation, including the rule that a
         // sentence released after a stall stays visible. Only offline mic text needs this pass.
         let echoEnabled = echoSuppression.enabled && !reusable.contains(.microphone)
-            && (frameCounts[.microphone] ?? 0) > 0 && (frameCounts[.systemAudio] ?? 0) > 0
+            && hasEchoTracks
         var energies: [CaptureSourceID: EchoFrameEnergies] = [:]
 
         for (index, source) in sources.enumerated() {
@@ -167,7 +173,8 @@ public struct MeetingFinalizer: Sendable {
         try Task.checkCancellation()
         if let mic = energies[.microphone], let system = energies[.systemAudio] {
             let analysis = EchoBleedAnalysis(microphone: mic, system: system, parameters: echoSuppression.parameters)
-            let covered = Double(system.decibels.count) * system.frameSeconds
+            let frames = echoSuppression.parameters.reconcileTranscriptEcho ? min(mic.count, system.count) : system.count
+            let covered = Double(frames) * system.frameSeconds
             let filtered = SegmentBuilder.suppressingBleed(segments, analysis: analysis, covered: covered)
             segments = filtered.kept
             if !filtered.suppressed.isEmpty {

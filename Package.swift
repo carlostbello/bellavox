@@ -11,12 +11,14 @@ let package = Package(
     name: "BellaVox",
     platforms: [.macOS(.v26)],
     products: [
+        .library(name: "BellaVoxControl", targets: ["BellaVoxControl"]),
         .executable(name: "BellaVox", targets: ["LocalVoice"]),
         .executable(name: "LocalVoice", targets: ["LocalVoice"]),
         .executable(name: "lvtool", targets: ["lvtool"]),
     ],
     dependencies: [],
     targets: [
+        .target(name: "BellaVoxControl", swiftSettings: strict),
         // Contract (lead-owned, frozen at M0)
         .target(name: "LVCore", swiftSettings: strict),
         .target(name: "LVTestSupport", dependencies: ["LVCore"], swiftSettings: strict),
@@ -48,6 +50,7 @@ let package = Package(
         .executableTarget(
             name: "LocalVoice",
             dependencies: [
+                "BellaVoxControl",
                 "LVCore", "LVModelAssets", "LVStorage", "LVDSP", "LVInference", "LVParakeet",
                 "LVDiarization", "LVCapture", "LVInput", "LVDelivery", "LVText", "LVCleanup",
                 "LVDictation", "LVMeetings", "LVBrandAssets", "LVOverlay", "LVAppUI",
@@ -59,6 +62,7 @@ let package = Package(
         .executableTarget(
             name: "lvtool",
             dependencies: [
+                "BellaVoxControl",
                 "LVCore", "LVModelAssets", "LVDSP", "LVInference", "LVParakeet", "LVDiarization",
                 "LVText", "LVCapture", "LVStorage", "LVMeetings",
             ],
@@ -66,7 +70,7 @@ let package = Package(
         ),
 
         // Tests (Swift Testing). Integration suites self-skip unless LV_MODELS_DIR is set.
-        .testTarget(name: "LVCoreTests", dependencies: ["LVCore"]),
+        .testTarget(name: "LVCoreTests", dependencies: ["LVCore", "BellaVoxControl"]),
         .testTarget(name: "LVModelAssetsTests", dependencies: ["LVModelAssets", "LVTestSupport", "LVCore"]),
         .testTarget(name: "LVStorageTests", dependencies: ["LVStorage", "LVTestSupport", "LVCore"]),
         .testTarget(name: "LVDSPTests", dependencies: ["LVDSP", "LVCore"]),

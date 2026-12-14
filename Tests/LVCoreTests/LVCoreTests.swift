@@ -2,6 +2,21 @@ import Foundation
 import LVCore
 import Testing
 
+@Test func desktopExperimentsRequireOptInAndPersistIndependently() throws {
+    let experiments: [DesktopLabs.Feature] = [
+        .liveDictation, .spokenStop, .longDictation, .excludeDictation, .speakerphone, .localControl, .annotate
+    ]
+    var settings = AppSettings()
+    #expect(experiments.allSatisfy { !settings.desktopLabs[$0] })
+    for feature in experiments {
+        settings.desktopLabs[feature] = true
+        let bytes = try JSONEncoder().encode(settings)
+        let restored = try JSONDecoder().decode(AppSettings.self, from: bytes)
+        #expect(experiments.filter { restored.desktopLabs[$0] } == [feature])
+        settings.desktopLabs[feature] = false
+    }
+}
+
 @Suite("HostTime")
 struct HostTimeTests {
     @Test func machRoundTrip() {
@@ -83,6 +98,28 @@ struct ManifestTests {
 
 @Suite("Errors and storage types")
 struct ContractTypeTests {
+    @Test func meetingSettingsRoundTripAndDefaultSafely() throws {
+        let legacy = try JSONDecoder().decode(AppSettings.self, from: Data("{}".utf8))
+        #expect(legacy.meetingSystemAudio == .allApps)
+        #expect(legacy.calendarReminderLead == .two)
+        #expect(legacy.excludedCalendarIDs.isEmpty)
+        #expect(!legacy.hideFreeCalendarEvents && !legacy.hideUnansweredCalendarInvites)
+
+        var settings = legacy
+        settings.meetingSystemAudio = .application(bundleID: "test.meeting", name: "Meeting App")
+        settings.calendarReminderLead = .thirty
+        settings.excludedCalendarIDs = ["personal", "shared"]
+        settings.hideFreeCalendarEvents = true
+        settings.hideUnansweredCalendarInvites = true
+        let encoded = try JSONEncoder().encode(settings)
+        #expect(try JSONDecoder().decode(AppSettings.self, from: encoded) == settings)
+
+        let malformed = Data(#"{"meetingSystemAudio":{"futureScope":{}},"calendarReminderLead":999}"#.utf8)
+        let decoded = try JSONDecoder().decode(AppSettings.self, from: malformed)
+        #expect(decoded.meetingSystemAudio == .microphoneOnly)
+        #expect(decoded.calendarReminderLead == .two)
+    }
+
     @Test func exitCodes() {
         #expect(ModelError.missingFile(component: "asr", path: "x").exitCode == 3)
         #expect(ModelError.hashMismatch(component: "asr", path: "x").exitCode == 4)

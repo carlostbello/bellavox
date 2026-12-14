@@ -28,6 +28,7 @@ public protocol EngineFactory: Sendable {
 }
 
 public enum InferencePriority: Int, Sendable, Comparable {
+    case preview = -1
     case meeting = 0
     case dictation = 1
     public static func < (a: InferencePriority, b: InferencePriority) -> Bool { a.rawValue < b.rawValue }

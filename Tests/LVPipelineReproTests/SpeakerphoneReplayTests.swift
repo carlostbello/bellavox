@@ -32,6 +32,7 @@ struct SpeakerphoneReplayTests {
         let other = try clip("other", "af7283243c308520c235f3cd541f98d1a827f339ef2de05301391c61afb90716")
         var suppression: EchoSuppression = ReproEnvironment.env["LV_ECHO_RAW"] == "1" ? .disabled : EchoSuppression()
         suppression.parameters.suppressPostMuteCopies = ReproEnvironment.env["LV_ECHO_EXPERIMENT"] == "1"
+        suppression.parameters.reconcileTranscriptEcho = ReproEnvironment.env["LV_ECHO_PARITY"] == "1"
         let cases = ["mic", "far", "headphones", "bleed", "double", "quiet", "reply", "lead", "late", "mute", "gap",
                      "muteReply", "muteQuiet", "muteDouble", "clearReply", "muteClearReply", "soft", "muteSoft",
                      "repeat", "muteOther", "muteLead", "muteLate", "muteRepeat", "muteAfter",
@@ -97,8 +98,11 @@ struct SpeakerphoneReplayTests {
                                                        echoSuppression: suppression).finalize(id)
                 #expect(final.diarizerModel == diarizer)
                 let calls = await scheduler.finalizeCalls
-                #expect((calls == 0) == live)
-                report(name, live ? "reuse" : "offline", final.segments)
+                let reconciles = suppression.enabled && suppression.parameters.reconcileTranscriptEcho
+                let skipsASR = live && (!reconciles || name == "far")
+                #expect((calls == 0) == skipsASR)
+                let path = live ? (reconciles ? "afterLive" : "reuse") : "offline"
+                report(name, path, final.segments)
             }
         }
     }
@@ -117,7 +121,12 @@ struct SpeakerphoneReplayTests {
         }
         if name == "muteAfter" { #expect(local == ["yes"]) }
         if name == "muteRepeat" { #expect(counts(mic) == [1, 1, 1, 1]) }
-        let enabled = ReproEnvironment.env["LV_ECHO_EXPERIMENT"] == "1" && ReproEnvironment.env["LV_ECHO_RAW"] != "1"
+        if ReproEnvironment.env["LV_ECHO_PARITY"] == "1", ReproEnvironment.env["LV_ECHO_RAW"] != "1" {
+            if name == "repeat" { #expect(counts(mic) == [1, 1, 1, 1]) }
+            if ["bleed", "lead", "late", "muteMiddle"].contains(name) { #expect(mic.isEmpty) }
+        }
+        let enabled = (ReproEnvironment.env["LV_ECHO_EXPERIMENT"] == "1" || ReproEnvironment.env["LV_ECHO_PARITY"] == "1")
+            && ReproEnvironment.env["LV_ECHO_RAW"] != "1"
         if ["mute", "muteLead", "muteLate", "muteOther", "muteAfter"].contains(name) {
             #expect(counts(mic) == Array(repeating: enabled ? 0 : 1, count: markers.count))
         }

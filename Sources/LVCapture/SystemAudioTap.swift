@@ -18,15 +18,22 @@ public enum SystemAudioScope: Sendable, Equatable, Hashable, Codable {
     /// pids without one (not running, or not yet producing audio) are skipped, and the tap fails
     /// if none resolve. Re-resolved on every tap refresh.
     case processes([pid_t])
+    /// Only Core Audio process objects whose reported bundle identifier exactly matches.
+    case application(bundleID: String)
     /// Everything (except BellaVox) destined for one output device, by device UID.
     case device(uid: String)
 
     /// Whether the tap must be rebuilt when the default output device changes.
     public var followsDefaultOutput: Bool {
         switch self {
-        case .everything, .processes: return true
+        case .everything, .processes, .application: return true
         case .device: return false
         }
+    }
+
+    var isApplicationScoped: Bool {
+        if case .application = self { return true }
+        return false
     }
 }
 
@@ -56,6 +63,7 @@ struct SystemTapPlan: Equatable {
         ownPID: pid_t = getpid(),
         ownProcess: AudioObjectID?,
         defaultOutputUID: String?,
+        applicationProcesses: (String) -> [AudioObjectID] = { _ in [] },
         resolve: (pid_t) -> AudioObjectID?
     ) throws -> SystemTapPlan {
         let excluded = ownProcess.map { [$0] } ?? []
@@ -70,6 +78,13 @@ struct SystemTapPlan: Equatable {
             }
             guard !objects.isEmpty else { throw CaptureError.tapCreationFailed(status: noProcessStatus) }
             return SystemTapPlan(kind: .mixdown(objects), clockDeviceUID: defaultOutputUID)
+        case .application(let bundleID):
+            guard !bundleID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                throw CaptureError.tapCreationFailed(status: noProcessStatus)
+            }
+            let objects = Set(applicationProcesses(bundleID)).subtracting(excluded + [unknownAudioObject])
+            guard !objects.isEmpty else { throw CaptureError.tapCreationFailed(status: noProcessStatus) }
+            return SystemTapPlan(kind: .mixdown(objects.sorted()), clockDeviceUID: defaultOutputUID)
         case .device(let uid):
             guard !uid.isEmpty else { throw CaptureError.tapCreationFailed(status: badDeviceStatus) }
             return SystemTapPlan(kind: .deviceExcluding(excluded, uid: uid), clockDeviceUID: uid)
@@ -260,6 +275,7 @@ final class SystemAudioTap {
             scope: scope,
             ownProcess: Self.ownProcessObject(),
             defaultOutputUID: Self.defaultOutputDeviceUID(),
+            applicationProcesses: Self.processObjects(forBundleID:),
             resolve: Self.processObject(for:)
         )
         let description = plan.makeDescription()
@@ -340,6 +356,28 @@ final class SystemAudioTap {
         return ring
     }
 
+    private static func processObjects(forBundleID bundleID: String) -> [AudioObjectID] {
+        let system = AudioObjectID(kAudioObjectSystemObject)
+        var address = globalAddress(kAudioHardwarePropertyProcessObjectList)
+        var size: UInt32 = 0
+        let stride = UInt32(MemoryLayout<AudioObjectID>.stride)
+        guard AudioObjectGetPropertyDataSize(system, &address, 0, nil, &size) == noErr,
+              size > 0, size.isMultiple(of: stride) else { return [] }
+        var objects = [AudioObjectID](repeating: unknownAudioObject, count: Int(size / stride))
+        let status = objects.withUnsafeMutableBytes {
+            AudioObjectGetPropertyData(system, &address, 0, nil, &size, $0.baseAddress!)
+        }
+        guard status == noErr, size.isMultiple(of: stride), Int(size / stride) <= objects.count else { return [] }
+        return objects.prefix(Int(size / stride)).filter { object in
+            var address = globalAddress(kAudioProcessPropertyBundleID)
+            var id: Unmanaged<CFString>?
+            var size = UInt32(MemoryLayout.size(ofValue: id))
+            guard AudioObjectGetPropertyData(object, &address, 0, nil, &size, &id) == noErr,
+                  let id else { return false }
+            return id.takeRetainedValue() as String == bundleID
+        }
+    }
+
     /// Listens for nominal-rate changes on the clock device and the aggregate. Best effort: a
     /// listener that cannot be installed is logged and the tap still runs.
     private func installRateListeners(aggregate: AudioObjectID, aggregateRate: Double, clockDeviceUID: String?) {
@@ -396,6 +434,7 @@ final class SystemAudioTap {
         switch scope {
         case .everything: return "everything"
         case .processes(let pids): return "processes(\(pids.count))"
+        case .application: return "application"
         case .device: return "device"
         }
     }

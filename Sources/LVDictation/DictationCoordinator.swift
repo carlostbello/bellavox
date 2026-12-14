@@ -70,11 +70,13 @@ public actor DictationCoordinator {
     private let autoPasteAllowed: @Sendable () async -> Bool
     private let onSessionEnded: @Sendable () -> Void
     private let onPipelineEnded: @Sendable () -> Void
+    private let captureBoundary: @Sendable (JobID, HostTime, Bool) -> Void
     private let configuration: Configuration
     private let feedback: (any DictationFeedback)?
 
     // Job state
     private var recording: ActiveRecording?
+    private var deadlineTask: Task<Void, Never>?
     private var currentJob: JobID?
     private var tombstones: Set<JobID> = []
     private var tombstoneOrder: [JobID] = []
@@ -84,6 +86,8 @@ public actor DictationCoordinator {
     private var finishing: [JobID: Task<Result<AudioSpan, any Error>, Never>] = [:]
     private var nextSequence = 0
     private var lastResultSequence = -1
+    private var liveTask: Task<Void, Never>?
+    private var preview: String?
 
     /// Latest completed (non-cancelled) dictation, for Paste Last / Copy Last.
     public private(set) var lastResult: DictationResultRecord?
@@ -91,6 +95,7 @@ public actor DictationCoordinator {
 
     // State publishing
     private var observers: [UUID: AsyncStream<DictationState>.Continuation] = [:]
+    private var presentationObservers: [UUID: AsyncStream<DictationPresentation>.Continuation] = [:]
     private var stateGeneration = 0
     private var idleTask: Task<Void, Never>?
 
@@ -108,6 +113,7 @@ public actor DictationCoordinator {
         modelAvailable: @escaping @Sendable () async -> Bool = { true },
         onSessionEnded: @escaping @Sendable () -> Void = {},
         onPipelineEnded: @escaping @Sendable () -> Void = {},
+        captureBoundary: @escaping @Sendable (JobID, HostTime, Bool) -> Void = { _, _, _ in },
         configuration: Configuration = Configuration(),
         clipboardText: @escaping @Sendable () async -> String? = { nil },
         readScreenVocabulary: @escaping @Sendable (DeliveryTarget, [DictionaryEntry]) -> [String] = { _, _ in [] },
@@ -130,6 +136,7 @@ public actor DictationCoordinator {
         self.autoPasteAllowed = autoPasteAllowed
         self.onSessionEnded = onSessionEnded
         self.onPipelineEnded = onPipelineEnded
+        self.captureBoundary = captureBoundary
         self.configuration = configuration
         self.feedback = feedback
     }
@@ -265,6 +272,18 @@ public actor DictationCoordinator {
         return stream
     }
 
+    /// State and HUD-only text share one stream so a delayed preview cannot appear in a later job.
+    public func presentationUpdates() -> AsyncStream<DictationPresentation> {
+        let (stream, continuation) = AsyncStream<DictationPresentation>.makeStream(bufferingPolicy: .bufferingNewest(32))
+        let id = UUID()
+        presentationObservers[id] = continuation
+        continuation.yield(.init(state: state, preview: preview))
+        continuation.onTermination = { [weak self] _ in
+            Task { await self?.removePresentationObserver(id) }
+        }
+        return stream
+    }
+
     /// Waits until every in-flight pipeline has finished (tests and orderly shutdown).
     public func awaitPendingWork() async {
         while let entry = pipelines.first {
@@ -287,6 +306,12 @@ public actor DictationCoordinator {
         let sequence = nextSequence
         nextSequence += 1
         currentJob = job
+        captureBoundary(job, at, true)
+        defer {
+            if recording?.job != job && finishing[job] == nil {
+                captureBoundary(job, clock.now(), false)
+            }
+        }
 
         guard await modelAvailable() else {
             // A cancel or newer start during the check owns the state now.
@@ -315,6 +340,15 @@ public actor DictationCoordinator {
             if tombstones.contains(job) {
                 // Cancelled while the device was starting: make sure nothing is kept.
                 await recorder.cancel(job)
+            } else {
+                startLiveRecognition(job)
+                if let deadline = await recorder.recordingDeadline(job), recording?.job == job {
+                    deadlineTask = Task { [weak self, clock] in
+                        try? await Task.sleep(for: .seconds(max(0, deadline.seconds(since: clock.now()))))
+                        guard !Task.isCancelled else { return }
+                        await self?.finishAtLimit(job, deadline: deadline)
+                    }
+                }
             }
         } catch {
             guard recording?.job == job else { return }
@@ -378,13 +412,88 @@ public actor DictationCoordinator {
         guard var active = recording else { return }
         active.muted = muted
         recording = active
+        stopLiveRecognition()
         setState(.recording(mode: active.mode, muted: muted))
         await recorder.setMuted(muted, at: at, job: active.job)
+        if !muted { startLiveRecognition(active.job) }
     }
 
-    private func stop(at: HostTime) async {
+    private func startLiveRecognition(_ job: JobID) {
+        guard recording?.job == job, recording?.muted == false, liveTask == nil else { return }
+        liveTask = Task { [weak self] in
+            await self?.recognizeLive(job)
+        }
+    }
+
+    private func stopLiveRecognition() {
+        liveTask?.cancel()
+        liveTask = nil
+        preview = nil
+    }
+
+    private func recognizeLive(_ job: JobID) async {
+        let maximumSamples = 8 * CanonicalAudio.sampleRateInt
+        var previousEnd: HostTime?
+        var previousPhrase: String?
+        var detector = SpokenStop()
+        while !Task.isCancelled {
+            let enabled = await settings().desktopLabs
+            guard !Task.isCancelled, recording?.job == job, recording?.muted == false else { return }
+            guard enabled[.liveDictation] || enabled[.spokenStop] else {
+                stopLiveRecognition()
+                publishPresentation()
+                return
+            }
+            try? await Task.sleep(for: .milliseconds(750))
+            guard !Task.isCancelled,
+                  enabled[.liveDictation] || recording?.mode == .handsFree,
+                  let audio = await recorder.recentAudio(job, maximumSamples: maximumSamples),
+                  !Task.isCancelled, audio.duration >= 1.5 else { continue }
+            let end = audio.contiguousEnd
+            guard previousEnd.map({ end > $0 }) ?? true, LevelGate(audio.samples).passes else { continue }
+            previousEnd = end
+            let result = try? await scheduler.transcribe(audio, job: JobID(), priority: .preview,
+                                                        options: ASROptions(allowLongForm: false))
+            guard !Task.isCancelled, recording?.job == job, recording?.muted == false else { return }
+            let current = await settings()
+            guard !Task.isCancelled, let active = recording, active.job == job, !active.muted else { return }
+            let phrase = current.desktopLabs[.spokenStop] && active.mode == .handsFree
+                ? OutputRules.resolve(RuleContext(dictionary: [], targetBundleID: active.target?.bundleID, output: current.output)).stopPhrase
+                : ""
+            if previousPhrase != phrase || result == nil { detector = SpokenStop() }
+            previousPhrase = phrase
+            if let result, let command = detector.observe(result, in: audio, phrase: phrase),
+               let latest = await recorder.recentAudio(job, maximumSamples: maximumSamples),
+               !Task.isCancelled, recording?.job == job, recording?.muted == false,
+               latest.start <= command.start,
+               clock.now().seconds(since: latest.contiguousEnd) <= 1,
+               SpokenStop.isQuiet(after: command.end, in: latest) {
+                await stop(at: latest.contiguousEnd, spokenPhrase: phrase)
+                return
+            }
+            guard !Task.isCancelled, recording?.job == job, recording?.muted == false else { return }
+            let text = current.desktopLabs[.liveDictation] && result?.rejectedAsSilence == false
+                ? result.map { String(OutputTransforms.trimStopPhrase($0.text, phrase: phrase).suffix(300)) }
+                : nil
+            if preview != text {
+                preview = text
+                publishPresentation()
+            }
+        }
+    }
+
+    private func finishAtLimit(_ job: JobID, deadline: HostTime) async {
+        guard recording?.job == job else { return }
+        onSessionEnded()
+        await stop(at: deadline)
+    }
+
+    private func stop(at: HostTime, spokenPhrase: String? = nil) async {
         guard let active = recording else { return }
+        deadlineTask?.cancel()
+        deadlineTask = nil
         recording = nil
+        stopLiveRecognition()
         setState(.transcribing)
 
         // `finish` waits for the adaptive release tail. It runs inside the pipeline task so a
@@ -397,17 +506,21 @@ public actor DictationCoordinator {
             // The hotkey only emits stop after an intentional capture.
             if !Task.isCancelled { await recorder.markIntentional(job) }
             // Cancelled together with the pipeline (see `cancel`).
-            do { return .success(try await recorder.finish(job, releasedAt: at)) } catch { return .failure(error) }
+            do {
+                if spokenPhrase != nil { return .success(try await recorder.finishImmediately(job, at: at)) }
+                return .success(try await recorder.finish(job, releasedAt: at))
+            } catch { return .failure(error) }
         }
         finishing[job] = finish
         let task = Task {
-            await self.finishAndProcess(job: job, sequence: sequence, finish: finish, target: target)
+            await self.finishAndProcess(job: job, sequence: sequence, finish: finish, target: target, spokenPhrase: spokenPhrase)
         }
         pipelines[job] = task
     }
 
-    private func finishAndProcess(job: JobID, sequence: Int, finish: Task<Result<AudioSpan, any Error>, Never>, target: DeliveryTarget?) async {
+    private func finishAndProcess(job: JobID, sequence: Int, finish: Task<Result<AudioSpan, any Error>, Never>, target: DeliveryTarget?, spokenPhrase: String?) async {
         let finished = await finish.value
+        captureBoundary(job, clock.now(), false)
         finishing[job] = nil
         let terms = screenTerms.removeValue(forKey: job) ?? []
         dropScreenRead(job)
@@ -422,29 +535,32 @@ public actor DictationCoordinator {
                 LVLog.app.error("dictation finish failed code=\(code, privacy: .public)")
                 setState(.failed(code), transient: configuration.transientStateDuration)
             }
-            endPipeline(job)
+            endPipeline(job, externallyStopped: spokenPhrase != nil)
             return
         }
         if tombstones.contains(job) {
-            endPipeline(job)
+            endPipeline(job, externallyStopped: spokenPhrase != nil)
             return
         }
-        await process(job: job, sequence: sequence, span: span, target: target, screenTerms: terms)
+        await process(job: job, sequence: sequence, span: span, target: target, screenTerms: terms, spokenPhrase: spokenPhrase)
     }
 
     /// Called exactly once when a job's pipeline ends (any outcome). If that job is still the
     /// current one and nothing new is recording, the session is over: clear `currentJob` and tell
     /// the hotkey monitor, so it leaves its finalizing state and stops swallowing Escape.
-    private func endPipeline(_ job: JobID) {
+    private func endPipeline(_ job: JobID, externallyStopped: Bool) {
         pipelines[job] = nil
         if currentJob == job, recording == nil {
             currentJob = nil
+            if externallyStopped { onSessionEnded() }
             onPipelineEnded()
         }
         scheduleRecorderIdle()
     }
 
     private func cancel(at: HostTime, discard: Bool) async {
+        deadlineTask?.cancel()
+        deadlineTask = nil
         var jobs: [JobID] = []
         if let active = recording {
             jobs.append(active.job)
@@ -458,6 +574,7 @@ public actor DictationCoordinator {
             return
         }
         // Tombstone first, before any await.
+        stopLiveRecognition()
         for job in jobs {
             dropScreenRead(job)
             addTombstone(job)
@@ -473,6 +590,7 @@ public actor DictationCoordinator {
         if !discard { feedback?.play(.cancel, job: jobs.first) }
         for job in jobs {
             await recorder.cancel(job)
+            captureBoundary(job, clock.now(), false)
             await scheduler.cancel(job)
         }
         scheduleRecorderIdle()
@@ -480,8 +598,8 @@ public actor DictationCoordinator {
 
     // MARK: - Pipeline
 
-    private func process(job: JobID, sequence: Int, span: AudioSpan, target: DeliveryTarget?, screenTerms: [String]) async {
-        defer { endPipeline(job) }
+    private func process(job: JobID, sequence: Int, span: AudioSpan, target: DeliveryTarget?, screenTerms: [String], spokenPhrase: String?) async {
+        defer { endPipeline(job, externallyStopped: spokenPhrase != nil) }
 
         // Measure the unpadded clip; pauses and the silence added for short clips should
         // never lower a whole-clip RMS enough to reject a quiet utterance.
@@ -539,10 +657,14 @@ public actor DictationCoordinator {
         let outputSettings = await settings()
         var ruleContext = RuleContext(dictionary: vocabulary, targetBundleID: target?.bundleID, output: outputSettings.output)
         let resolved = OutputRules.resolve(ruleContext)
-        let usesClipboard = OutputTransforms.containsPhrase(result.text, phrase: resolved.clipboardPhrase)
+        var raw = result.text
+        if let spokenPhrase, spokenPhrase != resolved.stopPhrase {
+            raw = OutputTransforms.trimStopPhrase(raw, phrase: spokenPhrase)
+        }
+        let usesClipboard = OutputTransforms.containsPhrase(raw, phrase: resolved.clipboardPhrase)
         if usesClipboard { ruleContext.clipboardText = await clipboardText() }
         guard !tombstones.contains(job) else { return }
-        let deterministic = rules.apply(result.text, context: ruleContext)
+        let deterministic = rules.apply(raw, context: ruleContext)
         if deterministic.isEmpty {
             if isCurrent(job) { setState(.noSpeech, transient: configuration.transientStateDuration) }
             return
@@ -601,7 +723,7 @@ public actor DictationCoordinator {
             return
         }
         setState(.delivering)
-        let outcome = await delivery.deliver(finalText, job: job, to: target, isCurrent: { [weak self] in
+        let outcome = await delivery.deliver(finalText, job: job, to: target, allowCorrectionLearning: !usesClipboard, isCurrent: { [weak self] in
             guard let self else { return false }
             return await self.isCurrent(job)
         }, onPastePosted: { [weak self] in
@@ -679,6 +801,7 @@ public actor DictationCoordinator {
         state = newState
         stateGeneration &+= 1
         for continuation in observers.values { continuation.yield(newState) }
+        publishPresentation()
         if let transient {
             let generation = stateGeneration
             Task { [weak self] in
@@ -694,6 +817,15 @@ public actor DictationCoordinator {
 
     private func removeObserver(_ id: UUID) {
         observers[id] = nil
+    }
+
+    private func removePresentationObserver(_ id: UUID) {
+        presentationObservers[id] = nil
+    }
+
+    private func publishPresentation() {
+        let presentation = DictationPresentation(state: state, preview: preview)
+        for continuation in presentationObservers.values { continuation.yield(presentation) }
     }
 
     private func scheduleRecorderIdle() {

@@ -47,6 +47,7 @@ struct Harness {
     let recorder: FakeDictationRecorder
     let sessionEnds = SessionEndCounter()
     let clipboardReads = SessionEndCounter()
+    let activeCaptures = CaptureJobs()
     let scheduler: FakeScheduler
     let delivery: FakeDelivery
     let history = MemoryHistoryStore()
@@ -97,6 +98,11 @@ struct Harness {
             clock: clock,
             modelAvailable: { modelAvailable },
             onPipelineEnded: { [sessionEnds] in sessionEnds.increment() },
+            captureBoundary: { [activeCaptures] job, _, starting in
+                activeCaptures.jobs.withLock { jobs in
+                    if starting { jobs.insert(job) } else { jobs.remove(job) }
+                }
+            },
             configuration: .init(transientStateDuration: .seconds(60), heldStateDuration: .seconds(60), recorderIdleDelay: .seconds(60)),
             clipboardText: { [clipboardReads] in
                 clipboardReads.increment()
@@ -115,7 +121,25 @@ struct Harness {
     }
 }
 
+final class CaptureJobs: Sendable {
+    let jobs = Mutex<Set<JobID>>([])
+}
+
 @Suite struct DictationCoordinatorTests {
+    @Test func dictationExclusionEndsOnCancelFinishAndUnavailableModel() async {
+        let harness = Harness()
+        await harness.coordinator.toggleManual()
+        #expect(harness.activeCaptures.jobs.withLock { $0.count } == 1)
+        await harness.coordinator.cancelManual()
+        #expect(harness.activeCaptures.jobs.withLock { $0.isEmpty })
+        await harness.dictate()
+        await harness.coordinator.awaitPendingWork()
+        #expect(harness.activeCaptures.jobs.withLock { $0.isEmpty })
+        let missing = Harness(modelAvailable: false)
+        await missing.coordinator.toggleManual()
+        #expect(missing.activeCaptures.jobs.withLock { $0.isEmpty })
+    }
+
     @Test func onlyExplicitCancellationPlaysTheCancelCue() async {
         let feedback = CueLog()
         let h = Harness(feedback: feedback)
@@ -586,6 +610,7 @@ struct ContextEchoRules: TextRuleApplying {
         await quiet.dictate()
         await quiet.coordinator.awaitPendingWork()
         #expect(quiet.clipboardReads.count == 0)
+        #expect(await quiet.delivery.correctionEligibility == [true])
         #expect(await quiet.delivery.delivered.map { $0.1 } == ["hello world |signed"])
 
         let asr = ASRResult(text: "link is paste clipboard", words: [], meanConfidence: 0.9)
@@ -593,6 +618,7 @@ struct ContextEchoRules: TextRuleApplying {
         await spoken.dictate()
         await spoken.coordinator.awaitPendingWork()
         #expect(spoken.clipboardReads.count == 1)
+        #expect(await spoken.delivery.correctionEligibility == [false])
         // Clipboard text is never sent through model cleanup.
         #expect(await spoken.cleaner.calls.isEmpty)
         #expect(await spoken.delivery.delivered.map { $0.1 } == ["link is paste clipboard [clip:X] |signed"])

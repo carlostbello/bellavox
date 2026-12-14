@@ -2,14 +2,8 @@ import Foundation
 import LVCore
 import os
 
-/// Launch recovery for meetings interrupted while recording (crash, `kill -9`, power loss).
-///
-/// A meeting is recoverable when its header has no `endedAt`, nobody holds its `active.lock`
-/// (an active recording in this or another process is never touched), it has been
-/// auto-recovered fewer than `maxAttempts` times, and at least one track has audio. Recovery
-/// stamps `endedAt` from the longest track and counts the attempt *before* finalizing, so a
-/// meeting whose finalize keeps failing (or crashing) stops being retried automatically after
-/// `maxAttempts`; manual Finalize stays available. Raw tracks are never modified.
+/// Launch recovery for recordings with audio awaiting their first publication, including a
+/// recording stopped on quit. The published transcript is the durable completion record.
 public struct MeetingRecovery: Sendable {
     public static let maxAttempts = 2
 
@@ -26,23 +20,32 @@ public struct MeetingRecovery: Sendable {
         }
         var result: [MeetingHeader] = []
         for header in headers.sorted(by: { $0.createdAt < $1.createdAt }) {
-            guard header.endedAt == nil, header.id != activeID,
+            guard header.id != activeID, header.pendingFinalization ?? (header.endedAt == nil),
                   (header.recoveryAttempts ?? 0) < Self.maxAttempts else { continue }
             if await store.isActiveLockHeld(header.id) { continue }
+            guard (try? await store.hasPublication(header.id)) == false else { continue }
             if await maxTrackFrames(header, in: store) > 0 { result.append(header) }
         }
         return result
     }
 
-    /// Stamps `endedAt` (meeting start plus the longest track, never after `now`), counts the
-    /// recovery attempt, persists the header and returns it.
+    /// The caller holds the meeting lock through preparation and publication. Reload the
+    /// candidate after taking the lock, since another process may have finished it first.
     public func prepareForFinalize(_ header: MeetingHeader, in store: any MeetingStoring, now: Date = Date()) async throws -> MeetingHeader {
-        let frames = await maxTrackFrames(header, in: store)
-        let duration = Double(frames) / CanonicalAudio.sampleRate
-        var updated = header
-        let estimated = header.createdAt.addingTimeInterval(max(0, duration))
-        updated.endedAt = min(estimated, max(now, header.createdAt))
-        updated.recoveryAttempts = (header.recoveryAttempts ?? 0) + 1
+        var updated = try await store.meetingHeader(header.id)
+        let frames = await maxTrackFrames(updated, in: store)
+        guard updated.pendingFinalization ?? (updated.endedAt == nil),
+              try await !store.hasPublication(header.id), frames > 0,
+              (updated.recoveryAttempts ?? 0) < Self.maxAttempts else {
+            throw StorageError.ioFailure("meeting no longer pending recovery")
+        }
+        if updated.endedAt == nil {
+            let duration = Double(frames) / CanonicalAudio.sampleRate
+            let estimated = updated.createdAt.addingTimeInterval(duration)
+            updated.endedAt = min(estimated, max(now, updated.createdAt))
+        }
+        updated.pendingFinalization = true
+        updated.recoveryAttempts = (updated.recoveryAttempts ?? 0) + 1
         try await store.updateHeader(updated)
         LVLog.meetings.info("recovery: prepared meeting attempt=\(updated.recoveryAttempts ?? 0, privacy: .public)")
         return updated

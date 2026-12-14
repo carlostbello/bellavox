@@ -23,6 +23,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private var statusMenu: StatusItemController?
     private var quitting = false
+    private lazy var localControl = LocalControlService(model: model) { [weak self] pane in
+        guard let self, !hasModalLayer, !model.windows.isOpen(id: AppModel.onboardingWindowID),
+              NSApp.modalWindow == nil,
+              NSApp.keyWindow?.attachedSheet == nil else { return false }
+        model.openDesktop(pane)
+        return true
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         installMainMenu()
@@ -30,6 +37,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         model.windows.statusItemAvailable = statusMenu?.isAvailable == true
         model.windows.applyActivationPolicy()
         model.start()
+        localControl.start()
         #if DEBUG
         UIQA.runIfRequested(model) { [weak self] url in
             self?.statusMenu?.renderMenuForQA(to: url)
@@ -39,6 +47,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard !quitting else { return .terminateLater }
+        localControl.stop()
         guard model.meetingLifecycleBusy || model.hasPendingSettingsWrites || model.isDictating || model.hasPendingRecordingAudio else { return .terminateNow }
         quitting = true
         Task {
@@ -55,6 +64,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        localControl.stop()
         model.shutdown()
     }
 

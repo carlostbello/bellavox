@@ -15,6 +15,7 @@ final class StatusItemController: NSObject, NSMenuDelegate {
     private let recent = NSMenu(title: "Copy Recent Dictation")
     private let vocabulary = NSMenu(title: "Vocabulary")
     private let sections = NSMenu(title: "Copy Section")
+    private let annotationItem = NSMenuItem(title: "Annotate Screenshot…", action: #selector(openAnnotation), keyEquivalent: "")
     private var items: [StatusMenu.Row: NSMenuItem] = [:]
     private var displayed: [StatusMenu.Row: StatusMenu.Item] = [:]
     private var actions: [ObjectIdentifier: () -> Void] = [:]
@@ -50,6 +51,10 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         for (row, submenu) in [(StatusMenu.Row.speechModel, models), (.copyRecent, recent), (.vocabulary, vocabulary), (.copySection, sections)] {
             submenu.autoenablesItems = false
             items[row]?.submenu = submenu
+        }
+        annotationItem.target = self
+        if let settings = items[.settings] {
+            menu.insertItem(annotationItem, at: menu.index(of: settings))
         }
         statusItem.menu = menu
         updateIcon()
@@ -109,6 +114,7 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         state.audioCopyEnabled = model.settings.retainDictationAudio && model.settings.desktopLabs[.copyAudio]
         state.hasAudio = lastAudio != nil
         state.labs = model.settings.desktopLabs
+        annotationItem.isHidden = !model.settings.desktopLabs[.annotate]
         state.paused = model.shortcutsPaused
         for row in StatusMenu.order {
             apply(state[row], to: row)
@@ -402,6 +408,16 @@ final class StatusItemController: NSObject, NSMenuDelegate {
     #endif
 
     @objc private func selectDynamic(_ sender: NSMenuItem) { actions[ObjectIdentifier(sender)]?() }
+
+    @objc private func openAnnotation() {
+        guard model.settings.desktopLabs[.annotate] else { return }
+        let id = ScreenshotAnnotationView.windowID
+        model.windows.show(id: id, title: "Screenshot Annotation",
+                           size: NSSize(width: 820, height: 650), minSize: NSSize(width: 560, height: 440)) {
+            ScreenshotAnnotationView()
+        }
+        model.windows.window(id: id)?.identifier = NSUserInterfaceItemIdentifier(id)
+    }
 
     @objc private func select(_ sender: NSMenuItem) {
         switch StatusMenu.order[sender.tag] {

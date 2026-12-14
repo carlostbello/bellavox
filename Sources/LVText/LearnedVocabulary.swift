@@ -8,6 +8,83 @@ public enum LearnedVocabulary {
     private static let maxTermLength = 64
     private static let maxEntries = 500
 
+    /// Session-local evidence from independent paste watches. The first observation
+    /// retains only a process-randomized fingerprint of the two short words.
+    public struct Evidence {
+        private static let capacity = 512
+        private var pending: [Int] = []
+        private var confirmed: [String] = []
+
+        public init() {}
+
+        public var suggestions: [String] { confirmed }
+
+        public mutating func dismiss(_ spelling: String) {
+            confirmed.removeAll { $0 == spelling }
+        }
+
+        public mutating func observe(baseline: String, inserted: String, edited: String, known: [DictionaryEntry]) {
+            guard let pair = LearnedVocabulary.correction(baseline: baseline, inserted: inserted, edited: edited),
+                  !LearnedVocabulary.knownNames(known).contains(pair.spelling.lowercased()),
+                  !confirmed.contains(where: { $0.lowercased() == pair.spelling.lowercased() })
+            else { return }
+            var hasher = Hasher()
+            hasher.combine(pair.heard.lowercased())
+            hasher.combine(pair.spelling)
+            let key = hasher.finalize()
+            if let index = pending.firstIndex(of: key) {
+                pending.remove(at: index)
+                if confirmed.count >= Self.capacity { confirmed.removeFirst() }
+                confirmed.append(pair.spelling)
+            } else {
+                if pending.count >= Self.capacity { pending.removeFirst() }
+                pending.append(key)
+            }
+        }
+    }
+
+    private static func correction(baseline: String, inserted: String, edited: String) -> (heard: String, spelling: String)? {
+        let inserted = inserted.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !inserted.isEmpty, baseline.utf8.count <= 8_192, edited.utf8.count <= 8_192,
+              let paste = lastWholeWord(in: baseline, matching: inserted),
+              baseline.range(of: inserted, options: .literal, range: baseline.startIndex..<paste.lowerBound) == nil,
+              baseline.range(of: inserted, options: .literal, range: paste.upperBound..<baseline.endIndex) == nil
+        else { return nil }
+        let prefix = baseline[..<paste.lowerBound]
+        let suffix = baseline[paste.upperBound...]
+        guard edited.hasPrefix(prefix), edited.hasSuffix(suffix),
+              edited.count >= prefix.count + suffix.count else { return nil }
+        let revision = String(edited.dropFirst(prefix.count).dropLast(suffix.count))
+        let old = tokenize(inserted)
+        let new = tokenize(revision)
+        guard old.count <= maxWords, new.count <= maxWords else { return nil }
+        let hunks = differences(old, new)
+        guard hunks.count == 1, let hunk = hunks.first,
+              hunk.removed.count == 1, hunk.added.count == 1 else { return nil }
+        let before = old[hunk.removed.lowerBound]
+        let after = new[hunk.added.lowerBound]
+        let heard = before.word.lowercased()
+        let spelling = after.word.lowercased()
+        guard nameLike(after), plainName(before), plainName(after), heard != spelling,
+              heard.first == spelling.first, spelling.difference(from: heard).count <= 2,
+              String(inserted[..<before.start]) == String(revision[..<after.start]),
+              String(inserted[before.end...]) == String(revision[after.end...]),
+              let punctuation = safeSuffix(inserted[before.start..<before.end], word: before.word),
+              punctuation == safeSuffix(revision[after.start..<after.end], word: after.word)
+        else { return nil }
+        return (before.word, after.word)
+    }
+
+    private static func plainName(_ token: Token) -> Bool {
+        (3...maxTermLength).contains(token.word.count) && token.word.allSatisfy(\.isLetter)
+    }
+
+    private static func safeSuffix(_ token: Substring, word: String) -> Substring? {
+        guard token.hasPrefix(word) else { return nil }
+        let suffix = token.dropFirst(word.count)
+        return suffix.count <= 1 && suffix.allSatisfy { ",.!?".contains($0) } ? suffix : nil
+    }
+
     public static func terms(baseline: String, inserted: String, edited: String, known: [DictionaryEntry] = []) -> [String] {
         let inserted = inserted.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !inserted.isEmpty, edited != baseline,

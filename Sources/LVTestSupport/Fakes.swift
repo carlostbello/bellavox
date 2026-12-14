@@ -138,6 +138,17 @@ public actor FakeScheduler: InferenceScheduling {
 
 /// Delivery double: records deliveries; outcome is scripted.
 public actor FakeDelivery: TextDelivering {
+    public private(set) var correctionEligibility: [Bool] = []
+    public func deliver(_ text: String, job: JobID, to target: DeliveryTarget,
+                        allowCorrectionLearning: Bool,
+                        isCurrent: @escaping @Sendable () async -> Bool,
+                        onPastePosted: @escaping @Sendable () async -> Void) async -> DeliveryOutcome {
+        correctionEligibility.append(allowCorrectionLearning)
+        let result = await deliver(text, job: job, to: target, isCurrent: isCurrent)
+        if result == .pasted { await onPastePosted() }
+        return result
+    }
+
     public var outcome: DeliveryOutcome
     public private(set) var delivered: [(JobID, String)] = []
     public private(set) var copied: [String] = []
