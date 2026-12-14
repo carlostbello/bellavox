@@ -3,6 +3,36 @@ import Foundation
 import IOKit
 import LVCore
 
+enum AudioObjectList {
+    static func read(selector: AudioObjectPropertySelector) -> [AudioObjectID]? {
+        let system = AudioObjectID(kAudioObjectSystemObject)
+        var address = MicrophoneDevices.property(selector)
+        for _ in 0..<3 {
+            var size: UInt32 = 0
+            guard AudioObjectGetPropertyDataSize(system, &address, 0, nil, &size) == noErr else { return nil }
+            let result = read(byteCount: size) { capacity, destination in
+                AudioObjectGetPropertyData(system, &address, 0, nil, &capacity, destination)
+            }
+            if let result { return result }
+        }
+        return nil
+    }
+
+    static func read(byteCount: UInt32, fill: (inout UInt32, UnsafeMutableRawPointer) -> OSStatus) -> [AudioObjectID]? {
+        let stride = UInt32(MemoryLayout<AudioObjectID>.stride)
+        guard byteCount.isMultiple(of: stride), byteCount <= 1_048_576 else { return nil }
+        guard byteCount > 0 else { return [] }
+        var ids = [AudioObjectID](repeating: 0, count: Int(byteCount / stride))
+        var written = byteCount
+        let status = ids.withUnsafeMutableBytes { buffer -> OSStatus in
+            guard let base = buffer.baseAddress else { return kAudioHardwareUnspecifiedError }
+            return fill(&written, base)
+        }
+        guard status == noErr, written <= byteCount, written.isMultiple(of: stride) else { return nil }
+        return Array(ids.prefix(Int(written / stride)))
+    }
+}
+
 public struct MicrophoneDevice: Identifiable, Equatable, Sendable {
     public enum Transport: Sendable {
         case builtIn, bluetooth, virtual, continuity, other
@@ -32,6 +62,11 @@ public struct MicrophoneDevices: Equatable, Sendable {
     public let inputs: [MicrophoneDevice]
     public let defaultUID: String?
     public let lidClosed: Bool
+    var serviceRestarted = false
+
+    func canReuse(_ device: MicrophoneDevice, selection: MicrophoneSelection) -> Bool {
+        !serviceRestarted && device == resolve(selection).input
+    }
 
     public struct Route: Equatable, Sendable {
         public let input: MicrophoneDevice?
@@ -81,20 +116,7 @@ public struct MicrophoneDevices: Equatable, Sendable {
     private static let system = AudioObjectID(kAudioObjectSystemObject)
 
     public static func current() -> MicrophoneDevices {
-        var address = property(kAudioHardwarePropertyDevices)
-        var size: UInt32 = 0
-        let inputs: [MicrophoneDevice]
-        if AudioObjectGetPropertyDataSize(system, &address, 0, nil, &size) == noErr,
-           size >= UInt32(MemoryLayout<AudioDeviceID>.size) {
-            var ids = [AudioDeviceID](repeating: 0, count: Int(size) / MemoryLayout<AudioDeviceID>.size)
-            let status = ids.withUnsafeMutableBytes { buffer -> OSStatus in
-                guard let base = buffer.baseAddress else { return kAudioHardwareUnspecifiedError }
-                return AudioObjectGetPropertyData(system, &address, 0, nil, &size, base)
-            }
-            inputs = status == noErr ? ids.prefix(Int(size) / MemoryLayout<AudioDeviceID>.size).compactMap(input) : []
-        } else {
-            inputs = []
-        }
+        let inputs = AudioObjectList.read(selector: kAudioHardwarePropertyDevices)?.compactMap(input) ?? []
         let defaultID = number(system, kAudioHardwarePropertyDefaultInputDevice)
         return MicrophoneDevices(inputs: inputs, defaultUID: inputs.first { $0.audioID == defaultID }?.id,
                                  lidClosed: clamshellClosed())
@@ -104,7 +126,7 @@ public struct MicrophoneDevices: Equatable, Sendable {
         var streams = property(kAudioDevicePropertyStreams, scope: kAudioDevicePropertyScopeInput)
         var size: UInt32 = 0
         guard AudioObjectGetPropertyDataSize(device, &streams, 0, nil, &size) == noErr, size > 0,
-              number(device, kAudioDevicePropertyDeviceIsAlive) != 0,
+              let alive = number(device, kAudioDevicePropertyDeviceIsAlive), alive != 0,
               let uid = string(device, kAudioDevicePropertyDeviceUID),
               let name = string(device, kAudioObjectPropertyName) else { return nil }
         let transport: MicrophoneDevice.Transport
@@ -158,7 +180,7 @@ public struct MicrophoneDevices: Equatable, Sendable {
 
 /// Owns the Core Audio system listener registrations for as long as the app needs route updates.
 public final class MicrophoneDeviceObserver {
-    private final class LidCallback {
+    private final class LidCallback: Sendable {
         let run: @Sendable (MicrophoneDevices) -> Void
         init(_ run: @escaping @Sendable (MicrophoneDevices) -> Void) { self.run = run }
     }
@@ -172,7 +194,17 @@ public final class MicrophoneDeviceObserver {
 
     public init(changed: @escaping @Sendable (MicrophoneDevices) -> Void) {
         lidCallback = LidCallback(changed)
-        block = { _, _ in changed(.current()) }
+        let changes = RouteChangeGate()
+        block = { [queue] count, addresses in
+            let properties = UnsafeBufferPointer(start: addresses, count: Int(count))
+            if properties.contains(where: { $0.mSelector == kAudioHardwarePropertyServiceRestarted }) {
+                var snapshot = MicrophoneDevices.current()
+                snapshot.serviceRestarted = true
+                changed(snapshot)
+            } else {
+                changes.request(on: queue) { changed(.current()) }
+            }
+        }
         for selector in [kAudioHardwarePropertyDevices, kAudioHardwarePropertyDefaultInputDevice, kAudioHardwarePropertyServiceRestarted] {
             var address = MicrophoneDevices.property(selector)
             if AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &address, queue, block) == noErr {
@@ -208,7 +240,7 @@ public final class MicrophoneDeviceObserver {
             IOObjectRelease(lidNotification)
             IONotificationPortDestroy(lidPort)
             // Keep the callback context alive until an in-flight callback leaves the queue.
-            queue.sync {}
+            queue.async { [lidCallback] in withExtendedLifetime(lidCallback) {} }
         }
         for selector in selectors {
             var address = MicrophoneDevices.property(selector)

@@ -27,7 +27,7 @@ public final class CanonicalResampler {
     private let converter: AVAudioConverter?
 
     public init(inputSampleRate: Double) throws {
-        guard inputSampleRate.isFinite, inputSampleRate > 0,
+        guard StampedSampleRing.supports(rate: inputSampleRate, channels: 1),
               let inFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: inputSampleRate, channels: 1, interleaved: false),
               let outFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: CanonicalAudio.sampleRate, channels: 1, interleaved: false)
         else { throw CaptureError.converterFailed }
@@ -50,13 +50,14 @@ public final class CanonicalResampler {
     public func process(_ mono: [Float]) throws -> [Float] {
         guard !mono.isEmpty else { return [] }
         guard let converter else { return Self.sanitized(mono) }
-        guard let input = AVAudioPCMBuffer(pcmFormat: inputFormat, frameCapacity: AVAudioFrameCount(mono.count)),
+        guard let frameCount = AVAudioFrameCount(exactly: mono.count),
+              let input = AVAudioPCMBuffer(pcmFormat: inputFormat, frameCapacity: frameCount),
               let dst = input.floatChannelData?[0]
         else { throw CaptureError.converterFailed }
         mono.withUnsafeBufferPointer { src in
             if let base = src.baseAddress { dst.update(from: base, count: src.count) }
         }
-        input.frameLength = AVAudioFrameCount(mono.count)
+        input.frameLength = frameCount
         return try run(converter, input: input, endOfStream: false)
     }
 
@@ -132,7 +133,8 @@ public final class CanonicalResampler {
     private func run(_ converter: AVAudioConverter, input: AVAudioPCMBuffer?, endOfStream: Bool) throws -> [Float] {
         let inFrames = Double(input?.frameLength ?? 0)
         let expected = Int((inFrames * CanonicalAudio.sampleRate / inputSampleRate).rounded(.up)) + 512
-        guard let output = AVAudioPCMBuffer(pcmFormat: outputFormat, frameCapacity: AVAudioFrameCount(expected)) else {
+        guard let capacity = AVAudioFrameCount(exactly: expected),
+              let output = AVAudioPCMBuffer(pcmFormat: outputFormat, frameCapacity: capacity) else {
             throw CaptureError.converterFailed
         }
         let feeder = ConverterFeeder(buffer: input, endOfStream: endOfStream)

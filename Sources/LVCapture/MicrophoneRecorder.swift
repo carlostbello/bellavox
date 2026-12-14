@@ -15,7 +15,7 @@ public actor MicrophoneRecorder: DictationRecording {
     private nonisolated let meter: LevelMeter
     private let processor: DictationProcessor
     private var host: MicrophoneEngineHost?
-    private var configurationObserver: (any NSObjectProtocol)?
+    private var idleGeneration: UInt64 = 0
     private var rebuildBudget = EngineRebuildBudget()
     private var currentJob: JobID?
     private var jobPressedAt: HostTime?
@@ -42,7 +42,9 @@ public actor MicrophoneRecorder: DictationRecording {
 
     public func routeChanged(_ devices: MicrophoneDevices) async {
         self.devices = devices
-        if currentJob != nil, let host, let device = host.device,
+        if devices.serviceRestarted, let host {
+            await handleConfigurationChange(hostID: host.id, forceRebuild: true)
+        } else if currentJob != nil, let host, let device = host.device,
            !devices.inputs.contains(where: { $0.audioID == device.audioID && !devices.isOffWithLidClosed($0) }) {
             await handleConfigurationChange(hostID: host.id)
         } else {
@@ -78,12 +80,15 @@ public actor MicrophoneRecorder: DictationRecording {
 
     public func prewarm() async throws {
         guard !releaseWhileIdle, currentJob == nil, host == nil else { return }
+        let requested = idleGeneration
         try await MicrophoneEngineHost.ensureMicrophonePermission()
-        guard !releaseWhileIdle, currentJob == nil, host == nil else { return }
+        guard requested == idleGeneration, !releaseWhileIdle, currentJob == nil, host == nil else { return }
+        try Task.checkCancellation()
         try await startEngine(on: resolvedInput())
     }
 
     public func idle() async {
+        idleGeneration &+= 1
         stopEngine()
         currentJob = nil
         jobPressedAt = nil
@@ -98,11 +103,13 @@ public actor MicrophoneRecorder: DictationRecording {
         // Reserve before suspending; only a still-current begin may open the input.
         currentJob = job
         jobPressedAt = pressedAt
-        let wasWarm = host != nil
+        let wasWarm = host?.ready == true
+        if !wasWarm, host != nil { stopEngine() }
         do {
             if !wasWarm {
                 try await MicrophoneEngineHost.ensureMicrophonePermission()
                 guard currentJob == job else { throw CaptureError.jobMismatch }
+                try Task.checkCancellation()
                 devices = .current()
                 try await startEngine(on: resolvedInput(), resetTimeline: true)
             }
@@ -215,23 +222,13 @@ public actor MicrophoneRecorder: DictationRecording {
         }
         // idle() may have stopped this engine while we were attaching: do not observe a dead engine.
         guard host === newHost else { return }
-        if let configurationObserver { NotificationCenter.default.removeObserver(configurationObserver) }
-        let identity = newHost.id
-        configurationObserver = NotificationCenter.default.addObserver(
-            forName: .AVAudioEngineConfigurationChange,
-            object: newHost.engine,
-            queue: nil
-        ) { [weak self] _ in
+        newHost.observeChanges { [weak self] identity in
             guard let self else { return }
             Task { await self.handleConfigurationChange(hostID: identity) }
         }
     }
 
     private func stopEngine() {
-        if let configurationObserver {
-            NotificationCenter.default.removeObserver(configurationObserver)
-        }
-        configurationObserver = nil
         host?.stop()
         host = nil
     }
@@ -239,12 +236,12 @@ public actor MicrophoneRecorder: DictationRecording {
     /// Device switch (e.g. AirPods 48 kHz <-> 16 kHz HFP): rebuild the engine. The consumer's
     /// assembler sees the host-time jump / rate change and records a `TimelineGap` instead of
     /// stretching timestamps. A job in progress keeps its audio.
-    private func handleConfigurationChange(hostID: UUID) async {
+    private func handleConfigurationChange(hostID: UUID, forceRebuild: Bool = false) async {
         guard let host, host.id == hostID else { return }
         devices = .current()
         // Same microphone: restart this engine in place. Rebuilding re-selects the device, which
         // itself posts a configuration change (see MicrophoneEngineHost.restartInPlace).
-        if let device = host.device, let input = resolvedInput(), device == input {
+        if !forceRebuild, let device = host.device, let input = resolvedInput(), device == input {
             do {
                 guard let ring = try host.restartInPlace() else { return }
                 let idle = currentJob == nil
@@ -270,9 +267,15 @@ public actor MicrophoneRecorder: DictationRecording {
         }
         LVLog.capture.info("input configuration changed; restarting microphone engine")
         stopEngine()
-        do {
-            try await startEngine(on: resolvedInput())
-        } catch {
+        let job = currentJob
+        let outcome = await SystemRestartBackoff.microphone.run(
+            shouldContinue: { self.currentJob == job && self.host == nil },
+            attempt: {
+                self.devices = .current()
+                try await self.startEngine(on: self.resolvedInput())
+            }
+        )
+        if case .failed(let error, _) = outcome {
             let now = clock.now()
             await processor.run { $0.recordGap(TimelineGap(start: now, end: now, reason: .deviceChanged)) }
             LVLog.capture.error("microphone restart failed code=\((error as NSError).code, privacy: .public)")

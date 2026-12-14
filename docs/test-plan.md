@@ -62,6 +62,23 @@ Scripts/check-no-network.sh
 | T0-3 `swift test --parallel` | all suites pass; `Integration…` suites reported as skipped | 2026-11-21 (`73e357d`, with CLT plugin path): 352 tests in 14 binaries pass (4/4 runs, no flakes) |
 | T0-4 `Scripts/check-no-network.sh` (source gates) | `OK` | 2026-11-21 (`73e357d`): `OK` (source and bundle gates) |
 
+### Audio route recovery regression
+
+Run the following from the package root, once per sanitizer, without overlapping other heavy workloads. On a Command Line Tools host add the testing plugin flags shown above.
+
+```sh
+qa=$(mktemp -d)
+for kind in address thread; do
+  swift test --no-parallel --scratch-path "$qa/$kind" --sanitize="$kind" \
+    --filter 'LVCaptureTests|LVMeetingsTests' || exit 1
+done
+swift test --filter 'NativeCaptureStressTests|MicrophoneTapLifecycleTests|EngineRebuildBudgetTests|failedMicrophoneRetapKeepsWritingSystemAudio'
+```
+
+These tests inject Swift errors, invalid formats, partial audio buffers, concurrent stops and scripted track loss. They do not throw Objective-C exceptions, access a microphone or simulate the HAL's internal device rebinding. With Swift 6.4 and the macOS 27 SDK on macOS 27, check that the release executable imports `installAudioTap` (`nm -u <binary> | swift demangle | grep installAudioTap`). On older configurations fresh starts still use the legacy API; changed formats must fall back to a bounded fresh engine instead of reinstalling on the existing graph. Swift error handling is not a general Objective-C exception boundary.
+
+On an approved device with consent and synthetic speech, exercise macOS 26 and 27 separately. Use the default input, a selected non-default USB mic and a Bluetooth headset. Repeat while idle, dictating, recording both tracks, and stopping. Switch default output rapidly, switch the same device's rate or headset profile, and unplug/reconnect the selected input. Include a session longer than 46 minutes. Check for no abort, stuck microphone indicator or restart loop, correct device selection, no stale sound or mute state in a second meeting, and time-aligned audio around each gap. Verify that an unrecoverable mic error is visible while healthy system audio continues through Stop and finalization. Do not change TCC or Accessibility settings for this test.
+
 ## Tier 1: real models, networking disabled
 
 Preconditions: weights provisioned with `Scripts/provision-models.sh` on an approved machine and

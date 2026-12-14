@@ -4,11 +4,31 @@ import AudioToolbox
 import CoreAudio
 import Foundation
 import LVCore
+import Synchronization
+
+final class RouteChangeGate: Sendable {
+    private let pending = Mutex(false)
+
+    func request(on queue: DispatchQueue = .global(), _ handler: @escaping @Sendable () -> Void) {
+        guard pending.withLock({ scheduled in
+            guard !scheduled else { return false }
+            scheduled = true
+            return true
+        }) else { return }
+        queue.asyncAfter(deadline: .now() + .milliseconds(100)) { [weak self] in
+            guard let self else { return }
+            pending.withLock { $0 = false }
+            handler()
+        }
+    }
+}
 
 /// Owns one `AVAudioEngine` whose input-node tap copies device-format blocks into a
 /// `StampedSampleRing`. Not thread-safe: owned by one actor.
 final class MicrophoneEngineHost {
-    let engine = AVAudioEngine()
+    private let engine = AVAudioEngine()
+    private var observer: (any NSObjectProtocol)?
+    private var changes = RouteChangeGate()
     let id = UUID()
     private var tap = MicrophoneTapLifecycle()
     private(set) var device: MicrophoneDevice?
@@ -28,10 +48,29 @@ final class MicrophoneEngineHost {
         return currentID
     }
 
+    private func withUnit<Value>(_ body: (AudioUnit) throws -> Value) throws -> Value {
+        let input = engine.inputNode
+        #if compiler(>=6.4) && canImport(AVFAudio, _version: 794)
+        if #available(macOS 27, *) {
+            return try input.withAudioUnit { unit in
+                guard let unit else { throw CaptureError.noInputDevice }
+                return try body(unit)
+            }
+        }
+        #endif
+        guard let unit = input.audioUnit else { throw CaptureError.noInputDevice }
+        return try body(unit)
+    }
+
+    private func verifyBinding() throws {
+        guard let device, try withUnit(boundDevice) == device.audioID else { throw CaptureError.noInputDevice }
+    }
+
     func start(device: MicrophoneDevice?, ringSeconds: Double = 4) throws -> StampedSampleRing {
         guard self.device == nil else { throw CaptureError.engineStartFailed(status: -1) }
-        guard let device, let audioUnit = engine.inputNode.audioUnit else { throw CaptureError.noInputDevice }
-        if boundDevice(audioUnit) != device.audioID {
+        guard let device else { throw CaptureError.noInputDevice }
+        try withUnit { audioUnit in
+            guard boundDevice(audioUnit) != device.audioID else { return }
             var audioID = device.audioID
             let status = AudioUnitSetProperty(
                 audioUnit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0,
@@ -46,10 +85,11 @@ final class MicrophoneEngineHost {
 
     func restartInPlace(ringSeconds: Double = 4) throws -> StampedSampleRing? {
         let input = engine.inputNode
-        guard tap.installed, let device, let unit = input.audioUnit,
-              boundDevice(unit) == device.audioID else { throw CaptureError.noInputDevice }
+        guard tap.installed else { throw CaptureError.noInputDevice }
+        try verifyBinding()
         if tap.canResume(hardware: input.inputFormat(forBus: 0), output: input.outputFormat(forBus: 0)) {
             if !engine.isRunning { try engine.start() }
+            try verifyBinding()
             return nil
         }
         #if compiler(>=6.4) && canImport(AVFAudio, _version: 794)
@@ -64,20 +104,47 @@ final class MicrophoneEngineHost {
     private func activate(ringSeconds: Double) throws -> StampedSampleRing {
         let engine = self.engine
         let input = engine.inputNode
+        let hardware = input.inputFormat(forBus: 0)
+        let output = input.outputFormat(forBus: 0)
         return try tap.activate(
-            hardware: input.inputFormat(forBus: 0), output: input.outputFormat(forBus: 0), seconds: ringSeconds,
-            install: { try MicrophoneTapFactory.install(on: input, ring: $0) },
+            hardware: hardware, output: output, seconds: ringSeconds,
+            install: { ring in
+                try self.verifyBinding()
+                guard hardware == input.inputFormat(forBus: 0), output == input.outputFormat(forBus: 0) else {
+                    throw CaptureError.noInputDevice
+                }
+                try MicrophoneTapFactory.install(on: input, ring: ring)
+            },
             start: {
                 if !engine.isRunning {
                     engine.prepare()
                     try engine.start()
                 }
+                try self.verifyBinding()
             },
             remove: { input.removeTap(onBus: 0) }, stop: { engine.stop() }
         )
     }
 
+    var ready: Bool {
+        guard engine.isRunning, (try? verifyBinding()) != nil else { return false }
+        let input = engine.inputNode
+        return tap.canResume(hardware: input.inputFormat(forBus: 0), output: input.outputFormat(forBus: 0))
+    }
+
+    func observeChanges(_ handler: @escaping @Sendable (UUID) -> Void) {
+        if let observer { NotificationCenter.default.removeObserver(observer) }
+        let notify: @Sendable () -> Void = { [changes, id] in changes.request { handler(id) } }
+        observer = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange, object: engine, queue: nil
+        ) { _ in notify() }
+        if !ready { notify() }
+    }
+
     func stop() {
+        if let observer { NotificationCenter.default.removeObserver(observer) }
+        observer = nil
+        changes = RouteChangeGate()
         guard tap.installed else { return }
         let engine = self.engine
         tap.detach { engine.inputNode.removeTap(onBus: 0) }

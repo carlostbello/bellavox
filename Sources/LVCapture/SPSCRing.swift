@@ -153,6 +153,7 @@ public struct BlockStamp: Sendable, Equatable, BitwiseCopyable {
     public var frameCount: UInt32
     public var channelCount: UInt16
     public var flags: UInt16
+    var droppedBefore = 0
 
     public init(hostTicks: UInt64, sampleRate: Double, frameCount: UInt32, channelCount: UInt16, flags: UInt16 = 0) {
         self.hostTicks = hostTicks
@@ -210,6 +211,8 @@ public final class StampedSampleRing: Sendable {
     /// Publishes `sampleCount` staged samples, then the stamp that describes them.
     @inline(__always)
     public func commit(sampleCount: Int, stamp: BlockStamp) {
+        var stamp = stamp
+        stamp.droppedBefore = droppedBlockCount
         samples.publish(sampleCount)
         withUnsafePointer(to: stamp) { stamps.stage($0, count: 1) }
         stamps.publish(1)

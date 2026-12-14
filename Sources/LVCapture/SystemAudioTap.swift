@@ -224,7 +224,7 @@ final class SystemAudioTap {
 
     /// Installs a HAL listener for default-output-device changes; the handler runs on the token's
     /// queue. Remove it with `removeDefaultOutputListener`.
-    static func addDefaultOutputListener(queue: DispatchQueue, handler: @escaping @Sendable () -> Void) -> DefaultOutputListenerToken? {
+    static func addDefaultOutputListener(queue: DispatchQueue, handler: @escaping @Sendable (UUID) -> Void) -> DefaultOutputListenerToken? {
         let token = DefaultOutputListenerToken(queue: queue, handler: handler)
         var address = globalAddress(kAudioHardwarePropertyDefaultOutputDevice)
         let status = AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &address, queue, token.block)
@@ -278,7 +278,7 @@ final class SystemAudioTap {
         let format = try Self.tapFormat(newTap)
         let isFloat = (format.mFormatFlags & AudioFormatFlags(kAudioFormatFlagIsFloat)) != 0
         guard format.mFormatID == AudioFormatID(kAudioFormatLinearPCM), isFloat, format.mBitsPerChannel == 32,
-              format.mSampleRate > 0, format.mChannelsPerFrame > 0
+              StampedSampleRing.supports(rate: format.mSampleRate, channels: Int(format.mChannelsPerFrame))
         else { throw CaptureError.converterFailed }
 
         var aggregate: [String: Any] = [
@@ -314,6 +314,9 @@ final class SystemAudioTap {
         // differ from the tap format (e.g. a 96 kHz DAC or 16 kHz Bluetooth HFP). Stamp blocks with
         // the rate the IOProc actually runs at. Confirm on the runner across output rates.
         let ioRate = Self.nominalSampleRate(newAggregate) ?? format.mSampleRate
+        guard StampedSampleRing.supports(rate: ioRate, channels: Int(format.mChannelsPerFrame)) else {
+            throw CaptureError.converterFailed
+        }
         let ring = StampedSampleRing.sized(sampleRate: ioRate, channels: Int(format.mChannelsPerFrame), seconds: 4)
         let tapNonInterleaved = (format.mFormatFlags & AudioFormatFlags(kAudioFormatFlagIsNonInterleaved)) != 0
         let block = SystemTapIOBlockFactory.makeIOBlock(
@@ -488,12 +491,13 @@ final class SystemAudioTap {
 /// listeners by block identity, so the very same `@convention(block)` value must be passed to
 /// add and remove; re-bridging a Swift closure at each call would never match (Neon re-review #1).
 final class DefaultOutputListenerToken: @unchecked Sendable {
+    let id = UUID()
     let queue: DispatchQueue
     let block: @convention(block) (UInt32, UnsafePointer<AudioObjectPropertyAddress>) -> Void
 
-    init(queue: DispatchQueue, handler: @escaping @Sendable () -> Void) {
+    init(queue: DispatchQueue, handler: @escaping @Sendable (UUID) -> Void) {
         self.queue = queue
-        self.block = { _, _ in handler() }
+        self.block = { [id] _, _ in handler(id) }
     }
 }
 
@@ -575,18 +579,21 @@ enum SystemTapIOBlockFactory {
             let bufferCount = buffers.count
             // Select the tap's trailing buffer(s) without allocating (real-time thread).
             let needed = tapNonInterleaved ? tapChannels : 1
-            guard tapChannels > 0, bufferCount >= needed else { return }
+            guard StampedSampleRing.supports(rate: sampleRate, channels: tapChannels), bufferCount >= needed else { return }
             let firstIndex = bufferCount - needed
             let first = buffers[firstIndex]
             let firstChannels = Int(first.mNumberChannels)
             guard firstChannels == (tapNonInterleaved ? 1 : tapChannels), let firstData = first.mData else { return }
-            let frames = Int(first.mDataByteSize) / (MemoryLayout<Float>.size * firstChannels)
+            let stride = MemoryLayout<Float>.size * firstChannels
+            guard Int(first.mDataByteSize).isMultiple(of: stride),
+                  Int(bitPattern: firstData).isMultiple(of: MemoryLayout<Float>.alignment) else { return }
+            let frames = Int(first.mDataByteSize) / stride
             guard frames > 0 else { return }
 
             let interleaved = !tapNonInterleaved && tapChannels > 1
             let channels = tapChannels
             let total = frames * channels
-            guard channels <= Int(UInt16.max), ring.canAccept(sampleCount: total) else {
+            guard ring.canAccept(sampleCount: total) else {
                 ring.dropBlock(sampleCount: total)
                 return
             }
@@ -596,7 +603,8 @@ enum SystemTapIOBlockFactory {
                 for c in 0..<channels {
                     let b = buffers[firstIndex + c]
                     guard let p = b.mData, b.mNumberChannels == 1,
-                          Int(b.mDataByteSize) >= frames * MemoryLayout<Float>.size
+                          Int(bitPattern: p).isMultiple(of: MemoryLayout<Float>.alignment),
+                          b.mDataByteSize == first.mDataByteSize
                     else { return } // nothing published; staged bytes are simply overwritten later
                     ring.samples.stage(p.assumingMemoryBound(to: Float.self), count: frames, offset: c * frames)
                 }

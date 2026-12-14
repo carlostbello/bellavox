@@ -22,7 +22,7 @@ public enum AudioFileLoader {
         }
         var output: [Float] = []
         let expected = Double(file.length) * CanonicalAudio.sampleRate / format.sampleRate
-        if expected.isFinite, expected > 0 { output.reserveCapacity(Int(expected) + 1_024) }
+        if expected.isFinite, expected > 0 { output.reserveCapacity(Int(min(expected, 8_388_608))) }
         while file.framePosition < file.length {
             try file.read(into: buffer, frameCount: chunkFrames)
             if buffer.frameLength == 0 { break }

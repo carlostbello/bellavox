@@ -28,7 +28,8 @@ public final class CanonicalStreamAssembler {
     private var expectedNext: HostTime?
     private var pendingSegmentStart = false
     private var lastDroppedBlocks = 0
-    private var lastRing: ObjectIdentifier?
+    private weak var lastRing: StampedSampleRing?
+    private var ringChanged = false
 
     public init(downmix: DownmixMode = .average) {
         self.downmix = downmix
@@ -45,15 +46,15 @@ public final class CanonicalStreamAssembler {
 
     /// Drains every complete block currently in `ring`.
     public func drain(_ ring: StampedSampleRing, now: HostTime) throws -> [CanonicalStreamEvent] {
-        let id = ObjectIdentifier(ring)
-        if lastRing != id {
+        if lastRing !== ring {
             // A new producer ring (engine restart) starts its drop counter at zero.
-            lastRing = id
+            lastRing = ring
+            ringChanged = expectedNext != nil
             lastDroppedBlocks = 0
         }
         var events: [CanonicalStreamEvent] = []
         while let block = ring.popBlock() {
-            events += try ingest(block.stamp, samples: block.samples, droppedBlocks: ring.droppedBlockCount, fallbackNow: now)
+            events += try ingest(block.stamp, samples: block.samples, droppedBlocks: block.stamp.droppedBefore, fallbackNow: now)
         }
         return events
     }
@@ -62,13 +63,15 @@ public final class CanonicalStreamAssembler {
     public func ingest(_ stamp: BlockStamp, samples: [Float], droppedBlocks: Int = 0, fallbackNow: HostTime) throws -> [CanonicalStreamEvent] {
         let frames = Int(stamp.frameCount)
         let channels = Int(stamp.channelCount)
-        guard frames > 0, channels > 0, stamp.sampleRate.isFinite, stamp.sampleRate > 0 else { return [] }
+        guard frames > 0, StampedSampleRing.supports(rate: stamp.sampleRate, channels: channels),
+              samples.count == frames * channels else { return [] }
 
         let host: HostTime = stamp.hostTicks != 0 ? HostTime(machTicks: stamp.hostTicks) : (expectedNext ?? fallbackNow)
         let dropped = droppedBlocks > lastDroppedBlocks
         lastDroppedBlocks = max(lastDroppedBlocks, droppedBlocks)
         let rateChanged = resampler != nil && stamp.sampleRate != rate
-        var discontinuous = dropped
+        var discontinuous = dropped || ringChanged
+        ringChanged = false
         if let expected = expectedNext, abs(host.seconds(since: expected)) > discontinuityTolerance {
             discontinuous = true
         }
@@ -117,6 +120,7 @@ public final class CanonicalStreamAssembler {
         pendingSegmentStart = false
         lastDroppedBlocks = 0
         lastRing = nil
+        ringChanged = false
     }
 
     private func emit(_ samples: [Float]) -> [CanonicalStreamEvent] {
