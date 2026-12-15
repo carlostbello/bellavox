@@ -1,3 +1,4 @@
+import Charts
 import LVCore
 import LVStorage
 import SwiftUI
@@ -8,6 +9,7 @@ struct HistoryView: View {
     @ViewState private var query = ""
     @ViewState private var selection: Set<UUID> = []
     @ViewState private var pendingDelete: Set<UUID>?
+    @ViewState private var showingActivity = false
 
     private var filtered: [DictationEntry] { model.searchHistory(query) }
     private var selectedEntries: [DictationEntry] { model.history.filter { selection.contains($0.id) } }
@@ -16,6 +18,19 @@ struct HistoryView: View {
         let entries = filtered
         VStack(spacing: 0) {
             PaneHeader("History") {
+                Button {
+                    showingActivity.toggle()
+                } label: {
+                    Label("Dictation Activity", systemImage: "chart.bar.xaxis")
+                        .labelStyle(.iconOnly)
+                }
+                .buttonStyle(.borderless)
+                .disabled(model.history.isEmpty)
+                .help("Dictation Activity")
+                .popover(isPresented: $showingActivity) {
+                    HistoryActivityView(stats: HistoryStats.compute(model.history))
+                }
+
                 Menu {
                     Button("Select All") { selection = Set(entries.map(\.id)) }.disabled(entries.isEmpty)
                     Button("Delete Selected…", role: .destructive) { pendingDelete = selection }.disabled(selection.isEmpty)
@@ -204,7 +219,7 @@ private struct StatsStrip: View {
         HStack(spacing: 18) {
             stat("Dictations", "\(stats.totalDictations)")
             stat("Words", stats.totalWords.formatted())
-            stat("Avg speed", stats.averageWordsPerMinute > 0 ? "\(Int(stats.averageWordsPerMinute.rounded())) wpm" : "—")
+            stat("Avg speed", stats.averageWordsPerMinute > 0 ? "\(stats.averageWordsPerMinute.formatted(.number.precision(.fractionLength(0)))) wpm" : "—")
             stat("Streak", stats.currentStreakDays > 0 ? "\(stats.currentStreakDays) day\(stats.currentStreakDays == 1 ? "" : "s")" : "—")
             if let top = stats.topApps.first(where: { $0.bundleID != HistoryStats.unknownApp }), let name = AppDisplay.name(for: top.bundleID) {
                 stat("Top app", name)
@@ -222,5 +237,77 @@ private struct StatsStrip: View {
             Text(label).font(.caption).foregroundStyle(.secondary)
         }
         .accessibilityElement(children: .combine)
+    }
+}
+
+
+private struct HistoryActivityView: View {
+    let stats: HistoryStats
+
+    private struct Activity: Identifiable {
+        let id: Date
+        let dictations: Int
+    }
+
+    private var lastTwoWeeks: [Activity] {
+        let calendar = Calendar.current
+        let today = calendar.startOfDay(for: Date())
+        let counts = Dictionary(uniqueKeysWithValues: stats.daily.map { ($0.date, $0.dictations) })
+        return (-13...0).compactMap { offset in
+            calendar.date(byAdding: .day, value: offset, to: today).map {
+                let day = calendar.startOfDay(for: $0)
+                return Activity(id: day, dictations: counts[day, default: 0])
+            }
+        }
+    }
+
+    var body: some View {
+        let activity = lastTwoWeeks
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Dictation Activity").font(.headline)
+
+            GroupBox("Dictations in the Last 14 Days") {
+                if activity.allSatisfy({ $0.dictations == 0 }) {
+                    Text("No dictations in this period.")
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                } else {
+                    Chart(activity) { day in
+                        BarMark(
+                            x: .value("Day", day.id, unit: .day),
+                            y: .value("Dictations", day.dictations)
+                        )
+                        .accessibilityLabel(day.id.formatted(date: .abbreviated, time: .omitted))
+                        .accessibilityValue("\(day.dictations) dictations")
+                    }
+                    .frame(height: 114)
+                }
+            }
+
+            LabeledContent("Active days", value: stats.activeDays.formatted())
+            LabeledContent("Longest streak", value: "\(stats.longestStreakDays) days")
+            LabeledContent("Estimated time saved", value: savedTime)
+                .help("Based on typing at 40 words per minute and dictations with recorded speaking time.")
+
+            GroupBox("Top Apps") {
+                VStack(alignment: .leading, spacing: 5) {
+                    ForEach(stats.topApps.prefix(5).map(\.bundleID), id: \.self) { bundleID in
+                        LabeledContent(appName(bundleID), value: (stats.perApp[bundleID] ?? 0).formatted())
+                    }
+                }
+            }
+        }
+        .padding(16)
+        .frame(width: 340)
+    }
+
+    private var savedTime: String {
+        guard stats.totalSpeakingSeconds > 0 else { return "Unavailable" }
+        return Duration.seconds(stats.estimatedSecondsSaved()).formatted(.units(allowed: [.hours, .minutes, .seconds], width: .abbreviated, maximumUnitCount: 2))
+    }
+
+    private func appName(_ bundleID: String) -> String {
+        if bundleID == HistoryStats.unknownApp { return "Unknown app" }
+        return AppDisplay.name(for: bundleID) ?? bundleID
     }
 }

@@ -211,9 +211,23 @@ public struct DictationTimeline: Sendable {
             guard hi > lo else { continue }
             let sliceStart = SampleClock.time(ofIndex: lo, origin: segment.start)
             if spanStart == nil { spanStart = sliceStart }
-            let result = MuteExcisor.excise(Array(segment.samples[lo..<hi]), start: sliceStart, intervals: intervals)
-            out.append(contentsOf: result.samples)
-            excised.append(contentsOf: result.excised)
+            let muted = MuteExcisor.mutedIndexRanges(count: hi - lo, start: sliceStart, intervals: intervals)
+            // Hand off a single full, unmuted segment using Array's shared storage.
+            if segments.count == 1, lo == 0, hi == segment.samples.count, muted.isEmpty {
+                out = segment.samples
+                break
+            }
+            // Copy audible slices directly into the result, without a full-size temporary.
+            var cursor = lo
+            for range in muted {
+                out.append(contentsOf: segment.samples[cursor..<(lo + range.lowerBound)])
+                cursor = lo + range.upperBound
+                excised.append(MuteRange(
+                    start: SampleClock.time(ofIndex: range.lowerBound, origin: sliceStart),
+                    end: SampleClock.time(ofIndex: range.upperBound, origin: sliceStart)
+                ))
+            }
+            out.append(contentsOf: segment.samples[cursor..<hi])
         }
         let windowGaps = gaps.compactMap { gap -> TimelineGap? in
             guard gap.end > from, gap.start < to else { return nil }

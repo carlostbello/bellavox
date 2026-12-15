@@ -32,6 +32,31 @@ import Testing
         }
     }
 
+    @Test func thirtyMinuteCaptureClipsAndExcisesMute() throws {
+        let cap = 30 * 60
+        let rate = CanonicalAudio.sampleRateInt
+        let job = JobID()
+        var timeline = DictationTimeline(preRollSeconds: 0, maxDictationSeconds: Double(cap))
+        let audible = Array(repeating: Self.speech, count: rate)
+        let muted = Array(repeating: Self.secret, count: rate)
+        timeline.begin(job, pressedAt: origin)
+        for second in 0...cap {
+            let time = at(Double(second))
+            if second == 700 { timeline.setMuted(true, at: time, job: job) }
+            if second == 701 { timeline.setMuted(false, at: time, job: job) }
+            timeline.append(second == 700 || second == cap ? muted : audible,
+                            start: time, startsSegment: false)
+        }
+
+        #expect(timeline.reachedMaximum)
+        #expect(timeline.bufferedSampleCount == cap * rate)
+        let span = try timeline.finish(job, end: at(Double(cap + 1)))
+        #expect(span.samples.count == (cap - 1) * rate)
+        #expect(span.muteRanges == [MuteRange(start: at(700), end: at(701))])
+        #expect(!span.samples.contains(Self.secret))
+        #expect(timeline.bufferedSampleCount == 0)
+    }
+
     @Test func idlePreRollIsBounded() {
         var tl = DictationTimeline(config: CaptureConfig(preRollSeconds: 0.4))
         feed(&tl, from: 0, to: 5)

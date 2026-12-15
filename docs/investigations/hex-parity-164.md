@@ -1,6 +1,6 @@
 # Hex → BellaVox: feature and logic audit, 14 December 2026
 
-**The best next experiment is not a verbatim port.** Both apps can remove a remote sentence transcribed on the mic. Hex can remove it even when the acoustic evidence says local; BellaVox can keep it even when the words are identical. Neither decision recovers a quiet local answer the recognizer never emitted. Neither production meeting path here cancels speaker output in the waveform. This does not diagnose any particular Teams call.
+**The best next experiment is not a verbatim port.** Both apps can remove a remote sentence transcribed on the mic. Hex can remove it even when the acoustic evidence says local; BellaVox can keep it even when the words are identical. Neither decision recovers a quiet local answer the recognizer never emitted. Neither baseline meeting path cancels speaker output in the waveform. The follow-up Lab uses the reference before ASR. This does not diagnose any particular Teams call.
 
 ## Scope and reproduction
 
@@ -8,11 +8,11 @@ This matrix describes the build 164 baseline. The [branch settings guide](../../
 
 | Area | Experimental branch | Remaining difference |
 |---|---|---|
-| Meeting speech | [Grouped matching and late evidence](meetings-echo-harness/build-164.md#speakerphone-lab), dictation exclusion | Local acoustic evidence vetoes removal. No voiceprint naming or real-call validation. |
+| Meeting speech | [Grouped matching and late evidence](meetings-echo-harness/build-164.md#speakerphone-lab), dictation exclusion and [optional signal reduction](meetings-echo-harness/build-164.md#recover-overlapping-speech) | Local acoustic evidence vetoes removal. No voiceprint naming or real-call validation. |
 | Recording safety | Pending-final retries, retention protection, previous transcript restore | No heuristic automatic stop or automatic removal of silent meetings. |
-| Daily workflows | HUD preview, spoken stop, optional ten-minute limit, additional shortcuts, correction review and per-app overrides | No provisional typing, browser inspection, thirty-minute guarantee or separate structural model. |
-| Meeting organization | Calendar filters, per-app audio selection, tags and refined chapter cuts | Scope chosen before recording. No per-tab capture or automatic recording policy. |
-| Local integrations | [CLI and Swift client](../local-control.md), screenshot markup and explicit clipboard handoff | Status and pane navigation only. No remote control server, agent routing or background screen recording. |
+| Daily workflows | HUD preview, spoken stop, optional thirty-minute limit, additional shortcuts, correction review and per-app overrides | No provisional typing, browser inspection or separate structural model. |
+| Meeting organization | Provider offer filters, snooze, per-app audio selection, tags, phrase queries, paired Markdown notes and refined chapter cuts | Scope chosen before recording. No per-tab capture or automatic recording policy. |
+| Local integrations | [CLI and Swift client](../local-control.md), screenshot markup and explicit clipboard handoff | Lifecycle polling, pane navigation and offline history, vocabulary, settings and rule processing. No remote control server, agent routing or background screen recording. |
 
 - H = [stable v3.8.1](https://github.com/anomalyco/hex/tree/48df8ee66f84a9aff86f8dfecb386b3daf4fd06c), published 11 December. D = [dev](https://github.com/anomalyco/hex/tree/cc3e571d52dec976108b7b52a3a0c0d5d01686ff). Rechecked GitHub releases/latest and remote tag and branch IDs, compared both source archives. Paths below relative to `src/` unless otherwise noted. H is the product baseline; D is not a release.
 - B = BellaVox `d196758748100dd7c654621ab4f253b257ce4b99` build 164; E = experimental code `82e49983857cbf8043e1d1a4b87a16bd37fa4799` (docs head `492e623`). B paths relative to `Sources/`, `.swift` sometimes omitted. Only the echo experiment changes product code between these trees; off by default. No installed app changes.

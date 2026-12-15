@@ -239,7 +239,7 @@ final class AppModel {
     /// The calendar event the visible reminder capsule refers to.
     @ObservationIgnored private var activeReminder: MeetingCalendarContext?
     /// Event occurrences already reminded about or dismissed (one reminder per occurrence).
-    @ObservationIgnored private var dismissedReminderIDs: Set<String> = []
+    @ObservationIgnored private var reminderSchedule = ReminderSchedule()
     /// Index over dictation history (BM25, stemmed, typo-tolerant); rebuilt when history reloads.
     @ObservationIgnored private(set) var historyIndex = TranscriptSearchIndex(documents: [])
     /// The detected call the visible offer refers to, with its matched calendar event.
@@ -1850,6 +1850,10 @@ final class AppModel {
     /// Polls only while offers are wanted or a call-started recording needs its end detected.
     /// Stopping resets the detector (accumulation, active calls and snoozes).
     private func updateCallMonitoring() {
+        if let offer = pendingCallOffer, !settings.allowsCallOffer(offer.detection) {
+            pendingCallOffer = nil
+            capsule?.withdrawOffer()
+        }
         let wanted = settings.offerToRecordCalls || meetingFromCallOffer
         guard wanted != callMonitorRunning else { return }
         callMonitorRunning = wanted
@@ -1868,7 +1872,7 @@ final class AppModel {
         case .callDetected(let detection):
             // An offer that timed out on its own no longer blocks a new one.
             if pendingCallOffer != nil, !isOfferVisible { pendingCallOffer = nil }
-            guard !meetingLifecycleBusy, settings.offerToRecordCalls, pendingCallOffer == nil else { return }
+            guard !meetingLifecycleBusy, settings.allowsCallOffer(detection), pendingCallOffer == nil else { return }
             let now = Date()
             let filterRevision = calendarFilterRevision
             calendarAccess = services.calendarMonitor.access()
@@ -1878,7 +1882,7 @@ final class AppModel {
             // A dismissed calendar event suppresses offers from any app until it ends.
             guard !calendarSuppression.isSuppressed(calendar, now: now) else { return }
             // State may have changed during the calendar lookup.
-            guard !meetingLifecycleBusy, settings.offerToRecordCalls, pendingCallOffer == nil else { return }
+            guard !meetingLifecycleBusy, settings.allowsCallOffer(detection), pendingCallOffer == nil else { return }
             pendingCallOffer = (detection, calendar)
             // A call offer replaces a visible calendar reminder.
             activeReminder = nil
@@ -1970,7 +1974,7 @@ final class AppModel {
             reminderPoll?.cancel()
             reminderPoll = nil
             if case .reminder = capsule?.state.mode {
-                if let activeReminder { dismissedReminderIDs.remove(Self.reminderKey(activeReminder)) }
+                if let activeReminder { reminderSchedule.reconsider(activeReminder) }
                 capsule?.hide()
             }
             activeReminder = nil
@@ -2015,14 +2019,15 @@ final class AppModel {
         guard !Task.isCancelled, settings.showCalendarReminders, settings.calendarReminderLead == lead,
               calendarAccess == .granted, services.calendarMonitor.access() == .granted, canShowReminder else { return }
         let checkedAt = Date()
+        reminderSchedule.prune(now: checkedAt)
         let candidate = upcoming.first { event in
             CalendarMeetingMonitor.isReminderCandidate(event, now: checkedAt, lead: lead)
                 && !calendarSuppression.isSuppressed(event, now: now)
-                && !dismissedReminderIDs.contains(Self.reminderKey(event))
+                && reminderSchedule.ready(event, now: checkedAt)
         }
         guard let candidate else { return }
         // One reminder per occurrence, even if it times out unanswered.
-        dismissedReminderIDs.insert(Self.reminderKey(candidate))
+        reminderSchedule.markShown(candidate)
         activeReminder = candidate
         capsule?.showReminder(candidate)
     }
@@ -2033,7 +2038,7 @@ final class AppModel {
         if reminder == nil, case .reminder(let shown) = capsule?.state.mode { reminder = shown }
         guard let reminder else { capsule?.hide(); return }
         activeReminder = nil
-        dismissedReminderIDs.insert(Self.reminderKey(reminder))
+        reminderSchedule.markShown(reminder)
         if joinFirst, let url = reminder.joinURL, Self.isOpenableJoinURL(url) {
             NSWorkspace.shared.open(url)
         }
@@ -2043,13 +2048,20 @@ final class AppModel {
 
     func joinCalendarMeeting(_ meeting: MeetingCalendarContext) {
         guard let url = meeting.joinURL, Self.isOpenableJoinURL(url) else { return }
-        dismissedReminderIDs.insert(Self.reminderKey(meeting))
+        reminderSchedule.markShown(meeting)
         if activeReminder.map(Self.reminderKey) == Self.reminderKey(meeting) { dismissCalendarReminder() }
         NSWorkspace.shared.open(url)
     }
 
+    func snoozeCalendarReminder() {
+        guard case .reminder(let event) = capsule?.state.mode, event == activeReminder else { return }
+        reminderSchedule.snooze(event, now: Date())
+        activeReminder = nil
+        capsule?.hide()
+    }
+
     func dismissCalendarReminder() {
-        if let reminder = activeReminder { dismissedReminderIDs.insert(Self.reminderKey(reminder)) }
+        if let reminder = activeReminder { reminderSchedule.markShown(reminder) }
         activeReminder = nil
         if case .reminder = capsule?.state.mode { capsule?.hide() }
     }

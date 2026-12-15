@@ -42,12 +42,13 @@ struct DesktopLabRow: Identifiable {
 
     static let sections: [(title: String, rows: [Self])] = [
         ("Dictation", [
-            Self(id: .longDictation, title: "Longer dictations", detail: "Allow up to 10 minutes instead of 5 for new dictations. Longer recordings use more memory and take longer to transcribe.", icon: "timer"),
+            Self(id: .longDictation, title: "Longer dictations", detail: "Allow up to 30 minutes instead of 5 for new dictations. Longer recordings use more memory and take longer to transcribe.", icon: "timer"),
             Self(id: .liveDictation, title: "Live dictation preview", detail: "Show provisional words while you speak. Only the final text is copied or pasted.", icon: "text.bubble"),
             Self(id: .spokenStop, title: "Spoken stop", detail: "Say “over and out” and pause during hands-free dictation. Per-app phrases need at least two words. You can still stop with the shortcut.", icon: "stop.circle"),
         ]),
         ("Meetings", [
             Self(id: .speakerphone, title: "Reduce speakerphone duplicates", detail: "Compare microphone speech with call audio. Repeated phrases may be hidden, and finalization takes longer. Raw tracks are unchanged.", icon: "speaker.wave.2"),
+            Self(id: .referenceReduction, title: "Recover overlapping speech", detail: "Try removing a delayed copy of call audio before microphone transcription. Includes duplicate filtering. May miss replies or change words. Keeps original tracks.", icon: "waveform.path"),
             Self(id: .excludeDictation, title: "Exclude dictation from meeting mic", detail: "Silence the meeting microphone during new dictations. System audio continues. This does not mute your call.", icon: "mic.slash"),
         ]),
         ("Local tools", [

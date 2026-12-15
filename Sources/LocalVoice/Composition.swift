@@ -67,7 +67,9 @@ final class AppServices {
     private var meetingEcho: EchoSuppression {
         var suppression = EchoSuppression()
         suppression.parameters.suppressPostMuteCopies = ProcessInfo.processInfo.environment["LV_ECHO_EXPERIMENT"] == "1"
-        suppression.parameters.reconcileTranscriptEcho = dictationSettings.withLock { $0.desktopLabs[.speakerphone] }
+        let labs = dictationSettings.withLock { $0.desktopLabs }
+        suppression.parameters.reduceReference = labs[.referenceReduction]
+        suppression.parameters.reconcileTranscriptEcho = labs[.speakerphone] || labs[.referenceReduction]
             || ProcessInfo.processInfo.environment["LV_ECHO_PARITY"] == "1"
         return suppression
     }

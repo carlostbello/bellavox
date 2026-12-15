@@ -33,11 +33,13 @@ struct SpeakerphoneReplayTests {
         var suppression: EchoSuppression = ReproEnvironment.env["LV_ECHO_RAW"] == "1" ? .disabled : EchoSuppression()
         suppression.parameters.suppressPostMuteCopies = ReproEnvironment.env["LV_ECHO_EXPERIMENT"] == "1"
         suppression.parameters.reconcileTranscriptEcho = ReproEnvironment.env["LV_ECHO_PARITY"] == "1"
+        suppression.parameters.reduceReference = ReproEnvironment.env["LV_REFERENCE_REDUCTION"] == "1"
         let cases = ["mic", "far", "headphones", "bleed", "double", "quiet", "reply", "lead", "late", "mute", "gap",
                      "muteReply", "muteQuiet", "muteDouble", "clearReply", "muteClearReply", "soft", "muteSoft",
                      "repeat", "muteOther", "muteLead", "muteLate", "muteRepeat", "muteAfter",
                      "mutePrefix", "muteSuffix", "muteMiddle"]
-        for name in cases {
+        let probes = ["probeQuiet", "probeShort", "probeDrift", "probeRoom"]
+        for name in ReproEnvironment.env["LV_REFERENCE_PROBES"] == "1" ? probes : cases {
             let muted = name.hasPrefix("mute") || name == "gap"
             let start = muted ? 21 : 1
             var system = [Float](repeating: 0, count: (start + 5) * 16000)
@@ -51,9 +53,20 @@ struct SpeakerphoneReplayTests {
                 }
             }
             let base = start * 16000
-            let phrase = name == "muteOther" ? other : remote
+            let phrase = name == "muteOther" || probes.contains(name) ? other : remote
             if name != "mic" { mix(phrase, into: &system, at: base, gain: 1) }
-            if !["mic", "headphones", "far"].contains(name) {
+            if probes.contains(name) {
+                // Different text, fractional-frame delay, gains and reflection time.
+                let origin = base + 2731
+                for i in phrase.indices {
+                    let drift = name == "probeDrift" ? i / 4000 : 0
+                    mic[origin + i + drift] += phrase[i] * 0.23
+                    mic[origin + i + drift + 393] += phrase[i] * 0.046
+                    if name == "probeRoom" { mic[origin + i + 1313] += phrase[i] * 0.021 }
+                }
+                if name == "probeShort" { mix(reply, into: &mic, at: base + 23340, gain: 0.5) }
+                else { mix(local, into: &mic, at: base + 12345, gain: name == "probeQuiet" ? 0.12 : 0.7) }
+            } else if !["mic", "headphones", "far"].contains(name) {
                 let delay = name.lowercased().hasSuffix("lead") ? -6400 : name.lowercased().hasSuffix("late") ? 16000 : 960
                 mix(phrase, into: &mic, at: base + delay, gain: name == "muteOther" ? 0.28 : 0.18)
                 mix(phrase, into: &mic, at: base + delay + 640, gain: 0.035)
@@ -100,7 +113,7 @@ struct SpeakerphoneReplayTests {
                 let calls = await scheduler.finalizeCalls
                 let reconciles = suppression.enabled && suppression.parameters.reconcileTranscriptEcho
                 let skipsASR = live && (!reconciles || name == "far")
-                #expect((calls == 0) == skipsASR)
+                if !suppression.parameters.reduceReference { #expect((calls == 0) == skipsASR) }
                 let path = live ? (reconciles ? "afterLive" : "reuse") : "offline"
                 report(name, path, final.segments)
             }
@@ -110,7 +123,7 @@ struct SpeakerphoneReplayTests {
     private func report(_ name: String, _ path: String, _ segments: [TranscriptSegment]) {
         let mic = segments.filter { $0.source == .microphone }.map(\.text).joined(separator: " ").lowercased()
         let system = segments.filter { $0.source == .systemAudio }.map(\.text).joined(separator: " ").lowercased()
-        let markers = name == "muteOther" ? ["yellow", "flowers", "kitchen", "window"] : ["silver", "train", "station", "sunset"]
+        let markers = name == "muteOther" || name.hasPrefix("probe") ? ["yellow", "flowers", "kitchen", "window"] : ["silver", "train", "station", "sunset"]
         func counts(_ text: String) -> [Int] { markers.map { text.components(separatedBy: $0).count - 1 } }
         let local = ["purple", "folder", "office", "tomorrow", "yes"].filter { mic.contains($0) }
         let hasLeadIn = name.hasPrefix("mute") || name == "gap"
@@ -118,6 +131,15 @@ struct SpeakerphoneReplayTests {
         #expect(counts(system) == Array(repeating: expected, count: markers.count))
         if ["mic", "headphones", "double", "muteDouble"].contains(name) {
             #expect(local == ["purple", "folder", "office", "tomorrow"])
+        }
+        if ReproEnvironment.env["LV_REFERENCE_REDUCTION"] == "1" && ReproEnvironment.env["LV_ECHO_PARITY"] == "1" {
+            if !["repeat", "muteRepeat"].contains(name) { #expect(counts(mic) == [0, 0, 0, 0]) }
+            if ["quiet", "muteQuiet", "soft", "muteSoft", "probeQuiet", "probeDrift"].contains(name) {
+                #expect(local == ["purple", "folder", "office", "tomorrow"])
+            }
+            if ["reply", "muteReply", "clearReply", "muteClearReply", "probeShort"].contains(name) {
+                #expect(local == ["yes"])
+            }
         }
         if name == "muteAfter" { #expect(local == ["yes"]) }
         if name == "muteRepeat" { #expect(counts(mic) == [1, 1, 1, 1]) }

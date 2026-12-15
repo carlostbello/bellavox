@@ -10,7 +10,7 @@ public struct AppSettings: Sendable, Codable, Equatable {
     }
 
     public enum CalendarReminderLead: Int, CaseIterable, Codable, Sendable {
-        case one = 1, two = 2, five = 5, ten = 10, fifteen = 15, thirty = 30
+        case atStart = 0, one = 1, two = 2, five = 5, ten = 10, fifteen = 15, thirty = 30
 
         public var seconds: TimeInterval { TimeInterval(rawValue * 60) }
     }
@@ -36,6 +36,8 @@ public struct AppSettings: Sendable, Codable, Equatable {
     public var hideOverlaysFromScreenSharing: Bool
     /// Offer to record when a call app starts using the microphone.
     public var offerToRecordCalls: Bool
+    public var excludedCallProviders: Set<String> = []
+    public var offerBrowserCalls = true
     /// The first-launch setup assistant was finished (or skipped). Absent in older files (false),
     /// so the assistant appears once after upgrading.
     public var onboardingCompleted: Bool
@@ -158,6 +160,7 @@ public struct AppSettings: Sendable, Codable, Equatable {
         case screenVocabulary, learnFromCorrections
         case dictationStyle, removeFillerWords, spokenFormatting
         case hideOverlaysFromScreenSharing, offerToRecordCalls, onboardingCompleted
+        case excludedCallProviders, offerBrowserCalls
         case accessibilityEnhancedMode, copyShortcut
         case liveRollingTranscription, autoExportMarkdown, autoExportFolderPath
         case meetingAudioRetentionDays, showCalendarReminders
@@ -185,6 +188,8 @@ public struct AppSettings: Sendable, Codable, Equatable {
         try c.encode(output, forKey: .output)
         try c.encode(hideOverlaysFromScreenSharing, forKey: .hideOverlaysFromScreenSharing)
         try c.encode(offerToRecordCalls, forKey: .offerToRecordCalls)
+        try c.encode(excludedCallProviders.sorted(), forKey: .excludedCallProviders)
+        try c.encode(offerBrowserCalls, forKey: .offerBrowserCalls)
         try c.encode(onboardingCompleted, forKey: .onboardingCompleted)
         try c.encode(accessibilityEnhancedMode, forKey: .accessibilityEnhancedMode)
         try c.encode(copyShortcut, forKey: .copyShortcut)
@@ -242,6 +247,8 @@ public struct AppSettings: Sendable, Codable, Equatable {
         output = decodedOutput
         hideOverlaysFromScreenSharing = try c.decodeIfPresent(Bool.self, forKey: .hideOverlaysFromScreenSharing) ?? d.hideOverlaysFromScreenSharing
         offerToRecordCalls = try c.decodeIfPresent(Bool.self, forKey: .offerToRecordCalls) ?? d.offerToRecordCalls
+        excludedCallProviders = try c.decodeIfPresent(Set<String>.self, forKey: .excludedCallProviders) ?? []
+        offerBrowserCalls = try c.decodeIfPresent(Bool.self, forKey: .offerBrowserCalls) ?? true
         onboardingCompleted = (try? c.decodeIfPresent(Bool.self, forKey: .onboardingCompleted)) ?? d.onboardingCompleted
         // Never turned on implicitly: a missing or unreadable value means the default copy mode.
         accessibilityEnhancedMode = (try? c.decodeIfPresent(Bool.self, forKey: .accessibilityEnhancedMode)) ?? false
@@ -453,6 +460,8 @@ public struct RollingTranscript: Sendable, Codable, Equatable {
     /// True per source only after Stop drained its audio, ASR and pending sentences.
     /// Absent in older drafts, which require offline transcription.
     public var completeBySource: [CaptureSourceID: Bool]?
+    /// Re-decode from raw tracks when rolling used an experimental microphone path.
+    public var experimentalMic: Bool?
     /// True when backlog shedding or ASR errors skipped any live audio.
     public var isIncomplete: Bool
     /// Non-fatal rolling status or error message (content-free, safe for UI/MCP).
@@ -472,6 +481,7 @@ public struct RollingTranscript: Sendable, Codable, Equatable {
         rewriteHistoryBaseRevision: Int? = nil,
         isIncomplete: Bool = false,
         completeBySource: [CaptureSourceID: Bool]? = nil,
+        experimentalMic: Bool? = nil,
         errorMessage: String? = nil
     ) {
         self.sessionID = sessionID
@@ -487,6 +497,7 @@ public struct RollingTranscript: Sendable, Codable, Equatable {
         self.rewriteHistoryBaseRevision = rewriteHistoryBaseRevision
         self.isIncomplete = isIncomplete
         self.completeBySource = completeBySource
+        self.experimentalMic = experimentalMic
         self.errorMessage = errorMessage
     }
 }

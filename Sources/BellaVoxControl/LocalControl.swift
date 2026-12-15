@@ -7,12 +7,31 @@ public enum LocalControl {
     public static let timeout: UInt64 = 2_000_000_000
 
     public enum Pane: String, Codable, CaseIterable, Sendable {
-        case general, output, labs
+        case general, output, labs, history, meetings
     }
 
     public enum Command: Codable, Sendable {
         case status
         case open(Pane)
+    }
+
+    public struct Lifecycle: Codable, Equatable, Sendable {
+        public enum Dictation: String, Codable, Sendable {
+            case idle, recording, transcribing, cleaning, delivering, delivered
+            case held, copied, noSpeech, failed, modelMissing
+        }
+
+        public enum Meeting: String, Codable, Sendable {
+            case idle, starting, recording, stopping
+        }
+
+        public let dictation: Dictation
+        public let meeting: Meeting
+
+        public init(dictation: Dictation, meeting: Meeting) {
+            self.dictation = dictation
+            self.meeting = meeting
+        }
     }
 
     public struct Request: Codable, Sendable {
@@ -21,11 +40,14 @@ public enum LocalControl {
         public let issuedAt: UInt64
         public let command: Command
 
-        public init(command: Command, issuedAt: UInt64 = DispatchTime.now().uptimeNanoseconds) {
+        public let navigationConfirmed: Bool?
+
+        public init(command: Command, navigationConfirmed: Bool = false, issuedAt: UInt64 = DispatchTime.now().uptimeNanoseconds) {
             version = LocalControl.version
             id = UUID()
             self.issuedAt = issuedAt
             self.command = command
+            self.navigationConfirmed = navigationConfirmed ? true : nil
         }
 
         public func isCurrent(after lastRequest: UInt64, now: UInt64) -> Bool {
@@ -35,7 +57,7 @@ public enum LocalControl {
     }
 
     public enum Result: String, Codable, Sendable {
-        case ready, opened, busy
+        case ready, opened, busy, confirmationRequired
     }
 
     public struct Response: Codable, Sendable {
@@ -44,35 +66,61 @@ public enum LocalControl {
         public let result: Result
         public let panes: [Pane]
 
-        public init(request: Request, result: Result) {
+        public let lifecycle: Lifecycle?
+
+        public init(request: Request, result: Result, lifecycle: Lifecycle? = nil) {
             version = LocalControl.version
             id = request.id
             self.result = result
             panes = Pane.allCases
+            self.lifecycle = lifecycle
         }
     }
 
     public enum ControlError: Error {
-        case busy, timedOut
+        case busy, timedOut, confirmationRequired, lifecycleUnavailable
     }
 
-    public static func send(_ command: Command) async throws -> Response {
-        try await Mailbox().send(command)
+    public static func send(_ command: Command, navigationConfirmed: Bool = false) async throws -> Response {
+        if case .open = command, !navigationConfirmed { throw ControlError.confirmationRequired }
+        return try await Mailbox().send(command, navigationConfirmed: navigationConfirmed)
+    }
+
+    public static func lifecycleStatus() async throws -> Lifecycle {
+        guard let lifecycle = try await send(.status).lifecycle else {
+            throw ControlError.lifecycleUnavailable
+        }
+        return lifecycle
+    }
+
+    /// Emits the initial snapshot and later changes until cancellation or a polling error.
+    public static func watchLifecycle(onChange: (Lifecycle) throws -> Void) async throws {
+        var previous: Lifecycle?
+        while true {
+            try Task.checkCancellation()
+            let current = try await lifecycleStatus()
+            if current != previous {
+                try onChange(current)
+                previous = current
+            }
+            try await Task.sleep(for: .seconds(1))
+        }
     }
 
     package struct Mailbox: Sendable {
-        func send(_ command: Command) async throws -> Response {
+        func send(_ command: Command, navigationConfirmed: Bool = false) async throws -> Response {
             try Task.checkCancellation()
             guard let lease = acquire(.client) else { throw ControlError.busy }
             defer {
                 clearMessages()
                 withExtendedLifetime(lease) {}
             }
-            let request = Request(command: command)
+            let request = Request(command: command, navigationConfirmed: navigationConfirmed)
             try writeRequest(request)
             while DispatchTime.now().uptimeNanoseconds - request.issuedAt < LocalControl.timeout {
                 if let response = readResponse(), response.id == request.id, response.version == LocalControl.version {
                     if response.result == .busy { throw ControlError.busy }
+                    if response.result == .confirmationRequired { throw ControlError.confirmationRequired }
                     return response
                 }
                 try await Task.sleep(for: .milliseconds(50))

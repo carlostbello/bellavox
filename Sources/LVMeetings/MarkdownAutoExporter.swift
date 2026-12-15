@@ -10,7 +10,7 @@ import LVCore
 /// - The filename is deterministic: `YYYY-MM-DD HH-mm <title> (<short id>).md`.
 /// - Every export carries a `<!-- bellavox-meeting-id: <UUID> -->` marker. An existing file is
 ///   replaced only when it carries this meeting's marker; any other file at that name is left
-///   alone and the export moves to `… -2.md`, `… -3.md`, … so user files are never clobbered.
+///   alone and the export moves to `…-2.md`, `…-3.md`, … so user files are never clobbered.
 /// - Writes go to a temporary file in the same folder, then an atomic rename: an exclusive
 ///   rename for a new file (fails instead of overwriting a file that appeared meanwhile) or a
 ///   replacing rename for this meeting's own file. Readers never see a torn file.
@@ -63,6 +63,12 @@ public struct MarkdownAutoExporter: Sendable {
         if result.count > maxTitleCharacters {
             result = String(result.prefix(maxTitleCharacters))
         }
+        // Leave room in the filename for the timestamp, ID and a notes collision suffix.
+        var titleBytes = 0
+        result = String(result.prefix { character in
+            titleBytes += String(character).utf8.count
+            return titleBytes <= 180
+        })
         while let last = result.last, last == " " || last == "." { result.removeLast() }
         return result.isEmpty ? "Meeting" : result
     }
@@ -143,33 +149,101 @@ public struct MarkdownAutoExporter: Sendable {
         let marker = idMarker(model.header.id)
 
         for attempt in 1...maxCollisionSuffix {
-            let candidate = directory.appendingPathComponent(attempt == 1 ? name : "\(stem)-\(attempt).md", isDirectory: false)
+            let candidate = directory.appendingPathComponent(collisionStem(stem, attempt: attempt) + ".md", isDirectory: false)
             let exists = fileManager.fileExists(atPath: candidate.path)
             if exists && !carriesMarker(candidate, marker: marker) { continue }
-            let temp = directory.appendingPathComponent(".\(stem).\(UUID().uuidString).tmp", isDirectory: false)
-            try data.write(to: temp)
-            let status: Int32 = temp.withUnsafeFileSystemRepresentation { from in
-                candidate.withUnsafeFileSystemRepresentation { to in
-                    guard let from, let to else { return -1 }
-                    return exists ? rename(from, to) : renamex_np(from, to, UInt32(RENAME_EXCL))
-                }
-            }
-            if status == 0 { return candidate }
-            let code = errno
-            try? fileManager.removeItem(at: temp)
-            // Someone created the name between the check and the rename: try the next one.
-            if !exists && code == EEXIST { continue }
-            throw CocoaError(.fileWriteUnknown, userInfo: [NSUnderlyingErrorKey: POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO)])
+            if try publish(data, to: candidate, replacing: exists) { return candidate }
         }
         throw CocoaError(.fileWriteFileExists)
     }
 
-    /// True when the file's first bytes contain this meeting's marker.
+    // MARK: - User notes
+
+    private static let notesSuffix = ".notes.md"
+    private static let notesCreationLock = NSLock()
+
+    private static func notesMarker(_ id: MeetingID) -> String {
+        "<!-- bellavox-user-notes-id: \(id.raw.uuidString) -->"
+    }
+
+    /// Finds user notes by meeting ID so meeting renames never require moving the file.
+    public static func userNotesURL(for id: MeetingID, in directory: URL) throws -> URL? {
+        let names: [String]
+        do {
+            names = try FileManager.default.contentsOfDirectory(atPath: directory.path)
+        } catch CocoaError.fileReadNoSuchFile {
+            return nil
+        }
+        let marker = notesMarker(id)
+        return names.filter { !$0.hasPrefix(".") && $0.hasSuffix(notesSuffix) }
+            .sorted().lazy
+            .map { directory.appendingPathComponent($0, isDirectory: false) }
+            .first { carriesMarker($0, marker: marker) }
+    }
+
+    /// Explicitly creates a user-owned Markdown file or returns the existing file unchanged.
+    /// If the current transcript export has a collision suffix, use its stem as the starting point.
+    public static func createUserNotes(for header: MeetingHeader, in directory: URL) throws -> URL {
+        notesCreationLock.lock()
+        defer { notesCreationLock.unlock() }
+
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        if let existing = try userNotesURL(for: header.id, in: directory) { return existing }
+
+        let transcriptStem = String(filename(for: header).dropLast(3))
+        let exportedStem = (1...maxCollisionSuffix).lazy
+            .map { collisionStem(transcriptStem, attempt: $0) }
+            .first { stem in
+                carriesMarker(directory.appendingPathComponent(stem + ".md"), marker: idMarker(header.id))
+            }
+        let stem = exportedStem ?? transcriptStem
+        let marker = notesMarker(header.id)
+        let title = header.title.split(whereSeparator: { $0.isNewline }).joined(separator: " ")
+        let data = Data("\(marker)\n\n# \(title)\n\n".utf8)
+
+        for attempt in 1...maxCollisionSuffix {
+            let name = collisionStem(stem, attempt: attempt) + notesSuffix
+            let candidate = directory.appendingPathComponent(name, isDirectory: false)
+            if try publish(data, to: candidate, replacing: false) { return candidate }
+            if carriesMarker(candidate, marker: marker) { return candidate }
+        }
+        throw CocoaError(.fileWriteFileExists)
+    }
+
+    private static func collisionStem(_ stem: String, attempt: Int) -> String {
+        attempt == 1 ? stem : "\(stem)-\(attempt)"
+    }
+
+    /// Publishes a complete file, returning false when an exclusive write collides.
+    private static func publish(_ data: Data, to candidate: URL, replacing: Bool) throws -> Bool {
+        let temp = candidate.deletingLastPathComponent()
+            .appendingPathComponent(".bellavox-\(UUID().uuidString).tmp", isDirectory: false)
+        try data.write(to: temp, options: .withoutOverwriting)
+        defer { try? FileManager.default.removeItem(at: temp) }
+        let status: Int32 = temp.withUnsafeFileSystemRepresentation { from in
+            candidate.withUnsafeFileSystemRepresentation { to in
+                guard let from, let to else { return -1 }
+                return replacing ? rename(from, to) : renamex_np(from, to, UInt32(RENAME_EXCL))
+            }
+        }
+        if status == 0 { return true }
+        let code = errno
+        if !replacing && code == EEXIST { return false }
+        throw CocoaError(.fileWriteUnknown, userInfo: [NSUnderlyingErrorKey: POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO)])
+    }
+
+    /// Only read regular files, without following a link or blocking on a named pipe.
     static func carriesMarker(_ url: URL, marker: String) -> Bool {
-        guard let handle = try? FileHandle(forReadingFrom: url) else { return false }
-        defer { try? handle.close() }
-        guard let data = try? handle.read(upToCount: markerScanBytes) else { return false }
-        return String(decoding: data, as: UTF8.self).contains(marker)
+        let fd = url.withUnsafeFileSystemRepresentation { path in
+            guard let path else { return Int32(-1) }
+            return open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+        }
+        guard fd >= 0 else { return false }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        var info = stat()
+        guard fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG,
+              let data = try? handle.read(upToCount: markerScanBytes) else { return false }
+        return String(decoding: data, as: UTF8.self).split(whereSeparator: { $0.isNewline }).contains { $0 == marker }
     }
 
     // MARK: - Formatting

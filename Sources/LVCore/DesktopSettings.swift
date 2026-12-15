@@ -5,7 +5,7 @@ public struct DesktopLabs: Codable, Equatable, Sendable {
     public enum Feature: String, CaseIterable, Sendable {
         case dictate, pause, upcoming, recent, copyAudio, vocabulary, muteMeeting, hideMeetingTimer, hideMenuBarIcon
         case liveDictation, spokenStop, excludeDictation, annotate, localControl
-        case speakerphone, longDictation
+        case speakerphone, referenceReduction, longDictation
     }
 
     private var enabled: Set<String> = []

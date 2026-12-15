@@ -65,17 +65,49 @@ final class LocalControlService {
               request.isCurrent(after: lastRequest, now: DispatchTime.now().uptimeNanoseconds) else { return }
         lastRequest = request.issuedAt
         let result: LocalControl.Result
+        var lifecycle: LocalControl.Lifecycle?
         switch request.command {
         case .status:
             result = .ready
+            lifecycle = lifecycleSnapshot()
         case .open(let pane):
+            guard request.navigationConfirmed == true else {
+                try? mailbox.writeResponse(.init(request: request, result: .confirmationRequired))
+                return
+            }
             let destination: DesktopPane = switch pane {
             case .general: .general
             case .output: .output
             case .labs: .labs
+            case .history: .history
+            case .meetings: .meetings
             }
             result = openPane(destination) ? .opened : .busy
         }
-        try? mailbox.writeResponse(.init(request: request, result: result))
+        try? mailbox.writeResponse(.init(request: request, result: result, lifecycle: lifecycle))
+    }
+
+    private func lifecycleSnapshot() -> LocalControl.Lifecycle {
+        let dictation: LocalControl.Lifecycle.Dictation = switch model.dictationState {
+        case .idle: .idle
+        case .recording: .recording
+        case .transcribing: .transcribing
+        case .cleaning: .cleaning
+        case .delivering: .delivering
+        case .delivered: .delivered
+        case .held: .held
+        case .copied: .copied
+        case .noSpeech: .noSpeech
+        case .failed: .failed
+        case .modelMissing: .modelMissing
+        }
+        let meeting: LocalControl.Lifecycle.Meeting = switch model.meetingState {
+        case .recording: .recording
+        case .stopping: .stopping
+        case .idle where model.startingMeeting: .starting
+        case .idle where model.meetingLifecycleBusy: .stopping
+        case .idle: .idle
+        }
+        return .init(dictation: dictation, meeting: meeting)
     }
 }

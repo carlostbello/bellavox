@@ -433,6 +433,7 @@ struct SettingsView: View {
                     Button("Manage…") { model.windows.navigation.sheet = .appRules }
                 }
                 .id("Per-app rules")
+                OutputPractice(model: model).id("Try your output rules")
                 ForEach(model.correctionSuggestions, id: \.self) { spelling in
                     SettingsRow(spelling, detail: "Vocabulary suggestion from repeated corrections") {
                         HStack {
@@ -691,6 +692,7 @@ struct SettingsSearchView: View {
         Result(title: "Apple Intelligence cleanup", pane: .output, anchor: "Apple Intelligence cleanup"),
         Result(title: "Words on screen", pane: .general, anchor: "Words on screen", keywords: "names spelling vocabulary"),
         Result(title: "Learn from corrections", pane: .general, anchor: "Learn from corrections", keywords: "spelling vocabulary"),
+        Result(title: "Try your output rules", pane: .output, anchor: "Try your output rules", keywords: "practice test preview formatting vocabulary"),
         Result(title: "Per-app rules", pane: .output, anchor: "Per-app rules", keywords: "signature output"),
         Result(title: "Meeting Settings", pane: .meetings, sheet: .meetingSettings, keywords: "calendar export retention recording"),
         Result(title: "History", pane: .history, keywords: "dictation")
@@ -955,6 +957,24 @@ struct MeetingSettingsSheet: View {
                         SettingsRow("Offer to record calls", detail: "Show a recording offer when a call starts.") {
                             rowToggle("Offer to record calls", $model.settings.offerToRecordCalls)
                         }
+                        if model.settings.offerToRecordCalls {
+                            DisclosureGroup("Call apps") {
+                                SettingsRow("Browsers", detail: "Applies to all tabs. BellaVox does not inspect URLs.") {
+                                    rowToggle("Browsers", $model.settings.offerBrowserCalls)
+                                }
+                                ForEach(Array(Set(CallAppCatalog.apps.values)).sorted { $0.displayName < $1.displayName }, id: \.self) { provider in
+                                    SettingsRow(provider.displayName) {
+                                        rowToggle(provider.displayName, Binding(
+                                            get: { !model.settings.excludedCallProviders.contains(provider.rawValue) },
+                                            set: { enabled in
+                                                if enabled { model.settings.excludedCallProviders.remove(provider.rawValue) }
+                                                else { model.settings.excludedCallProviders.insert(provider.rawValue) }
+                                            }
+                                        ))
+                                    }
+                                }
+                            }
+                        }
                         SettingsRow("Live transcription", detail: "Generate a draft transcript during recording.") {
                             rowToggle("Live transcription", $model.settings.liveRollingTranscription)
                         }
@@ -974,7 +994,7 @@ struct MeetingSettingsSheet: View {
                         SettingsRow("Remind me") {
                             Picker("Remind me", selection: $model.settings.calendarReminderLead) {
                                 ForEach(AppSettings.CalendarReminderLead.allCases, id: \.self) { lead in
-                                    Text(lead.rawValue == 1 ? "1 minute before" : "\(lead.rawValue) minutes before").tag(lead)
+                                    Text(lead == .atStart ? "At start" : lead.rawValue == 1 ? "1 minute before" : "\(lead.rawValue) minutes before").tag(lead)
                                 }
                             }
                             .labelsHidden()
@@ -1297,11 +1317,7 @@ private struct AppRuleEditor: View {
                         .controlSize(.small)
                 }
             }
-            if !rule.replacements.isEmpty {
-                Text("\(rule.replacements.count) rule-specific replacement(s)")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
+            RuleVocabulary(entries: $rule.replacements)
         }
         .opacity(rule.isEnabled ? 1 : 0.6)
         .padding(.vertical, 4)

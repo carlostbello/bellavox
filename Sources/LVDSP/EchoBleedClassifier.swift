@@ -236,6 +236,7 @@ public enum EchoBleedClassifier {
         public var suppressPostMuteCopies = false
         /// Opt-in grouped transcript reconciliation. The legacy binary classifier is unchanged.
         public var reconcileTranscriptEcho = false
+        public var reduceReference = false
 
         public init() {}
 

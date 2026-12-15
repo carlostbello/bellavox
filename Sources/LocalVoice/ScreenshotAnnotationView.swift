@@ -8,6 +8,9 @@ struct ScreenshotAnnotationView: View {
 
     @ViewState private var annotation: ScreenshotAnnotation? = nil
     @ViewState private var draft: [CGPoint] = []
+    @ViewState private var tool: ScreenshotAnnotation.Tool = .pen
+    @ViewState private var ink: ScreenshotAnnotation.Ink = .red
+    @ViewState private var zoom: CGFloat = 1
     @ViewState private var notes = ""
     @ViewState private var status = ""
 
@@ -18,12 +21,41 @@ struct ScreenshotAnnotationView: View {
                 Spacer()
                 Button("Open…", action: openScreenshot)
                 Button("Paste Image", action: pasteScreenshot)
-                Button("Undo Stroke") {
+                Button("Undo") {
                     annotation?.undo()
                     status = ""
                 }
                 .keyboardShortcut("z", modifiers: .command)
-                .disabled(annotation?.strokes.isEmpty != false)
+                .disabled(annotation?.marks.isEmpty != false)
+                Button("Redo") {
+                    annotation?.redo()
+                    status = ""
+                }
+                .keyboardShortcut("z", modifiers: [.command, .shift])
+                .disabled(annotation?.canRedo != true)
+            }
+            if annotation != nil {
+                HStack {
+                    Picker("Tool", selection: $tool) {
+                        ForEach(ScreenshotAnnotation.Tool.allCases) { Text($0.rawValue).tag($0) }
+                    }
+                    .pickerStyle(.segmented)
+                    Picker("Color", selection: $ink) {
+                        ForEach(ScreenshotAnnotation.Ink.allCases) { color in
+                            Label(color.rawValue, systemImage: "circle.fill")
+                                .foregroundStyle(Color(cgColor: color.color))
+                                .tag(color)
+                        }
+                    }
+                    .fixedSize()
+                    .disabled(tool == .redaction)
+                    Picker("Zoom", selection: $zoom) {
+                        Text("Fit").tag(CGFloat(1))
+                        Text("2× Fit").tag(CGFloat(2))
+                        Text("4× Fit").tag(CGFloat(4))
+                    }
+                    .fixedSize()
+                }
             }
             Group {
                 if let annotation {
@@ -47,7 +79,9 @@ struct ScreenshotAnnotationView: View {
                 Button("Copy Instructions", action: copyInstructions)
             }
             .disabled(annotation == nil)
-            Text(status.isEmpty ? "Draw by clicking or dragging on the image." : status)
+            Text(status.isEmpty && annotation != nil
+                 ? (tool == .redaction ? "Drag over the pixels to cover with solid black." : "Draw on the image.")
+                 : status)
                 .font(.callout)
                 .foregroundStyle(.secondary)
         }
@@ -57,6 +91,7 @@ struct ScreenshotAnnotationView: View {
             guard (event.object as? NSWindow)?.identifier?.rawValue == Self.windowID else { return }
             annotation = nil
             draft = []
+            zoom = 1
             notes = ""
             status = ""
         }
@@ -67,39 +102,50 @@ struct ScreenshotAnnotationView: View {
         return GeometryReader { geometry in
             let scale = min(geometry.size.width / CGFloat(image.width),
                             geometry.size.height / CGFloat(image.height))
-            let width = CGFloat(image.width) * scale
-            let height = CGFloat(image.height) * scale
-            Canvas { context, size in
+            let width = CGFloat(image.width) * scale * zoom
+            let height = CGFloat(image.height) * scale * zoom
+            let drawing = Canvas { context, size in
                 context.draw(Image(decorative: image, scale: 1), in: CGRect(origin: .zero, size: size))
-                for points in annotation.strokes + [draft] where !points.isEmpty {
-                    let path = Path(ScreenshotAnnotation.path(for: points, in: size))
-                    let ink = Color(red: 1, green: 0.2, blue: 0.2)
-                    if points.count == 1 {
-                        context.fill(path, with: .color(ink))
-                    } else {
-                        context.stroke(path, with: .color(ink), style: StrokeStyle(
-                            lineWidth: ScreenshotAnnotation.lineWidth(in: size), lineCap: .round, lineJoin: .round
-                        ))
-                    }
+                let preview = ScreenshotAnnotation.Mark(tool: tool, ink: ink, points: draft)
+                context.withCGContext { cgContext in
+                    cgContext.scaleBy(x: size.width / CGFloat(image.width), y: size.height / CGFloat(image.height))
+                    annotation.drawMarks(in: cgContext, draft: preview)
                 }
             }
+            .frame(width: width, height: height)
             .clipped()
             .contentShape(Rectangle())
-            .frame(width: width, height: height)
             .gesture(DragGesture(minimumDistance: 0)
                 .onChanged { event in
                     guard width > 0, height > 0 else { return }
-                    let point = CGPoint(x: min(1, max(0, event.location.x / width)),
-                                        y: min(1, max(0, event.location.y / height)))
-                    if draft.last != point { draft.append(point) }
+                    let start = CGPoint(x: event.startLocation.x / width, y: event.startLocation.y / height)
+                    let point = CGPoint(x: event.location.x / width, y: event.location.y / height)
+                    if tool == .pen {
+                        if draft.isEmpty { draft = [start] }
+                        if draft.last != point { draft.append(point) }
+                    } else {
+                        draft = [start, point]
+                    }
                 }
-                .onEnded { _ in
-                    self.annotation?.addStroke(draft)
-                    draft = []
+                .onEnded { event in
+                    defer { draft = [] }
+                    guard width > 0, height > 0 else { return }
+                    let start = CGPoint(x: event.startLocation.x / width, y: event.startLocation.y / height)
+                    let end = CGPoint(x: event.location.x / width, y: event.location.y / height)
+                    var points = tool == .pen && !draft.isEmpty ? draft : [start]
+                    if points.last != end { points.append(end) }
+                    guard let mark = ScreenshotAnnotation.Mark(tool: tool, ink: ink, points: points) else { return }
+                    self.annotation?.add(mark)
                     status = ""
                 })
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
             .accessibilityLabel("Screenshot drawing canvas")
+            if zoom == 1 {
+                drawing.frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ScrollView([.horizontal, .vertical]) {
+                    drawing.frame(minWidth: geometry.size.width, minHeight: geometry.size.height)
+                }
+            }
         }
     }
 
@@ -110,7 +156,7 @@ struct ScreenshotAnnotationView: View {
             status = "Copy a screenshot first. Images must be 40 megapixels or smaller."
             return
         }
-        if annotation?.strokes.isEmpty == false || !notes.isEmpty {
+        if annotation?.marks.isEmpty == false || annotation?.canRedo == true || !notes.isEmpty {
             let alert = NSAlert()
             alert.messageText = "Replace this screenshot and discard your annotations?"
             alert.addButton(withTitle: "Cancel")
@@ -119,6 +165,7 @@ struct ScreenshotAnnotationView: View {
         }
         annotation = image
         draft = []
+        zoom = 1
         notes = ""
         status = ""
     }
@@ -128,11 +175,12 @@ struct ScreenshotAnnotationView: View {
         panel.allowedContentTypes = [.png, .jpeg, .heic]
         panel.canChooseDirectories = false
         panel.message = annotation == nil ? "Choose a screenshot to annotate." :
-            "Opening another screenshot replaces the current image, strokes, and instructions."
+            "Opening another screenshot replaces the current image, annotations, and instructions."
         guard panel.runModal() == .OK, let url = panel.url else { return }
         do {
             annotation = try ScreenshotAnnotation(file: url)
             draft = []
+            zoom = 1
             notes = ""
             status = ""
         } catch ScreenshotAnnotation.Failure.imageTooLarge {

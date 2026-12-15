@@ -220,3 +220,44 @@ private func event(_ id: String, _ title: String = "Sync", from: Double, to: Dou
         #expect(EventKitCalendarProvider.email(from: URL(string: "https://example.com")!) == nil)
     }
 }
+
+@Suite struct ReminderScheduleTests {
+    @Test func snoozeIsLimitedToFiveMinutesAndNeverGoesPastStart() throws {
+        let meeting = try #require(CalendarMeetingMonitor.context(from: event("a", from: 8, to: 30, url: "https://acme.zoom.us/j/1")))
+        var schedule = ReminderSchedule()
+        schedule.markShown(meeting)
+        #expect(!schedule.ready(meeting, now: at(1)))
+        schedule.snooze(meeting, now: now)
+        #expect(!schedule.ready(meeting, now: at(4.99)))
+        #expect(schedule.ready(meeting, now: at(5)))
+        schedule.markShown(meeting)
+        schedule.snooze(meeting, now: at(5))
+        #expect(!schedule.ready(meeting, now: at(7.99)))
+        #expect(schedule.ready(meeting, now: at(8)))
+        #expect(!CalendarMeetingMonitor.isReminderCandidate(meeting, now: at(7.99), lead: .atStart))
+        #expect(CalendarMeetingMonitor.isReminderCandidate(meeting, now: at(8), lead: .atStart))
+        schedule.markShown(meeting)
+        schedule.snooze(meeting, now: at(8))
+        #expect(!schedule.ready(meeting, now: at(8)))
+        var recurring = meeting
+        recurring.start = at(100)
+        #expect(schedule.ready(recurring, now: at(99)))
+    }
+
+    @Test func callOfferPreferencesRespectProviderAndBrowserIndependently() throws {
+        var settings = try JSONDecoder().decode(AppSettings.self, from: Data("{}".utf8))
+        let teams = CallDetection(appID: "com.microsoft.teams2", provider: .microsoftTeams, kind: .knownApp, startedAt: 1, detectedAt: 3)
+        let browser = CallDetection(appID: "com.google.chrome", provider: nil, kind: .genericBrowser, startedAt: 1, detectedAt: 21)
+        #expect(settings.allowsCallOffer(teams) && settings.allowsCallOffer(browser))
+        settings.excludedCallProviders = [CallProvider.microsoftTeams.rawValue]
+        #expect(!settings.allowsCallOffer(teams) && settings.allowsCallOffer(browser))
+        settings.offerBrowserCalls = false
+        settings.calendarReminderLead = .atStart
+        let decoded = try JSONDecoder().decode(AppSettings.self, from: JSONEncoder().encode(settings))
+        #expect(decoded == settings)
+        #expect(!decoded.allowsCallOffer(browser))
+        settings.offerToRecordCalls = false
+        settings.offerBrowserCalls = true
+        #expect(!settings.allowsCallOffer(browser))
+    }
+}

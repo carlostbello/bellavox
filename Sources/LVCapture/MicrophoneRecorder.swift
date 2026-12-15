@@ -106,7 +106,7 @@ public actor MicrophoneRecorder: DictationRecording {
         // Reserve before suspending; only a still-current begin may open the input.
         currentJob = job
         jobPressedAt = pressedAt
-        let duration = extended ? 600 : config.maxDictationSeconds
+        let duration = extended ? 30 * 60 : config.maxDictationSeconds
         jobLimit = pressedAt.adding(seconds: duration)
         let wasWarm = host?.ready == true
         if !wasWarm, host != nil { stopEngine() }

@@ -3,6 +3,18 @@ import LVCore
 import LVMeetings
 import SwiftUI
 
+enum MeetingNotesFileAction: CaseIterable, Sendable {
+    case createAndOpen, open, reveal
+
+    var label: String {
+        switch self {
+        case .createAndOpen: "Create and Open Notes File"
+        case .open: "Open Notes File"
+        case .reveal: "Reveal Notes File in Finder"
+        }
+    }
+}
+
 // Hex src/rune_ui/meetings.rs and list_detail.rs.
 struct MeetingsView: View {
     let model: AppModel
@@ -17,6 +29,7 @@ struct MeetingsView: View {
     @ViewState private var pendingDelete: MeetingHeader?
     @ViewState private var renaming: MeetingHeader?
     @ViewState private var renameDraft = ""
+    @ViewState private var notesFileMessage: String?
     @FocusState private var listFocused: Bool
 
     /// Headers shown in the sidebar: all meetings, or search matches in rank order.
@@ -119,6 +132,13 @@ struct MeetingsView: View {
             model.meetingsSelectionRequest = nil
         }
         .onChange(of: tagFilter) { _, _ in selectVisibleMeeting() }
+        .alert("Meeting Notes File", isPresented: Binding(
+            get: { notesFileMessage != nil }, set: { if !$0 { notesFileMessage = nil } }
+        )) {
+            Button("OK", role: .cancel) { notesFileMessage = nil }
+        } message: {
+            Text(notesFileMessage ?? "")
+        }
         .alert("Rename Meeting", isPresented: renameAlertShown, presenting: renaming) { header in
             TextField("Title", text: $renameDraft)
             Button("Rename") { commitRename(header) }
@@ -226,6 +246,9 @@ struct MeetingsView: View {
         .contextMenu {
             Button("Copy Transcript") { Task { _ = await model.copyMeetingTranscript(header.id) } }
                 .disabled(!canCopy)
+            Menu("Notes File") {
+                notesFileButtons { handleNotesFile($0, for: header) }
+            }
             Button("Rename…") { beginRename(header) }
                 .disabled(!model.canModifyMeeting(header.id))
             Button("Edit Tags…") { beginTagging(header) }
@@ -242,11 +265,51 @@ struct MeetingsView: View {
                 meetingID: selection,
                 onRename: { header in beginRename(header) },
                 onEditTags: { header in beginTagging(header) },
-                onDelete: { header in pendingDelete = header }
+                onDelete: { header in pendingDelete = header },
+                onNotesFile: { action, header in handleNotesFile(action, for: header) }
             )
             .id(selection)
         } else {
             ContentUnavailableView("Select a meeting", systemImage: "text.document", description: Text("Choose a row to see its transcript."))
+        }
+    }
+
+    private func handleNotesFile(_ action: MeetingNotesFileAction, for header: MeetingHeader) {
+        guard let path = model.settings.autoExportFolderPath?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !path.isEmpty else {
+            notesFileMessage = "Choose a Markdown export folder in Settings before using a meeting notes file."
+            return
+        }
+        let directory = URL(fileURLWithPath: path, isDirectory: true)
+        let meetingsDirectory = model.services.retention.paths.meetingsDirectory
+        let resolvedPath = directory.resolvingSymlinksInPath().pathComponents
+        if action == .createAndOpen,
+           resolvedPath.starts(with: meetingsDirectory.resolvingSymlinksInPath().pathComponents) {
+            notesFileMessage = "Choose an export folder outside BellaVox’s meeting storage to keep notes after deletion."
+            return
+        }
+        Task {
+            do {
+                let url = try await Task.detached(priority: .utility) { () throws -> URL? in
+                    switch action {
+                    case .createAndOpen:
+                        return try MarkdownAutoExporter.createUserNotes(for: header, in: directory)
+                    case .open, .reveal:
+                        return try MarkdownAutoExporter.userNotesURL(for: header.id, in: directory)
+                    }
+                }.value
+                guard let url else {
+                    notesFileMessage = "This meeting has no notes file in the configured folder. Use Create and Open Notes File to start one."
+                    return
+                }
+                if action == .reveal {
+                    NSWorkspace.shared.activateFileViewerSelecting([url])
+                } else if !NSWorkspace.shared.open(url) {
+                    notesFileMessage = "The notes file could not be opened. You can reveal it in Finder."
+                }
+            } catch {
+                notesFileMessage = "The notes file could not be accessed. Check the configured Markdown export folder."
+            }
         }
     }
 
@@ -325,12 +388,20 @@ final class SerialTaskQueue {
     }
 }
 
+@MainActor @ViewBuilder
+private func notesFileButtons(perform: @escaping @MainActor (MeetingNotesFileAction) -> Void) -> some View {
+    ForEach(MeetingNotesFileAction.allCases, id: \.self) { action in
+        Button(action.label) { perform(action) }
+    }
+}
+
 struct MeetingEditorView: View {
     let model: AppModel
     let meetingID: MeetingID
     var onRename: (MeetingHeader) -> Void = { _ in }
     var onEditTags: ((MeetingHeader) -> Void)?
     var onDelete: (MeetingHeader) -> Void = { _ in }
+    var onNotesFile: ((MeetingNotesFileAction, MeetingHeader) -> Void)?
 
     @ViewState private var document: MeetingDocumentModel?
     @ViewState private var loadFailed = false
@@ -519,6 +590,11 @@ struct MeetingEditorView: View {
         .fixedSize()
         .disabled(document?.hasAnyTranscript != true)
         Menu {
+            if let header = document?.header, let onNotesFile {
+                Menu("Notes File") {
+                    notesFileButtons { onNotesFile($0, header) }
+                }
+            }
             Button("Rename Meeting…") {
                 if let header = document?.header { onRename(header) }
             }

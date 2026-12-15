@@ -7,7 +7,7 @@ import LVStorage
 enum SearchCommand {
     static let help = """
     usage: lvtool search <query> [--meeting <id>] [--limit N] [--since <when>] [--until <when>]
-                         [--speaker <name>] [--no-history] [--json] [--root <dir>]
+                         [--speaker <name>] [--no-history] [--no-fuzzy] [--json] [--root <dir>]
 
     <when>: ISO-8601 date-time, YYYY-MM-DD, today, yesterday, or relative 30m / 36h / 7d / 2w.
     History is searched unless --meeting or --no-history is given.
@@ -15,17 +15,18 @@ enum SearchCommand {
 
     static let valueFlags: Set<String> = ["--meeting", "--limit", "--since", "--until", "--speaker", "--root"]
 
-    static func run(_ args: [String]) async -> Int32 {
+    static func run(_ args: [String], queryText: String? = nil, tag: String? = nil) async -> Int32 {
         if hasFlag(args, "--help") || hasFlag(args, "-h") {
             print(help)
             return 0
         }
-        let text = positionalArgs(args, valueFlags: valueFlags).joined(separator: " ")
+        let text = queryText ?? positionalArgs(args, valueFlags: valueFlags).joined(separator: " ")
         guard !text.trimmingCharacters(in: .whitespaces).isEmpty else {
             printError(help)
             return 64
         }
         var query = SearchQuery(text)
+        query.fuzzy = !hasFlag(args, "--no-fuzzy")
         if let raw = argValue(args, "--meeting") {
             guard let uuid = UUID(uuidString: raw) else {
                 printError("error: --meeting must be a meeting UUID")
@@ -59,9 +60,10 @@ enum SearchCommand {
             } else {
                 meetings = try await corpus.meetings()
             }
-            let includeHistory = query.meetingID == nil && !hasFlag(args, "--no-history") && query.speaker == nil
+            let includeHistory = query.meetingID == nil && tag == nil && !hasFlag(args, "--no-history") && query.speaker == nil
             let history = includeHistory ? try await corpus.history() : []
-            hits = TranscriptSearchIndex(meetings: meetings, history: history).search(query)
+            let matching = meetings.filter { MeetingTagQuery.matches($0, tag: tag) }
+            hits = TranscriptSearchIndex(meetings: matching, history: history).search(query)
         } catch {
             printError("error: could not read BellaVox data (\(type(of: error)))")
             return 6

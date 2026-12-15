@@ -450,7 +450,10 @@ public actor RollingTranscriber {
             || (draining && !track.sealed)
 
         let result: ASRResult
-        if chunk.isSilent {
+        let reduce = source == .microphone && echoEnabled && configuration.echoSuppression.parameters.reduceReference
+        let samples = reduce ? await ReferenceReduction.input(chunk, id: id, store: store) : chunk.samples
+        guard passEpoch == epoch else { return .idle }
+        if MeetingChunkLevel.isSilent(samples[...]) {
             result = .silence
         } else {
             let job = JobID()
@@ -458,7 +461,7 @@ public actor RollingTranscriber {
             defer { if inFlightJob == job { inFlightJob = nil } }
             do {
                 result = try await scheduler.transcribe(
-                    AudioSpan(samples: chunk.samples, start: origin.adding(seconds: Double(chunk.start) / Self.sampleRate)),
+                    AudioSpan(samples: samples, start: origin.adding(seconds: Double(chunk.start) / Self.sampleRate)),
                     job: job, priority: .meeting, options: ASROptions(silenceRMSThreshold: 0)
                 )
             } catch {
@@ -733,6 +736,7 @@ public actor RollingTranscriber {
             rewriteHistoryBaseRevision: rewriteHistoryBase,
             isIncomplete: isIncomplete,
             completeBySource: completeness,
+            experimentalMic: echoEnabled && configuration.echoSuppression.parameters.reconcileTranscriptEcho ? true : nil,
             errorMessage: errorMessage
         )
     }
@@ -779,6 +783,7 @@ public actor RollingTranscriber {
             rewriteHistoryBaseRevision: nextHistoryBase,
             isIncomplete: isIncomplete,
             completeBySource: completeness,
+            experimentalMic: echoEnabled && configuration.echoSuppression.parameters.reconcileTranscriptEcho ? true : nil,
             errorMessage: errorMessage
         )
         do {

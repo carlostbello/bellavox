@@ -81,6 +81,40 @@ enum WAVReader {
 }
 
 @Suite struct ParakeetIntegrationTests {
+    @Test(.enabled(if: IntegrationEnvironment.hasModelsAndFixtures &&
+                   ProcessInfo.processInfo.environment["LV_LONG_DICTATION_REPLAY"] == "1"))
+    func thirtyMinuteDictationReplay() throws {
+        let engine = try IntegrationEnvironment.loadedEngine()
+        let speech = try WAVReader.read(IntegrationEnvironment.fixture("local.wav"))
+        let ending = try WAVReader.read(IntegrationEnvironment.fixture("remote.wav"))
+        let rate = CanonicalAudio.sampleRateInt
+        let repeatInterval = 5 * rate
+        let frameCount = 30 * 60 * rate
+        try #require(!speech.isEmpty && speech.count < repeatInterval)
+        try #require(!ending.isEmpty && ending.count < repeatInterval)
+        var samples = [Float](repeating: 0, count: frameCount)
+        for start in stride(from: 0, to: frameCount - repeatInterval, by: repeatInterval) {
+            samples.replaceSubrange(start..<(start + speech.count), with: speech)
+        }
+        let endStart = frameCount - ending.count
+        samples.replaceSubrange(endStart..<frameCount, with: ending)
+        let audio = AudioSpan(samples: samples, start: HostTime(nanos: 0))
+        let options = ASROptions(silenceRMSThreshold: 0)
+
+        var cancellationChecks = 0
+        #expect(throws: InferenceError.cancelled) {
+            try engine.transcribe(audio, options: options) {
+                cancellationChecks += 1
+                return cancellationChecks >= 25
+            }
+        }
+
+        let result = try engine.transcribe(audio, options: options) { false }
+        #expect(result.words.prefix(12).contains { $0.text.lowercased().contains("purple") })
+        #expect(result.words.contains { $0.start > 890 && $0.start < 910 })
+        #expect(result.words.suffix(12).contains { $0.start > 1_795 && $0.text.lowercased().contains("sunset") })
+    }
+
     @Test(.enabled(if: IntegrationEnvironment.hasModels))
     func loadsAndValidatesTheModelContracts() throws {
         let engine = try IntegrationEnvironment.loadedEngine()

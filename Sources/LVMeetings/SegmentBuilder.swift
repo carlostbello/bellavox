@@ -255,7 +255,8 @@ extension SegmentBuilder {
                     drops.insert(sentence.id)
                     continue
                 }
-                if sentence.words.count >= 3, groupSignal.speechEvidence == .bleed, signal.reason == .explainedBySystem,
+                // Raw mic energies cannot establish that decoded residual words are copies.
+                if !analysis.parameters.reduceReference, sentence.words.count >= 3, groupSignal.speechEvidence == .bleed, signal.reason == .explainedBySystem,
                    signal.localFrames == 0, signal.bleedGainDB <= -6 {
                     drops.insert(sentence.id)
                     continue

@@ -224,3 +224,68 @@ and the three basic bleed/offset cases had no copies. All three clipping probes 
 text and system markers remained intact. Eight quiet or short overlapping turns were already
 missing in raw ASR. The two repeat proxies use the same waveform and do not establish safety
 for real replies. Keep the Lab opt-in pending independently labelled speakerphone calls.
+
+## Recover overlapping speech
+
+This separate, default-off Lab includes the grouped transcript filter. It goes beyond the
+inspected Hex meeting path by trying to remove playback **before microphone recognition**.
+It changes only a temporary decoder input. No driver, input route, permission, recording
+format, model, or original sample timestamp changes. This does not mute playback, prevent
+acoustic feedback or establish anyone's identity.
+
+For each bounded microphone ASR chunk, `LVMeetings/ReferenceReduction.swift` reads the
+same sample range of system audio. It searches normalized correlation across disjoint
+32 ms windows at 16 kHz, between −500 ms and +1200 ms. It checks for a common delay
+and consistent attenuation, then estimates one possible early reflection. A joint least
+squares fit must explain over 99.9% of the energy in at least four windows with consistent
+coefficients. Missing reference data or an uncertain fit leaves the decoder input alone.
+Subtraction preserves digital zeros and skips 20 ms blocks whose energy would rise.
+When this Lab is on, raw energy alone cannot discard a sentence after the decoder may have
+heard a different signal. The grouped text and lag checks still run. Partial reference
+availability can produce different live and final text. This adds CPU and bounded CAF reads.
+
+### Reproduction and limits
+
+Use the four hashed synthetic clips, model directory and plugin flags above. For the
+original cases, leave `LV_REFERENCE_PROBES` unset. Set it to 1 for four additional mixes.
+The two arms below use the same experimental transcript matcher. Build 164 is the
+separate stock run above. Only BellaVox was executed.
+
+```sh
+for probes in 0 1; do
+  for reduction in 0 1; do
+    LV_REFERENCE_PROBES="$probes" LV_REFERENCE_REDUCTION="$reduction" \
+      LV_ECHO_RAW=0 LV_ECHO_EXPERIMENT=0 LV_ECHO_PARITY=1 LV_ECHO_REPLAY=1 swift test \
+      -Xswiftc -plugin-path -Xswiftc /Library/Developer/CommandLineTools/usr/lib/swift/host/plugins/testing \
+      --filter SpeakerphoneReplayTests || exit 1
+  done
+done
+```
+
+| Outcome | Stock | Transcript Lab | Recover overlapping speech |
+|---|---:|---:|---:|
+| Wrong-track marker copies across 22 mixes | 11 | 7 | 0 |
+| Local turns with all expected markers | 5/13 | 5/13 | 13/13 |
+| Deliberate identical repeat proxies retained | 1/2 | 2/2 | 2/2 |
+| Clipping probes with residual mic text | 2/3 | 0/3 | 0/3 |
+
+The first 27 cases informed the design. They strongly favor a linear, stable echo path.
+An intermediate implementation left unexpected text at −400 ms. Requiring the joint
+fit corrected this case without relaxing the no-text check. Draft, final after live, and
+offline final agreed on the scored markers. All expected system markers survived.
+
+Four additional mixes used the alternate phrase, a 2,731-sample direct delay and a
+393-sample reflection offset. Transcript filtering alone kept the drift case and missed
+the other three local turns. Signal reduction also kept the quiet sentence and the short
+reply. The room probe added another reflection at 1,313 samples. Both arms missed the
+expected local markers there. Signal reduction produced one unverified mic segment in
+that case. These are new mixes of the same voices, not an independent speaker corpus.
+Marker counts cannot establish word accuracy or safety on actual devices. Clock drift,
+nonlinear playback, gain changes, many reflections or a microphone that captures the
+same program material intentionally may defeat the fit or cause speech loss.
+
+To roll back, disable both speakerphone Labs and clear environment overrides. Reprocess
+while raw tracks remain available. New experimental drafts carry an optional flag so the
+finalizer will read the original microphone track instead of reusing filtered mic text.
+Older drafts without this marker retain their previous reuse behavior. Existing published
+transcripts stay untouched until explicitly reprocessed.

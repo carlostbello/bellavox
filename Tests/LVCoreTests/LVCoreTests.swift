@@ -4,7 +4,7 @@ import Testing
 
 @Test func desktopExperimentsRequireOptInAndPersistIndependently() throws {
     let experiments: [DesktopLabs.Feature] = [
-        .liveDictation, .spokenStop, .longDictation, .excludeDictation, .speakerphone, .localControl, .annotate
+        .liveDictation, .spokenStop, .longDictation, .excludeDictation, .speakerphone, .referenceReduction, .localControl, .annotate
     ]
     var settings = AppSettings()
     #expect(experiments.allSatisfy { !settings.desktopLabs[$0] })

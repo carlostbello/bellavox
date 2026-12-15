@@ -600,6 +600,7 @@ public actor DictationCoordinator {
 
     private func process(job: JobID, sequence: Int, span: AudioSpan, target: DeliveryTarget?, screenTerms: [String], spokenPhrase: String?) async {
         defer { endPipeline(job, externallyStopped: spokenPhrase != nil) }
+        guard !tombstones.contains(job), !Task.isCancelled else { return }
 
         // Measure the unpadded clip; pauses and the silence added for short clips should
         // never lower a whole-clip RMS enough to reject a quiet utterance.
@@ -628,6 +629,7 @@ public actor DictationCoordinator {
         let result: ASRResult
         do {
             let decoded = try await scheduler.transcribe(input, job: job, priority: .dictation, options: options)
+            guard !tombstones.contains(job), !Task.isCancelled else { return }
             result = QuietPieceTranscript.filter(decoded, unheard: QuietPieceAudio.heardNothing(span.samples[...]))
         } catch {
             guard !tombstones.contains(job), isCurrent(job) else { return }
