@@ -500,3 +500,40 @@ public struct EchoBleedAnalysis: Sendable {
         EchoBleedDecision(label: label, reason: reason, lagFrames: lag.lagFrames, coupling: lag.coupling, bleedGainDB: gain, noiseFloorDB: floor, activeFrames: active, localFrames: local, hasLocalBurst: burst)
     }
 }
+
+extension EchoBleedAnalysis {
+    /// Confirm the block lag within the sentence itself. Loud playback can exceed the
+    /// normal gain ceiling, but it should still follow the system dynamics. Require
+    /// a stable ratio and veto an independent burst anywhere in the interval.
+    public func tracksPlayback(start: Double, end: Double, lag: Int, fragment: Bool) -> Bool {
+        let step = microphone.frameSeconds
+        guard step > 0, step.isFinite, start >= 0, end > start,
+              end <= Double(microphone.count) * step, lag >= -system.count, lag <= system.count else { return false }
+        let span = Int((start / step).rounded(.down))..<min(microphone.count, Int((end / step).rounded(.up)))
+        var gains: [Float] = []
+        var x = 0.0, y = 0.0, xx = 0.0, xy = 0.0, yy = 0.0
+        for frame in span {
+            let source = frame - lag
+            guard system.decibels.indices.contains(source) else { return false }
+            let level = system.decibels[source]
+            guard level > parameters.activeSystemDB else { continue }
+            let a = Double(level), b = Double(microphone.decibels[frame])
+            gains.append(microphone.decibels[frame] - level)
+            x += a
+            y += b
+            xx += a * a
+            xy += a * b
+            yy += b * b
+        }
+        let n = Double(gains.count)
+        guard n * step >= (fragment ? 0.16 : 0.6) else { return false }
+        let vx = xx - x * x / n, vy = yy - y * y / n
+        guard vx >= n, vy >= n, xy - x * y / n >= 0.93 * (vx * vy).squareRoot(),
+              let gain = EchoBleedClassifier.percentile(gains, 0.5), gain <= -1,
+              gains.count(where: { abs($0 - gain) <= 3 }) * 10 >= gains.count * 9 else { return false }
+        for frame in span where microphone.decibels[frame] > parameters.maxNoiseFloorDB {
+            if microphone.decibels[frame] > systemEnvelope[frame - lag] + gain + 6 { return false }
+        }
+        return true
+    }
+}

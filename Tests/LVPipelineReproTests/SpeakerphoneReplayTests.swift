@@ -18,6 +18,113 @@ struct SpeakerphoneReplayTests {
         return pcm.withUnsafeBytes { $0.bindMemory(to: Int16.self).map { Float($0) / 32768 } }
     }
 
+    @Test(.enabled(if: ReproEnvironment.env["LV_BOUNDARY_REPLAY"] == "1"), .timeLimit(.minutes(10)))
+    func boundaryReplay() async throws {
+        let local = try clip("local", "124e06bce068937a073c87bf6ea77d3d8ce513bcb1837759e157e4ae153719b3")
+        let manifest = try ModelAssetStore.loadManifest(from: ReproEnvironment.manifestURL)
+        let models = try #require(ReproEnvironment.env["LV_MODELS_DIR"])
+        let assets = ModelAssetStore(manifest: manifest, searchRoots: [URL(fileURLWithPath: models)], allowCandidate: true)
+        let engine = InferenceScheduler(factory: ReproEngineFactory(assets: assets))
+        defer { Task { await engine.shutdown() } }
+        let diarizer = ModelDescriptor(kind: .diarizer, assetSetId: manifest.assetSetId, componentId: "diarizer", revision: "replay")
+        var suppression = EchoSuppression()
+        suppression.parameters.reconcileTranscriptEcho = true
+        suppression.parameters.reduceReference = ReproEnvironment.env["LV_REFERENCE_REDUCTION"] == "1"
+        let garden = try clip("garden", "874cacdaca6f2eea142f0796cbae863cf68fa40661503483607994fe21be7903")
+        let map = try clip("map", "03b7f7cc24440c533b4cef3bb7057b107aaee38a2021f133a6d8ce7e7eaa2d71")
+        let lights = try clip("lights", "d7f2112b58adff38b57b84335ade782b02b5231eeb79351ab4b2867838becb26")
+        let sure = try clip("sure", "313a9daa6528ffea3217217d2e6f1ab7fb6c1185d0c53cd85052acffe8d640fd")
+        let agreed = try clip("agreed", "03bf8abaf3893d226b058dfd6f7a33fea9799fea592ad8a96429cfe1b3aa7e42")
+        let shortLocal = try clip("shortLocal", "b07f90da63dc5480656089eb57955c2ebd7f9ea762ea78335ca12c1ec763a5de")
+        let agreedLocal = try clip("agreedLocal", "819c259b2e6108fb45f06180a1d0198c536213341715256a681591a4bfcfe213")
+
+        var system = [Float](repeating: 0, count: 77 * 16000)
+        var mic = system
+        func mix(_ clip: [Float], into track: inout [Float], at seconds: Double, gain: Float) {
+            let start = Int((seconds * 16000).rounded())
+            for i in clip.indices { track[start + i] += gain * clip[i] }
+        }
+        // Sentence starts, not acoustic delays. A quiet independent speaker and deliberate
+        // same-text replies occupy separate negative-control windows.
+        let events: [(Double, [Float])] = [
+            (14, garden), (17.15, map), (20.35, lights), (24, garden),
+            (48, map), (51.1, sure), (52.1, agreed), (53.1, lights),
+            (66, garden), (71, map)
+        ]
+        for (start, clip) in events {
+            mix(clip, into: &system, at: start, gain: 1)
+            mix(clip, into: &mic, at: start + 0.08, gain: 0.76)
+            mix(clip, into: &mic, at: start + 0.12, gain: 0.035)
+        }
+        mix(local, into: &mic, at: 31, gain: 0.12)
+        mix(local, into: &mic, at: 38, gain: 0.7)
+        mix(shortLocal, into: &mic, at: 57, gain: 0.55)
+        mix(agreedLocal, into: &mic, at: 59, gain: 0.55)
+        func check(_ path: String, _ segments: [TranscriptSegment]) {
+            func labels(_ source: CaptureSourceID) -> [String] {
+                segments.filter { $0.source == source }.flatMap(\.words).map { $0.text.lowercased().filter(\.isLetter) }
+            }
+            let micWords = labels(.microphone)
+            let systemWords = labels(.systemAudio)
+            let markers = ["garden", "map", "lanterns", "course", "agreed", "purple"]
+            let m = markers.map { token in micWords.count { $0 == token } }
+            let r = markers.map { token in systemWords.count { $0 == token } }
+            print("BOUNDARY \(path) mic=\(m) system=\(r)")
+            // Total counts alone could hide a dropped local repeat plus a leaked copy.
+            let micRows = segments.filter { $0.source == .microphone }
+            #expect(micRows.count == 4)
+            for (time, term) in [(31.0, "purple"), (38, "purple"), (57, "course"), (59, "agreed")] {
+                #expect(micRows.contains { abs($0.start - time) < 0.6 && $0.text.lowercased().contains(term) })
+            }
+            #expect(r == [3, 3, 2, 1, 1, 0])
+            #expect(m == [0, 0, 0, 1, 1, 2])
+        }
+        for live in [true, false] {
+            let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: root) }
+            let store = FileMeetingStore(paths: AppPaths(root: root))
+            let origin = HostTime(nanos: 50_000_000_000)
+            let scheduler = ObservingScheduler(inner: engine, origin: origin, tracks: [.microphone: mic, .systemAudio: system])
+            let capture = PacedCapture(microphone: mic, system: system, origin: origin, speed: 24)
+            let session = MeetingSession(store: store, capture: capture, clock: ManualClock(start: origin))
+            let id = try await session.start(title: "Synthetic", sources: [.microphone, .systemAudio])
+            let rolling = RollingTranscriber(store: store, scheduler: scheduler, configuration: .init(echoSuppression: suppression))
+            if live { await rolling.start(meetingID: id, origin: origin, sources: [.microphone, .systemAudio]) }
+            while await !capture.finishedFeeding { try await Task.sleep(for: .milliseconds(20)) }
+            if live {
+                // Observe the same published snapshot the app uses, before closing the tracks.
+                let deadline = ContinuousClock.now + .seconds(20)
+                while (await rolling.latestTranscript?.coveredSeconds ?? 0) < 60, ContinuousClock.now < deadline {
+                    try await Task.sleep(for: .milliseconds(100))
+                }
+                let preview = try #require(await rolling.latestTranscript)
+                #expect(preview.coveredSeconds >= 60)
+                let firstMinute = preview.segments.filter { $0.source == .microphone && $0.start < 60 }
+                print("BOUNDARY preview micRows=\(firstMinute.count) coverage=\(preview.coveredSeconds)")
+                #expect(firstMinute.count == 4)
+                #expect(firstMinute.allSatisfy { (30...41).contains($0.start) || (56.7...59.5).contains($0.start) })
+            }
+            let summary = try await session.stop()
+            #expect(summary.issues.isEmpty)
+            if live {
+                _ = await rolling.stop()
+                let draft = try #require(try await store.loadRolling(id))
+                #expect(!draft.isIncomplete && draft.errorMessage == nil)
+                check("draft", draft.segments)
+            }
+            await scheduler.beginFinalize()
+            let final = try await MeetingFinalizer(scheduler: scheduler, store: store, diarizerModel: diarizer,
+                                                   echoSuppression: suppression).finalize(id)
+            #expect(final.diarizerModel == diarizer)
+            check(live ? "afterLive" : "offline", final.segments)
+            if live {
+                let again = try await MeetingFinalizer(scheduler: scheduler, store: store, diarizerModel: diarizer,
+                                                       echoSuppression: suppression).finalize(id)
+                check("reprocess", again.segments)
+            }
+        }
+    }
+
     @Test(.enabled(if: ReproEnvironment.env["LV_ECHO_REPLAY"] == "1"), .timeLimit(.minutes(10)))
     func pairedSpeech() async throws {
         let remote = try clip("remote", "c529f85a91d9dd947051784c6d04948b73552b067027e3a61875d0d4b4b5a068")
