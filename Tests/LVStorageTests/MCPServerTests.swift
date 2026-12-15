@@ -111,11 +111,66 @@ struct MCPServerTests {
     @Test func toolsListExposesReadOnlyTools() async throws {
         let tools = array(try await result(makeServer(), "tools/list")["tools"])
         let names = tools.compactMap { $0["name"]?.stringValue }
-        #expect(names == ["list_meetings", "search_transcripts", "get_transcript", "get_meeting_notes", "get_chapters"])
+        #expect(names == ["list_meeting_tags", "list_meetings", "search_transcripts", "get_transcript", "get_meeting_notes", "get_chapters"])
         for t in tools {
             #expect(t["annotations"]?["readOnlyHint"] == true)
             #expect(t["inputSchema"]?["type"] == "object")
         }
+    }
+
+    @Test func tagQueriesUseHeaderLabelsAndRestrictSearch() async throws {
+        let root = try TempRoot()
+        defer { root.cleanup() }
+        let store = FileMeetingStore(paths: root.paths)
+        func record(_ title: String, day: Double, tags: [String]?) async throws -> MeetingRecord {
+            let header = MeetingHeader(title: title, createdAt: Date(timeIntervalSince1970: day * 86_400),
+                                       origin: HostTime(nanos: 0), sources: [.microphone], tags: tags)
+            try await store.create(header)
+            return MeetingRecord(document: try await store.loadDocument(header.id), segments: [])
+        }
+        let older = try await record("Budget plan", day: 1, tags: ["Team Blue", "team blue", "Zulu"])
+        let newer = try await record("Budget review", day: 2, tags: ["team blue", "Alpha"])
+        let legacy = try await record("Budget summary", day: 3, tags: nil)
+        let server = MCPServer(corpus: StaticMeetingCorpus(meetings: [older, legacy, newer], history: [F.historyEntry]),
+                               calendar: F.utc)
+
+        let catalog = try await tool(server, "list_meeting_tags")
+        #expect(catalog["tags"] == [
+            ["name": "Alpha", "meetings": 1],
+            ["name": "team blue", "meetings": 2],
+            ["name": "Zulu", "meetings": 1],
+        ])
+        let prefixed = try await tool(server, "list_meeting_tags", ["prefix": " TEAM "])
+        #expect(prefixed["tags"] == [["name": "team blue", "meetings": 2]])
+        #expect(try await tool(server, "list_meeting_tags", ["prefix": "missing"])["tags"] == [])
+
+        let all = try await tool(server, "list_meetings")
+        #expect(array(all["meetings"]).first?["tags"] == [])
+        let listed = try await tool(server, "list_meetings", ["tag": " TEAM   BLUE ", "query": "budget", "limit": 1])
+        #expect(listed["total"] == 2)
+        #expect(listed["count"] == 1)
+        let dated = try await tool(server, "list_meetings", ["tag": "team blue", "since": "1970-01-03"])
+        #expect(array(dated["meetings"]).first?["meeting_id"] == .string(newer.id.description))
+        #expect(dated["total"] == 1)
+        #expect(try await tool(server, "list_meetings", ["tag": "team"])["count"] == 0)
+
+        let hits = try await tool(server, "search_transcripts", ["query": "budget", "tag": "zulu"])
+        #expect(array(hits["hits"]).map { $0["meeting_id"] } == [.string(older.id.description)])
+        let excluded = try await tool(server, "search_transcripts", [
+            "query": "budget", "tag": "zulu", "meeting_id": .string(newer.id.description),
+        ])
+        #expect(excluded["hits"] == [])
+        #expect(try await tool(server, "search_transcripts", ["query": "zulu", "tag": "zulu"])["hits"] == [])
+        let unrestricted = try await tool(server, "search_transcripts", ["query": "spreadsheet", "include_history": true])
+        #expect(array(unrestricted["hits"]).contains { $0["entry_id"] != .null })
+        let restricted = try await tool(server, "search_transcripts", [
+            "query": "spreadsheet", "tag": "zulu", "include_history": true,
+        ])
+        #expect(restricted["hits"] == [])
+
+        #expect(try await toolError(server, "list_meetings", ["tag": "   "]).contains("must not be empty"))
+        #expect(try await toolError(server, "search_transcripts", ["query": "budget", "tag": 1]).contains("must be a string"))
+        #expect(try await toolError(server, "list_meeting_tags", ["prefix": true]).contains("must be a string"))
     }
 
     @Test func listMeetingsFiltersSortsAndLimits() async throws {
@@ -146,6 +201,17 @@ struct MCPServerTests {
         let message = try await toolError(server, "list_meetings", ["since": "next week"])
         #expect(message.contains("since"))
         _ = try await toolError(server, "list_meetings", ["limit": 0])
+    }
+
+    @Test func quotedSearchAndFuzzyControl() async throws {
+        let server = makeServer()
+        let exact = try await tool(server, "search_transcripts", ["query": #""kubernetes migration""#, "fuzzy": false])
+        #expect(!array(exact["hits"]).isEmpty)
+        let reversed = try await tool(server, "search_transcripts", ["query": #""migration kubernetes""#])
+        #expect(array(reversed["hits"]).isEmpty)
+        let miss = try await tool(server, "search_transcripts", ["query": "kubernetez", "fuzzy": false])
+        #expect(array(miss["hits"]).isEmpty)
+        _ = try await toolError(server, "search_transcripts", ["query": "hello", "fuzzy": "no"])
     }
 
     @Test func searchTranscriptsReturnsRankedHits() async throws {

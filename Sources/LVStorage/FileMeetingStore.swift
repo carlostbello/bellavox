@@ -7,8 +7,8 @@ import Synchronization
 /// File-backed `MeetingStoring` (layout in `AppPaths`).
 ///
 /// Invariants:
-/// - `publishDerived` writes only under `derived/<runID>/` and the `current` pointer. It never
-///   touches `tracks/` or `edits.json`.
+/// - `publishDerived` writes the transcript and its predecessor under `derived/<runID>/`
+///   before advancing `current`. It never touches `tracks/` or `edits.json`.
 /// - `current` is switched (atomic rename) only after the run's transcript is durably written.
 ///   A failed or cancelled publish (checked via `Task.isCancelled` right before the switch)
 ///   removes its own run directory and leaves the previous `current` intact.
@@ -18,8 +18,8 @@ import Synchronization
 /// - `saveRolling` writes only `rolling.json` (atomic, `0600`, `F_FULLFSYNC`); it never touches
 ///   `tracks/`, `derived/` or `edits.json`. An unreadable draft never blocks `loadDocument`.
 /// - `active.lock` is an advisory `flock`: held `LOCK_EX` by the recording process and released
-///   by `release()`, handle deallocation, or process exit (including a crash). Retention never
-///   deletes a meeting, or its audio, while that lock is held.
+///   by `release()`, handle deallocation, or process exit (including a crash). The app also
+///   holds it through finalization. Retention acquires it before touching the meeting.
 public actor FileMeetingStore: MeetingStoring {
     public let paths: AppPaths
 
@@ -210,6 +210,10 @@ public actor FileMeetingStore: MeetingStoring {
     /// Takes `flock(LOCK_EX | LOCK_NB)` on `active.lock` (created `0600`). Throws
     /// `StorageError.ioFailure("meeting lock held")` when another handle already holds it.
     public func acquireActiveLock(_ id: MeetingID) async throws -> (any MeetingLockHandle)? {
+        try lockMeeting(id)
+    }
+
+    private func lockMeeting(_ id: MeetingID) throws -> FileMeetingLockHandle {
         guard FileManager.default.fileExists(atPath: paths.meetingHeaderFile(id).path) else {
             throw StorageError.notFound("meeting")
         }
@@ -222,7 +226,12 @@ public actor FileMeetingStore: MeetingStoring {
             if code == EWOULDBLOCK { throw StorageError.ioFailure("meeting lock held") }
             throw StorageError.ioFailure("lock failed errno \(code)")
         }
-        return FileMeetingLockHandle(fd: fd)
+        let handle = FileMeetingLockHandle(fd: fd)
+        guard FileManager.default.fileExists(atPath: paths.meetingHeaderFile(id).path) else {
+            handle.releaseNow()
+            throw StorageError.notFound("meeting")
+        }
+        return handle
     }
 
     public func isActiveLockHeld(_ id: MeetingID) async -> Bool {
@@ -246,18 +255,35 @@ public actor FileMeetingStore: MeetingStoring {
     // MARK: - Derived output
 
     public func publishDerived(_ transcript: DerivedTranscript, for id: MeetingID) async throws {
+        try publish(transcript, for: id)
+    }
+
+    public func hasPublication(_ id: MeetingID) async throws -> Bool {
+        FileManager.default.fileExists(atPath: paths.currentPointerFile(id).path)
+    }
+
+    private func publish(_ transcript: DerivedTranscript, for id: MeetingID) throws {
         guard FileManager.default.fileExists(atPath: paths.meetingHeaderFile(id).path) else {
             throw StorageError.notFound("meeting")
         }
         let previous = currentRunID(id)
-        if previous == transcript.runID {
-            throw StorageError.ioFailure("run already published")
-        }
         let runDir = paths.derivedRunDirectory(id, runID: transcript.runID)
+        guard !FileManager.default.fileExists(atPath: runDir.path) else {
+            throw StorageError.ioFailure("run already exists")
+        }
         do {
             try AtomicFile.ensureDirectory(paths.derivedDirectory(id))
             try AtomicFile.ensureDirectory(runDir)
             try AtomicFile.writeVersioned(transcript, schemaVersion: DerivedTranscript.schemaVersion, to: runDir.appendingPathComponent("transcript.json"))
+            if let previous, (try? readRun(previous, for: id)) != nil {
+                try AtomicFile.write(Data(previous.uuidString.utf8), to: runDir.appendingPathComponent("previous"))
+            }
+            // The atomic writes sync runDir. Persist its entry in derived/ before current
+            // can refer to it, including on the first publication after a power loss.
+            let derivedFD = Darwin.open(paths.derivedDirectory(id).path, O_RDONLY | O_CLOEXEC)
+            guard derivedFD >= 0 else { throw AtomicFile.ioError("open derived directory") }
+            defer { _ = Darwin.close(derivedFD) }
+            guard Darwin.fsync(derivedFD) == 0 else { throw AtomicFile.ioError("sync derived directory") }
             try Task.checkCancellation()
             try AtomicFile.write(Data(transcript.runID.uuidString.utf8), to: paths.currentPointerFile(id))
         } catch {
@@ -267,9 +293,51 @@ public actor FileMeetingStore: MeetingStoring {
         pruneRuns(id, keep: [transcript.runID, previous].compactMap { $0 })
     }
 
+    /// Only a predecessor recorded at publication is eligible. A crash can leave a fully
+    /// written but unpublished run in the directory.
+    public func previousTranscriptRunID(_ id: MeetingID, current: UUID) -> UUID? {
+        guard currentRunID(id) == current,
+              let previous = readRunPointer(paths.derivedRunDirectory(id, runID: current).appendingPathComponent("previous")),
+              previous != current, (try? readRun(previous, for: id)) != nil else { return nil }
+        return previous
+    }
+
+    /// Re-publish the previous transcript under a fresh run ID so every version switch
+    /// invalidates outstanding cursors. Preserve segment IDs and the shared edits overlay.
+    public func restorePreviousTranscript(_ id: MeetingID, current: UUID) throws -> Bool {
+        let lock = try lockMeeting(id)
+        defer { lock.releaseNow() }
+        guard let previous = previousTranscriptRunID(id, current: current) else { return false }
+        let transcript = try readRun(previous, for: id)
+        try Task.checkCancellation()
+        let original = try loadHeader(id)
+        let clearNotes = original.notes != nil || original.chapters != nil
+        if clearNotes {
+            var header = original
+            header.notes = nil
+            header.chapters = nil
+            try AtomicFile.writeVersioned(header, schemaVersion: MeetingHeader.schemaVersion, to: paths.meetingHeaderFile(id))
+            removeLegacySidecars(id)
+        }
+        do {
+            try publish(DerivedTranscript(asrModel: transcript.asrModel, diarizerModel: transcript.diarizerModel,
+                                          segments: transcript.segments, saturatedSources: transcript.saturatedSources), for: id)
+        } catch {
+            if clearNotes {
+                try AtomicFile.writeVersioned(original, schemaVersion: MeetingHeader.schemaVersion, to: paths.meetingHeaderFile(id))
+            }
+            throw error
+        }
+        return true
+    }
+
     /// The published run, or nil when there is none or the pointer is invalid.
     public func currentRunID(_ id: MeetingID) -> UUID? {
-        guard let data = try? AtomicFile.read(paths.currentPointerFile(id)),
+        readRunPointer(paths.currentPointerFile(id))
+    }
+
+    private func readRunPointer(_ url: URL) -> UUID? {
+        guard let data = try? AtomicFile.read(url),
               let text = String(data: data, encoding: .utf8) else { return nil }
         return UUID(uuidString: text.trimmingCharacters(in: .whitespacesAndNewlines))
     }
@@ -288,13 +356,19 @@ public actor FileMeetingStore: MeetingStoring {
 
     func loadDerived(_ id: MeetingID) throws -> DerivedTranscript? {
         guard let run = currentRunID(id) else { return nil }
-        let file = paths.derivedRunDirectory(id, runID: run).appendingPathComponent("transcript.json")
         do {
-            return try AtomicFile.readVersioned(DerivedTranscript.self, schemaVersion: DerivedTranscript.schemaVersion, from: file)
+            return try readRun(run, for: id)
         } catch StorageError.notFound {
             // A missing final transcript leaves the meeting openable and reprocessable.
             return nil
         }
+    }
+
+    private func readRun(_ run: UUID, for id: MeetingID) throws -> DerivedTranscript {
+        let file = paths.derivedRunDirectory(id, runID: run).appendingPathComponent("transcript.json")
+        let transcript = try AtomicFile.readVersioned(DerivedTranscript.self, schemaVersion: DerivedTranscript.schemaVersion, from: file)
+        guard transcript.runID == run else { throw StorageError.corrupt("transcript run ID mismatch") }
+        return transcript
     }
 
     // MARK: - Edits
@@ -331,7 +405,7 @@ public actor FileMeetingStore: MeetingStoring {
             LVLog.storage.error("rolling transcript draft unreadable; ignoring")
             rolling = nil
         }
-        let active = Self.lockHeld(paths.activeLockFile(id))
+        let active = header.endedAt == nil && Self.lockHeld(paths.activeLockFile(id))
         return MeetingDocument(header: header, derived: derived, edits: edits, trackURLs: tracks,
                                rolling: rolling, isRecordingActive: active)
     }
@@ -354,6 +428,13 @@ public actor FileMeetingStore: MeetingStoring {
 
     /// Removes the meeting directory (tracks included). Idempotent.
     public func delete(_ id: MeetingID) async throws {
+        guard FileManager.default.fileExists(atPath: paths.meetingDirectory(id).path) else { return }
+        let lock = try lockMeeting(id)
+        defer { lock.releaseNow() }
+        try deleteDirectory(id)
+    }
+
+    private func deleteDirectory(_ id: MeetingID) throws {
         let dir = paths.meetingDirectory(id)
         guard FileManager.default.fileExists(atPath: dir.path) else { return }
         do {
@@ -364,13 +445,22 @@ public actor FileMeetingStore: MeetingStoring {
     }
 
     /// Deletes meetings whose `endedAt` (or `createdAt` if never ended) is before `cutoff`.
-    /// Meetings with an unreadable header, or whose `active.lock` is held, are left alone.
+    /// Preserve locked meetings, unreadable headers and unpublished recordings with tracks.
     public func purge(olderThan cutoff: Date) async throws {
         for id in meetingIDs() {
+            guard let lock = try? lockMeeting(id) else { continue }
+            defer { lock.releaseNow() }
             guard let header = try? loadHeader(id) else { continue }
-            if Self.lockHeld(paths.activeLockFile(id)) { continue }
             let reference = header.endedAt ?? header.createdAt
-            if reference < cutoff { try await delete(id) }
+            guard reference < cutoff else { continue }
+            if (header.pendingFinalization == true || header.endedAt == nil), (try? loadDerived(id)) == nil {
+                // Keep unpublished recordings even after automatic attempts are exhausted.
+                // A damaged or unreadable track may still be the only copy of the speech.
+                let tracks = paths.tracksDirectory(id)
+                guard let names = try? FileManager.default.contentsOfDirectory(atPath: tracks.path),
+                      !names.contains(where: { $0.hasSuffix(".caf") }) else { continue }
+            }
+            try deleteDirectory(id)
         }
     }
 
@@ -382,8 +472,9 @@ public actor FileMeetingStore: MeetingStoring {
         let fm = FileManager.default
         var firstError: StorageError?
         for id in meetingIDs() {
+            guard let lock = try? lockMeeting(id) else { continue }
+            defer { lock.releaseNow() }
             guard let header = try? loadHeader(id) else { continue }
-            if Self.lockHeld(paths.activeLockFile(id)) { continue }
             guard let endedAt = header.endedAt else { continue }
             // Hex src/meeting/retention.rs. A dangling pointer is not a usable transcript.
             guard (try? loadDerived(id)) != nil else { continue }

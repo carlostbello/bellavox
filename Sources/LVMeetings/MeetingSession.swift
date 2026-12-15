@@ -310,6 +310,7 @@ public actor MeetingSession {
         }
         finished.sources = finished.sources.filter { !failedSources.contains($0) || sourcesWithAudio.contains($0) }
         finished.endedAt = Date()
+        finished.pendingFinalization = true
 
         let summary = MeetingRecordingSummary(header: finished, tracks: summaries, issues: issues, stoppedForSourceLoss: stoppingForSourceLoss)
         lastStopSummary = summary
@@ -443,7 +444,7 @@ public actor MeetingSession {
             for sample in chunk.samples { peak = max(peak, abs(sample)) }
             setMeterPeak(mutedMic ? 0 : min(peak, 1), source: source)
             // A muted mic is silent on purpose: never let it trip the "no audio" warning.
-            if peak > Self.digitalSilenceFloor || mutedMic {
+            if peak > Self.digitalSilenceFloor || mutedMic || (source == .microphone && incoming.intentionallySilent) {
                 lastSignal[source] = clock.now()
             }
             do {

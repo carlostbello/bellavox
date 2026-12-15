@@ -19,6 +19,8 @@ public actor MicrophoneRecorder: DictationRecording {
     private var rebuildBudget = EngineRebuildBudget()
     private var currentJob: JobID?
     private var jobPressedAt: HostTime?
+    private var extended = false
+    private var jobLimit: HostTime?
     private var selection = MicrophoneSelection()
     private var releaseWhileIdle = false
     private var devices: MicrophoneDevices?
@@ -34,7 +36,8 @@ public actor MicrophoneRecorder: DictationRecording {
         self.processor = DictationProcessor(config: config, clock: clock, meter: meter, feedback: feedback)
     }
 
-    public func configure(selection: MicrophoneSelection, releaseWhileIdle: Bool) async {
+    public func configure(selection: MicrophoneSelection, releaseWhileIdle: Bool, extended: Bool = false) async {
+        self.extended = extended
         self.selection = selection
         self.releaseWhileIdle = releaseWhileIdle
         await refreshIdleMicrophone()
@@ -103,6 +106,8 @@ public actor MicrophoneRecorder: DictationRecording {
         // Reserve before suspending; only a still-current begin may open the input.
         currentJob = job
         jobPressedAt = pressedAt
+        let duration = extended ? 30 * 60 : config.maxDictationSeconds
+        jobLimit = pressedAt.adding(seconds: duration)
         let wasWarm = host?.ready == true
         if !wasWarm, host != nil { stopEngine() }
         do {
@@ -114,12 +119,16 @@ public actor MicrophoneRecorder: DictationRecording {
                 try await startEngine(on: resolvedInput(), resetTimeline: true)
             }
             guard currentJob == job else { throw CaptureError.jobMismatch }
-            await processor.run { $0.begin(job, pressedAt: pressedAt, warm: wasWarm, provisional: provisional) }
+            await processor.run { $0.begin(job, pressedAt: pressedAt, warm: wasWarm, provisional: provisional, duration: duration) }
         } catch {
             await cancel(job)
             throw error
         }
         LVLog.capture.info("dictation capture began job=\(job.description, privacy: .public)")
+    }
+
+    public func recordingDeadline(_ job: JobID) -> HostTime? {
+        currentJob == job ? jobLimit : nil
     }
 
     public func markIntentional(_ job: JobID) async {
@@ -133,20 +142,36 @@ public actor MicrophoneRecorder: DictationRecording {
     }
 
     public func finish(_ job: JobID, releasedAt: HostTime) async throws -> AudioSpan {
+        try await finish(job, at: releasedAt, baseTail: config.releaseTailSeconds)
+    }
+
+    public func finishImmediately(_ job: JobID, at end: HostTime) async throws -> AudioSpan {
+        try await finish(job, at: end, baseTail: 0)
+    }
+
+    public func recentAudio(_ job: JobID, maximumSamples: Int) async -> AudioSpan? {
+        guard currentJob == job else { return nil }
+        let span = await processor.run { p in
+            p.drain()
+            return p.recentAudio(job, maximumSamples: maximumSamples)
+        }
+        return currentJob == job ? span : nil
+    }
+
+    private func finish(_ job: JobID, at releasedAt: HostTime, baseTail: Double) async throws -> AudioSpan {
         guard currentJob == job, let pressedAt = jobPressedAt else { throw CaptureError.jobMismatch }
         do {
-            return try await finishCapture(job, pressedAt: pressedAt, releasedAt: releasedAt)
+            return try await finishCapture(job, pressedAt: pressedAt, releasedAt: releasedAt, base: baseTail)
         } catch {
             await cancel(job)
             throw error
         }
     }
 
-    private func finishCapture(_ job: JobID, pressedAt: HostTime, releasedAt: HostTime) async throws -> AudioSpan {
+    private func finishCapture(_ job: JobID, pressedAt: HostTime, releasedAt: HostTime, base: Double) async throws -> AudioSpan {
         let bluetoothTeardown = host?.device?.transport == .bluetooth && releaseWhileIdle
         let announce = await processor.run { $0.beginRelease(job, at: releasedAt, playStop: !bluetoothTeardown) }
-        let limit = pressedAt.adding(seconds: config.maxDictationSeconds)
-        let base = config.releaseTailSeconds
+        let limit = jobLimit ?? pressedAt.adding(seconds: config.maxDictationSeconds)
         var tail = base
         let started = ContinuousClock.now
         while host != nil, currentJob == job, !Task.isCancelled {
@@ -379,9 +404,10 @@ final class DictationProcessor: @unchecked Sendable {
         }
     }
 
-    func begin(_ job: JobID, pressedAt: HostTime, warm: Bool, provisional: Bool) {
+    func begin(_ job: JobID, pressedAt: HostTime, warm: Bool, provisional: Bool, duration: Double) {
         coldStart = nil
         drain()
+        timeline.maxDictationSeconds = duration
         timeline.begin(job, pressedAt: pressedAt)
         intentional = !provisional
         stopCueEnd = nil
@@ -436,6 +462,10 @@ final class DictationProcessor: @unchecked Sendable {
 
     func finish(_ job: JobID, end: HostTime) throws -> AudioSpan {
         try timeline.finish(job, end: end)
+    }
+
+    func recentAudio(_ job: JobID, maximumSamples: Int) -> AudioSpan? {
+        timeline.recentAudio(job, maximumSamples: maximumSamples)
     }
 
     func cancel(_ job: JobID) {

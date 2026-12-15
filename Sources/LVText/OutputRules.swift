@@ -76,9 +76,9 @@ public enum OutputRules {
             signatureLine: rule?.signatureLine,
             stopPhrase: rule?.stopPhrase ?? settings.stopPhrase,
             clipboardPhrase: settings.clipboardPhrase,
-            removeFillerWords: settings.removeFillerWords,
-            spokenFormatting: settings.spokenFormatting,
-            spokenNumbers: settings.spokenNumbers,
+            removeFillerWords: rule?.removeFillerWords ?? settings.removeFillerWords,
+            spokenFormatting: rule?.spokenFormatting ?? settings.spokenFormatting,
+            spokenNumbers: rule?.spokenNumbers ?? settings.spokenNumbers,
             vocabularyInVerbatim: settings.vocabularyInVerbatim,
             skipAICleanup: rule?.skipAICleanup ?? false
         )

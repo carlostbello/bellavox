@@ -264,8 +264,13 @@ public struct MCPServer: Sendable {
             ]
         }
         let meetingID: MCPValue = ["type": "string", "description": "Meeting UUID (from list_meetings or search_transcripts)."]
+        let tag: MCPValue = ["type": "string", "description": "Only meetings with this exact tag, ignoring case."]
         return [
+            tool("list_meeting_tags", "List meeting tags with the number of meetings carrying each tag.", [
+                "prefix": ["type": "string", "description": "Only tags starting with this prefix, ignoring case."],
+            ]),
             tool("list_meetings", "List recorded meetings, newest first (or by relevance when `query` is given).", [
+                "tag": tag,
                 "since": ["type": "string", "description": .string("Only meetings created at or after this time. " + dateHelp)],
                 "until": ["type": "string", "description": .string("Only meetings created at or before this time. " + dateHelp)],
                 "query": ["type": "string", "description": "Only meetings whose title, notes, chapters or transcript match."],
@@ -273,12 +278,14 @@ public struct MCPServer: Sendable {
                 "include_in_progress": ["type": "boolean", "description": "Include meetings that are recording right now (default true)."],
             ]),
             tool("search_transcripts", "Stemmed, typo-tolerant, BM25-ranked search over meeting titles, notes, chapters and transcript segments.", [
-                "query": ["type": "string", "description": "Words to search for."],
+                "query": ["type": "string", "description": "Use double quotes to require adjacent words in order, allowing inflections."],
+                "fuzzy": ["type": "boolean", "description": "Allow spelling variations for unquoted terms (default true)."],
                 "meeting_id": meetingID,
+                "tag": tag,
                 "since": ["type": "string", "description": .string(dateHelp)],
                 "until": ["type": "string", "description": .string(dateHelp)],
                 "speaker": ["type": "string", "description": "Only segments whose speaker label contains this text."],
-                "include_history": ["type": "boolean", "description": "Also search dictation history (default false)."],
+                "include_history": ["type": "boolean", "description": "Also search dictation history when no meeting or tag is specified (default false)."],
                 "limit": ["type": "integer", "minimum": 1, "maximum": 100, "description": "Maximum hits (default 20)."],
             ], required: ["query"]),
             tool("get_transcript", "Transcript segments of one meeting (a provisional live draft while recording), optionally limited to a time range or speaker. Pass `cursor` from a previous response to get only newer segments.", [
@@ -313,6 +320,7 @@ public struct MCPServer: Sendable {
         let output: MCPValue
         do {
             switch name {
+            case "list_meeting_tags": output = try await listMeetingTags(arguments)
             case "list_meetings": output = try await listMeetings(arguments)
             case "search_transcripts": output = try await searchTranscripts(arguments)
             case "get_transcript": output = try await getTranscript(arguments)
@@ -397,17 +405,31 @@ public struct MCPServer: Sendable {
 
     // MARK: tool implementations
 
+    func tagFilter(_ args: MCPValue) throws -> String? {
+        let tag = try optionalString(args, "tag")
+        if let value = args["tag"], value != .null, tag == nil {
+            throw ToolError(message: "`tag` must not be empty")
+        }
+        return tag
+    }
+
+    func listMeetingTags(_ args: MCPValue) async throws -> MCPValue {
+        let prefix = try optionalString(args, "prefix")
+        return try await MeetingTagQuery.catalog(corpus.meetings(), prefix: prefix)
+    }
+
     func listMeetings(_ args: MCPValue) async throws -> MCPValue {
         let since = try date(args, "since", bound: .lower)
         let until = try date(args, "until", bound: .upper)
         let query = try optionalString(args, "query")
+        let tag = try tagFilter(args)
         let limit = try limit(args, default: 20, max: 200)
         let includeInProgress = try optionalBool(args, "include_in_progress") ?? true
         var meetings = try await corpus.meetings().filter { m in
             if !includeInProgress, m.inProgress { return false }
             if let since, m.createdAt < since { return false }
             if let until, m.createdAt > until { return false }
-            return true
+            return MeetingTagQuery.matches(m, tag: tag)
         }
         if let query {
             let hits = TranscriptSearchIndex(meetings: meetings).search(SearchQuery(query, limit: SearchQuery.maxLimit))
@@ -424,11 +446,12 @@ public struct MCPServer: Sendable {
         return ["meetings": .array(Array(page)), "count": .int(page.count), "total": .int(meetings.count)]
     }
 
-    static func summary(_ m: MeetingRecord) -> MCPValue {
+    public static func summary(_ m: MeetingRecord) -> MCPValue {
         [
             "meeting_id": .string(m.id.description),
             "uri": .string(resourceScheme + m.id.description),
             "title": .string(m.title),
+            "tags": .array(m.tags.map { .string($0) }),
             "created_at": .string(m.createdAt.ISO8601Format()),
             "ended_at": m.endedAt.map { .string($0.ISO8601Format()) } ?? .null,
             "duration_seconds": m.durationSeconds.map { .double(rounded($0)) } ?? .null,
@@ -450,11 +473,13 @@ public struct MCPServer: Sendable {
             guard let id = Self.parseMeetingID(raw) else { throw ToolError(message: "`meeting_id` must be a meeting UUID") }
             meetingID = id
         }
-        let query = SearchQuery(text, meetingID: meetingID,
+        var query = SearchQuery(text, meetingID: meetingID,
                                 since: try date(args, "since", bound: .lower),
                                 until: try date(args, "until", bound: .upper),
                                 speaker: try optionalString(args, "speaker"),
                                 limit: try limit(args, default: 20, max: 100))
+        let tag = try tagFilter(args)
+        query.fuzzy = try optionalBool(args, "fuzzy") ?? true
         let includeHistory = args["include_history"]?.boolValue ?? false
         let meetings: [MeetingRecord]
         if let meetingID {
@@ -462,8 +487,9 @@ public struct MCPServer: Sendable {
         } else {
             meetings = try await corpus.meetings()
         }
-        let history = includeHistory && meetingID == nil ? try await corpus.history() : []
-        let hits = TranscriptSearchIndex(meetings: meetings, history: history).search(query)
+        let history = includeHistory && meetingID == nil && tag == nil ? try await corpus.history() : []
+        let matching = meetings.filter { MeetingTagQuery.matches($0, tag: tag) }
+        let hits = TranscriptSearchIndex(meetings: matching, history: history).search(query)
         return ["query": .string(text), "hits": .array(hits.map(Self.hitJSON)), "count": .int(hits.count)]
     }
 

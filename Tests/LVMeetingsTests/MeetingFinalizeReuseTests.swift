@@ -63,6 +63,22 @@ import Testing
         #expect(output.segments.filter { $0.source == .systemAudio }.map(\.text) == ["Recovered."])
     }
 
+    @Test func disablingExperimentsRebuildsOnlyTheMicFromRawAudio() async throws {
+        let store = MemoryMeetingStore()
+        var header = MeetingFixtures.header(sources: [.microphone, .systemAudio])
+        header.endedAt = Date()
+        let samples = Signals.sine(frequency: 220, seconds: 5)
+        await store.seed(header: header, tracks: [.microphone: samples, .systemAudio: samples])
+        try await store.saveRolling(RollingTranscript(
+            coveredSecondsBySource: [.microphone: 5, .systemAudio: 5],
+            completeBySource: [.microphone: true, .systemAudio: true], experimentalMic: true
+        ), for: header.id)
+        let scheduler = ReuseScheduler()
+        let output = try await MeetingFinalizer(scheduler: scheduler, store: store, echoSuppression: .disabled).finalize(header.id)
+        #expect(await scheduler.asrCalls == 1)
+        #expect(output.segments.map(\.source) == [.microphone])
+    }
+
     @Test func oldAndInterruptedDraftsUseOfflineChunking() async throws {
         let samples = RollingFixtures.track(seconds: 24)
         for completeBySource in [nil, [CaptureSourceID.microphone: false]] {

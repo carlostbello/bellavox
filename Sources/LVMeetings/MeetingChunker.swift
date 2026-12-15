@@ -9,6 +9,7 @@ struct MeetingChunk {
     let tail: Int
     let samples: [Float]
     var unheard = false
+    var micGain: Float = 1
 
     var end: Int { start + samples.count }
     var isSilent: Bool { MeetingChunkLevel.isSilent(samples[...]) }
@@ -78,10 +79,11 @@ struct MeetingChunker {
     private func chunk(from start: Int, to cut: Int, tail: Int) -> MeetingChunk {
         var samples = Array(buffer[(start - bufferStart)..<(cut - bufferStart)])
         let unheard = QuietPieceAudio.heardNothing(samples[...])
+        var gain: Float = 1
         if source == .microphone, !MeetingChunkLevel.isSilent(samples[...]) {
-            MeetingChunkLevel.raise(&samples, gain: level.gain)
+            gain = MeetingChunkLevel.raise(&samples, gain: level.gain)
         }
-        return MeetingChunk(start: origin + start, overlap: leadingOverlap, tail: tail, samples: samples, unheard: unheard)
+        return MeetingChunk(start: origin + start, overlap: leadingOverlap, tail: tail, samples: samples, unheard: unheard, micGain: gain)
     }
 
     private mutating func nextChunk() -> MeetingChunk? {

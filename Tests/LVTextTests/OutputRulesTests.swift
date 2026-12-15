@@ -77,4 +77,26 @@ import Testing
         let resolved = OutputRules.resolve(RuleContext(targetBundleID: "x", output: DictationOutputSettings(appRules: [rule])))
         #expect(resolved.stopPhrase == "")
     }
+
+    @Test func profileOverridesRoundTripAndApplyOnlyToMatchingApps() throws {
+        let legacy = try JSONDecoder().decode(AppOutputRule.self, from: Data(#"{"bundleIdentifier":"com.example.app"}"#.utf8))
+        #expect(legacy.removeFillerWords == nil)
+        #expect(legacy.spokenFormatting == nil)
+        #expect(legacy.spokenNumbers == nil)
+        var profile = legacy
+        profile.removeFillerWords = false
+        profile.spokenFormatting = true
+        let decoded = try JSONDecoder().decode(AppOutputRule.self, from: JSONEncoder().encode(profile))
+        #expect(decoded == profile)
+
+        let settings = DictationOutputSettings(removeFillerWords: true, spokenNumbers: true, appRules: [decoded])
+        let matched = OutputRules.resolve(RuleContext(targetBundleID: "com.example.app", output: settings))
+        #expect(!matched.removeFillerWords)
+        #expect(matched.spokenFormatting)
+        #expect(matched.spokenNumbers)
+        let fallback = OutputRules.resolve(RuleContext(targetBundleID: "com.example.other", output: settings))
+        #expect(fallback.removeFillerWords)
+        #expect(!fallback.spokenFormatting)
+        #expect(fallback.spokenNumbers)
+    }
 }

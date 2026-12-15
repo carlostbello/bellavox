@@ -203,7 +203,7 @@ private func bellaVoxCarbonHotKeyHandler(
     }
 }
 
-/// Manages the single no-Accessibility Carbon global shortcut (`⌃⌥D` by default) in copy mode.
+/// Manages one Carbon global shortcut without Accessibility.
 ///
 /// Rebinding or disabling always unregisters the previous binding first, bumps the monotonic
 /// registration ID so any queued event from an older binding is ignored, checks system symbolic
@@ -269,11 +269,12 @@ public final class CarbonCopyShortcutMonitor: CopyShortcutMonitoring {
         let outcome = backend.registerHotKey(
             keyCode: UInt32(shortcut.keyCode),
             carbonModifiers: carbonModifiers,
-            signature: CopyShortcutStateMachine.signature,
+            signature: machine.eventSignature,
             id: registrationID
         )
 
         if outcome.status == OSStatus(eventHotKeyExistsErr) {
+            if let token = outcome.token { _ = backend.unregisterHotKey(token: token) }
             LVLog.input.notice("copy shortcut already registered elsewhere")
             return .conflict(.alreadyInUse)
         }

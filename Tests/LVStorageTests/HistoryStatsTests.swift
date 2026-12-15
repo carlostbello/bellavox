@@ -36,6 +36,36 @@ struct HistoryStatsTests {
         #expect(stats.lastDictationAt == F.date("2026-12-01T10:00:00Z"))
     }
 
+    @Test func dailyActivityUsesLocalCalendarAndEstimatesSavingsFromTimedWords() throws {
+        var local = F.utc
+        local.timeZone = try #require(TimeZone(identifier: "America/Los_Angeles"))
+        let entries = [
+            entry("2026-12-02T08:00:00Z", "three more words", seconds: 1, app: "com.example.b"),
+            entry("2026-12-02T07:59:00Z", "two words", seconds: 1, app: "com.example.a"),
+            entry("2026-12-01T08:00:00Z", "no recording duration", seconds: 0),
+        ]
+        let stats = HistoryStats.compute(entries, now: F.fixtureNow, calendar: local)
+        #expect(stats.daily.map(\.date) == [F.date("2026-12-01T08:00:00Z"), F.date("2026-12-02T08:00:00Z")])
+        #expect(stats.daily.map(\.dictations) == [2, 1])
+        #expect(stats.daily.map(\.words) == [5, 3])
+        #expect(stats.daily.map(\.speakingSeconds) == [1, 1])
+        #expect(stats.topApps.map(\.bundleID) == ["com.example.a", "com.example.b", HistoryStats.unknownApp])
+        #expect(stats.estimatedSecondsSaved() == 5.5)
+        #expect(stats.estimatedSecondsSaved(typingWordsPerMinute: 60) == 3)
+        #expect(stats.estimatedSecondsSaved(typingWordsPerMinute: 200) == 0)
+        #expect(stats.estimatedSecondsSaved(typingWordsPerMinute: .infinity) == 0)
+
+        let data = try JSONEncoder().encode(stats)
+        #expect(try JSONDecoder().decode(HistoryStats.self, from: data) == stats)
+        var legacy = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        legacy.removeValue(forKey: "daily")
+        legacy.removeValue(forKey: "timedWords")
+        let decoded = try JSONDecoder().decode(HistoryStats.self, from: JSONSerialization.data(withJSONObject: legacy))
+        #expect(decoded.totalDictations == 3)
+        #expect(decoded.daily.isEmpty)
+        #expect(decoded.estimatedSecondsSaved() == 0)
+    }
+
     @Test func activeDaysAndStreaks() {
         let entries = [
             entry("2026-11-20T10:00:00Z", "a"), entry("2026-11-21T10:00:00Z", "b"), entry("2026-11-22T10:00:00Z", "c"),

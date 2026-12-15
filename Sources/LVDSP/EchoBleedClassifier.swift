@@ -131,6 +131,12 @@ public enum EchoBleedLabel: String, Sendable, Codable, Equatable {
     case localSpeech
 }
 
+public enum EchoSpeechEvidence: Sendable, Equatable {
+    case bleed
+    case local
+    case uncertain
+}
+
 public struct EchoBleedDecision: Sendable, Equatable {
     public enum Reason: String, Sendable, Codable, Equatable {
         /// Fewer than `minActiveSystemFrames` active system frames near the segment.
@@ -162,6 +168,21 @@ public struct EchoBleedDecision: Sendable, Equatable {
     public let localFrames: Int
 
     public var isBleed: Bool { label == .bleed }
+
+    /// Group-level evidence. Individual sentences still benefit from the stricter local veto.
+    public var speechEvidence: EchoSpeechEvidence {
+        switch reason {
+        case .noSystemActivity: return activeFrames > 0 ? .local : .uncertain
+        case .outOfRange, .lowCoupling, .belowNoiseFloor: return .uncertain
+        case .localEnergy, .explainedBySystem:
+            guard activeFrames > 0 else { return .uncertain }
+            let share = Double(localFrames) / Double(activeFrames)
+            if share >= 0.5 || hasLocalBurst { return .local }
+            return share <= 0.2 ? .bleed : .uncertain
+        }
+    }
+
+    public let hasLocalBurst: Bool
 }
 
 /// A microphone segment to classify, in seconds on the shared timeline.
@@ -212,6 +233,10 @@ public enum EchoBleedClassifier {
         public var minLocalFrames: Int = 5
         /// Below this lag-search correlation the bleed model is not trusted.
         public var minCoupling: Float = 0.2
+        public var suppressPostMuteCopies = false
+        /// Opt-in grouped transcript reconciliation. The legacy binary classifier is unchanged.
+        public var reconcileTranscriptEcho = false
+        public var reduceReference = false
 
         public init() {}
 
@@ -364,6 +389,36 @@ public struct EchoBleedAnalysis: Sendable {
         classify(EchoSegment(start: start, end: end))
     }
 
+    public func copyLagAfterSilence(start: Double, end: Double) -> Double? {
+        let step = microphone.frameSeconds
+        guard step.isFinite, step > 0, start >= 0, end > start, end <= Double(microphone.count) * step,
+              parameters.contextSeconds.isFinite, parameters.contextSeconds > 0 else { return nil }
+        let first = Int((start / step).rounded(.down))
+        let last = min(microphone.count, Int((end / step).rounded(.up)))
+        let history = first - Int(min(Double(first), parameters.contextSeconds / step))..<first
+        let missing = history.count {
+            microphone.decibels[$0] == parameters.floorDB && system.decibels[$0] > parameters.activeSystemDB
+        }
+        guard Double(missing) * step >= 1 else { return nil }
+        let samples = microphone.decibels[first..<last]
+        guard let begin = samples.firstIndex(where: { $0 > parameters.floorDB }),
+              let finish = samples.lastIndex(where: { $0 > parameters.floorDB }) else { return nil }
+        let span = begin..<(finish + 1)
+        let lag = EchoBleedClassifier.estimateLag(microphone: microphone.decibels, system: system.decibels,
+                                                 window: span, parameters: parameters)
+        guard lag.coupling >= 0.98, Double(lag.activeFrames) * step >= 1 else { return nil }
+        let differences = span.compactMap { frame -> Float? in
+            let reference = system[safe: frame - lag.lagFrames]
+            return reference > parameters.activeSystemDB ? microphone.decibels[frame] - reference : nil
+        }
+        guard let gain = EchoBleedClassifier.percentile(differences, 0.5), gain <= -6 else { return nil }
+        for frame in span where microphone.decibels[frame] > parameters.maxNoiseFloorDB {
+            let index = frame - lag.lagFrames
+            guard systemEnvelope.indices.contains(index), microphone.decibels[frame] <= systemEnvelope[index] + gain + 6 else { return nil }
+        }
+        return Double(lag.lagFrames) * step
+    }
+
     public func classify(_ segment: EchoSegment) -> EchoBleedDecision {
         let p = parameters
         let frameSeconds = microphone.frameSeconds
@@ -420,18 +475,28 @@ public struct EchoBleedAnalysis: Sendable {
         }
 
         var localFrames = 0
+        var recentLocal: [Int] = []
+        var hasLocalBurst = false
+        let burstWindow = max(1, Int((1 / frameSeconds).rounded()))
+        let burstMinimum = max(1, Int((0.5 / frameSeconds).rounded()))
         for t in first..<last where mic[t] >= activeThreshold {
-            if mic[t] > max(noiseFloor, remote(t) + gain) + p.localMarginDB { localFrames += 1 }
+            guard mic[t] > max(noiseFloor, remote(t) + gain) + p.localMarginDB else { continue }
+            localFrames += 1
+            if !hasLocalBurst {
+                recentLocal.removeAll { $0 <= t - burstWindow }
+                recentLocal.append(t)
+                hasLocalBurst = recentLocal.count >= burstMinimum
+            }
         }
 
         if localFrames >= p.minLocalFrames {
-            return decision(.localSpeech, .localEnergy, lag: lag, gain: gain, floor: noiseFloor, active: activeFrames, local: localFrames)
+            return decision(.localSpeech, .localEnergy, lag: lag, gain: gain, floor: noiseFloor, active: activeFrames, local: localFrames, burst: hasLocalBurst)
         }
         let reason: EchoBleedDecision.Reason = activeFrames == 0 ? .belowNoiseFloor : .explainedBySystem
-        return decision(.bleed, reason, lag: lag, gain: gain, floor: noiseFloor, active: activeFrames, local: localFrames)
+        return decision(.bleed, reason, lag: lag, gain: gain, floor: noiseFloor, active: activeFrames, local: localFrames, burst: hasLocalBurst)
     }
 
-    private func decision(_ label: EchoBleedLabel, _ reason: EchoBleedDecision.Reason, lag: EchoBleedClassifier.LagEstimate, gain: Float, floor: Float, active: Int, local: Int) -> EchoBleedDecision {
-        EchoBleedDecision(label: label, reason: reason, lagFrames: lag.lagFrames, coupling: lag.coupling, bleedGainDB: gain, noiseFloorDB: floor, activeFrames: active, localFrames: local)
+    private func decision(_ label: EchoBleedLabel, _ reason: EchoBleedDecision.Reason, lag: EchoBleedClassifier.LagEstimate, gain: Float, floor: Float, active: Int, local: Int, burst: Bool = false) -> EchoBleedDecision {
+        EchoBleedDecision(label: label, reason: reason, lagFrames: lag.lagFrames, coupling: lag.coupling, bleedGainDB: gain, noiseFloorDB: floor, activeFrames: active, localFrames: local, hasLocalBurst: burst)
     }
 }

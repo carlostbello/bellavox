@@ -8,7 +8,7 @@ import Testing
 
 @Suite struct SystemAudioScopeTests {
     @Test func scopeIsCodableAndEquatable() throws {
-        let scopes: [SystemAudioScope] = [.everything, .processes([101, 202]), .device(uid: "BuiltInSpeakerDevice")]
+        let scopes: [SystemAudioScope] = [.everything, .processes([101, 202]), .device(uid: "BuiltInSpeakerDevice"), .application(bundleID: "test.meeting")]
         let data = try JSONEncoder().encode(scopes)
         let decoded = try JSONDecoder().decode([SystemAudioScope].self, from: data)
         #expect(decoded == scopes)
@@ -16,6 +16,30 @@ import Testing
         #expect(SystemAudioScope.everything.followsDefaultOutput)
         #expect(SystemAudioScope.processes([1]).followsDefaultOutput)
         #expect(!SystemAudioScope.device(uid: "x").followsDefaultOutput)
+    }
+
+    @Test func applicationUsesOnlyResolvedObjectsAndFailsClosed() throws {
+        let scope = SystemAudioScope.application(bundleID: "test.meeting")
+        let plan = try SystemTapPlan.make(
+            scope: scope, ownProcess: 7, defaultOutputUID: "out",
+            applicationProcesses: { bundleID in
+                #expect(bundleID == "test.meeting")
+                return [9, 8, 7, 9, unknownAudioObject]
+            },
+            resolve: { _ in 42 }
+        )
+        #expect(plan == SystemTapPlan(kind: .mixdown([8, 9]), clockDeviceUID: "out"))
+        #expect(!plan.makeDescription().isExclusive)
+
+        #expect(throws: CaptureError.tapCreationFailed(status: SystemTapPlan.noProcessStatus)) {
+            try SystemTapPlan.make(scope: scope, ownProcess: 7, defaultOutputUID: "out",
+                                   applicationProcesses: { _ in [7, unknownAudioObject] },
+                                   resolve: { _ in 42 })
+        }
+        #expect(throws: CaptureError.tapCreationFailed(status: SystemTapPlan.noProcessStatus)) {
+            try SystemTapPlan.make(scope: .application(bundleID: ""), ownProcess: nil, defaultOutputUID: "out",
+                                   applicationProcesses: { _ in [9] }, resolve: { _ in 42 })
+        }
     }
 
     @Test func everythingExcludesOwnProcessAndClocksFromDefaultOutput() throws {
@@ -189,6 +213,46 @@ import Testing
         return samples
     }
 
+    @Test func exclusionKeepsManualMuteAndIgnoresStaleReleases() async {
+        let (stream, sink) = MeetingEventSink.make()
+        let exclusion = DictationExclusion()
+        let manual = MeetingMuteGate()
+        let gate = exclusion.newMeeting(at: origin)
+        let pipeline = MeetingSourcePipeline(source: .microphone, sink: sink, clock: ManualClock(start: origin),
+                                             muteGate: manual, exclusion: gate)
+        let first = JobID(), next = JobID()
+        exclusion.begin(first, at: origin.adding(seconds: 0.02))
+        exclusion.begin(next, at: origin.adding(seconds: 0.04))
+        exclusion.end(first, at: origin.adding(seconds: 0.05))
+        exclusion.end(first, at: origin.adding(seconds: 0.06))
+        #expect(gate.isMuted)
+        manual.setMuted(true, at: origin.adding(seconds: 0.08))
+        exclusion.end(next, at: origin.adding(seconds: 0.12))
+        #expect(manual.isMuted && !gate.isMuted)
+        manual.setMuted(false, at: origin.adding(seconds: 0.15))
+        let ring = StampedSampleRing(sampleCapacity: 16_384, blockCapacity: 64)
+        push(ring, value: 0.5, blocks: 20, from: origin)
+        await pipeline.attach(ring)
+        await pipeline.stop()
+        sink.finish()
+        let samples = await collect(stream)
+        #expect(samples.count == 3_200)
+        #expect(samples[0..<320].allSatisfy { $0 == 0.5 })
+        #expect(samples[320..<2_400].allSatisfy { $0 == 0 })
+        #expect(samples[2_400...].allSatisfy { $0 == 0.5 })
+    }
+
+    @Test func meetingJoiningAnActiveDictationStartsIsolated() {
+        let exclusion = DictationExclusion()
+        let job = JobID()
+        exclusion.begin(job, at: origin)
+        let joined = exclusion.newMeeting(at: origin.adding(seconds: 1))
+        #expect(joined.isMuted)
+        exclusion.end(job, at: origin.adding(seconds: 2))
+        #expect(!joined.isMuted)
+        #expect(exclusion.newMeeting(at: origin.adding(seconds: 3)).intervals.isEmpty)
+    }
+
     @Test func micMuteSilencesSamplesWhileTimelineContinues() async {
         let (stream, sink) = MeetingEventSink.make()
         let gate = MeetingMuteGate()
@@ -273,5 +337,17 @@ import Testing
         let muting: any MeetingMicrophoneMuting = engine
         await muting.setMicMuted(false)
         #expect(await !engine.isMicMuted)
+    }
+
+    @Test func applicationScopeCannotWidenDuringASession() async throws {
+        let application = SystemAudioScope.application(bundleID: "test.meeting")
+        let engine = MeetingCaptureEngine(clock: ManualClock(), systemAudioScope: application)
+        // Exercise the session boundary without starting microphone or system audio hardware.
+        let stream = try await engine.start(sources: [])
+        #expect(await !engine.setSystemAudioScope(.everything))
+        #expect(await engine.systemAudioScope == application)
+        await engine.stop()
+        #expect(await engine.setSystemAudioScope(.everything))
+        withExtendedLifetime(stream) {}
     }
 }

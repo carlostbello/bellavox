@@ -1,4 +1,4 @@
-// `lvtool meetings`: read-only terminal mirror of the MCP server (list / show / chapters / notes /
+// `lvtool meetings`: read-only terminal mirror of the MCP server (list / tags / show / chapters / notes /
 // search), including meetings that are recording right now (provisional live drafts).
 //
 // Strictly read-only: it reads headers, transcripts, edits and rolling drafts through
@@ -18,14 +18,15 @@ enum MeetingsCommand {
     usage: lvtool meetings <command> [options]
 
     commands:
-      list     [--since <when>] [--until <when>] [--query <text>] [--limit N]
+      list     [--since <when>] [--until <when>] [--query <text>] [--tag <name>] [--limit N]
                [--include-in-progress | --final-only] [--json]
+      tags list [--prefix <text>] [--json]
       show     <meeting> [--from <t>] [--to <t>] [--cursor <c>] [--speaker <name>]
                [--chapter <n>] [--max-chars <n>] [--md | --json | --srt | --vtt]
       chapters <meeting> [--json]
       notes    <meeting> [--json]
       search   <query> [--meeting <meeting>] [--limit N] [--since <when>] [--until <when>]
-               [--speaker <name>] [--include-history] [--json]
+               [--speaker <name>] [--tag <name>] [--no-fuzzy] [--include-history] [--json]
 
     every command also takes --root <dir> (default $LV_DATA_DIR, else
     ~/Library/Application Support/LocalVoice). Nothing under the data root is ever written.
@@ -43,6 +44,7 @@ enum MeetingsCommand {
                requested range from its start: discard what you had and rebuild from it. --max-chars (500-200000, default 20000 with --cursor) pages whole
                segments. --chapter N (1-based, see `chapters`) cannot be combined with
                --from / --to / --cursor.
+    --tag      exact label, ignoring case. Search with --tag only considers meetings.
     search     meetings only unless --include-history.
 
     exit codes: 0 success, 64 usage or unknown / ambiguous meeting, 6 data unreadable
@@ -61,6 +63,7 @@ enum MeetingsCommand {
         do {
             switch command {
             case "list": try await list(rest)
+            case "tags": try await tags(rest)
             case "show": try await show(rest)
             case "chapters": try await chapters(rest)
             case "notes": try await notes(rest)
@@ -135,6 +138,9 @@ enum MeetingsCommand {
                     parsed.values[name] = inlineValue
                 } else {
                     guard index < args.count else { throw CommandError.usage("\(name) needs a value") }
+                    if ["--tag", "--prefix"].contains(name), args[index].hasPrefix("--") {
+                        throw CommandError.usage("\(name) needs a value")
+                    }
                     parsed.values[name] = args[index]
                     index += 1
                 }
@@ -218,10 +224,41 @@ enum MeetingsCommand {
         return record
     }
 
+    // MARK: - Tags
+
+    static func tagFilter(_ parsed: ParsedArgs) throws -> String? {
+        guard let tag = parsed.values["--tag"] else { return nil }
+        guard let label = tag.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty else {
+            throw CommandError.usage("--tag needs a non-empty label")
+        }
+        return label
+    }
+
+    static func tags(_ args: [String]) async throws {
+        guard args.first == "list" else {
+            throw CommandError.usage("use `lvtool meetings tags list [--prefix <text>] [--json]`")
+        }
+        let parsed = try parse(Array(args.dropFirst()), valueFlags: ["--prefix"], boolFlags: ["--json"])
+        guard parsed.positionals.isEmpty else {
+            throw CommandError.usage("unexpected argument '\(parsed.positionals[0])' (use --prefix <text> to filter)")
+        }
+        let catalog = try await MeetingTagQuery.catalog(corpus(parsed).meetings(), prefix: parsed.values["--prefix"])
+        if parsed.has("--json") {
+            print(catalog.serialized(pretty: true))
+        } else if case .array(let rows)? = catalog["tags"] {
+            if rows.isEmpty { print("no tags") }
+            for row in rows {
+                if let name = row["name"]?.stringValue, case .int(let count)? = row["meetings"] {
+                    print("\(name) (\(count))")
+                }
+            }
+        }
+    }
+
     // MARK: - list
 
     static func list(_ args: [String]) async throws {
-        let parsed = try parse(args, valueFlags: ["--since", "--until", "--query", "--limit"],
+        let parsed = try parse(args, valueFlags: ["--since", "--until", "--query", "--tag", "--limit"],
                                boolFlags: ["--include-in-progress", "--final-only", "--json"])
         guard parsed.positionals.isEmpty else {
             throw CommandError.usage("unexpected argument '\(parsed.positionals[0])' (use --query <text> to filter)")
@@ -241,6 +278,7 @@ enum MeetingsCommand {
         let limit = min(try positiveInt(parsed, "--limit") ?? 20, 200)
         let query = parsed.values["--query"]?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
         let finalOnly = parsed.has("--final-only")
+        let tag = try tagFilter(parsed)
 
         let all: [MeetingRecord]
         do {
@@ -254,7 +292,7 @@ enum MeetingsCommand {
             if finalOnly, m.inProgress || m.transcriptState != .final { return false }
             if let since, m.createdAt < since { return false }
             if let until, m.createdAt > until { return false }
-            return true
+            return MeetingTagQuery.matches(m, tag: tag)
         }
         if let query {
             let hits = TranscriptSearchIndex(meetings: meetings).search(SearchQuery(query, limit: SearchQuery.maxLimit))
@@ -270,7 +308,7 @@ enum MeetingsCommand {
         let page = Array(meetings.prefix(limit))
 
         if parsed.has("--json") {
-            let value: MCPValue = ["meetings": .array(page.map(summaryJSON)), "count": .int(page.count), "total": .int(meetings.count)]
+            let value: MCPValue = ["meetings": .array(page.map(MCPServer.summary)), "count": .int(page.count), "total": .int(meetings.count)]
             print(value.serialized(pretty: true))
             return
         }
@@ -282,9 +320,9 @@ enum MeetingsCommand {
             var length = MCPServer.timestamp(m.isProvisional ? (m.coveredSeconds ?? m.durationSeconds ?? 0) : (m.durationSeconds ?? m.coveredSeconds ?? 0))
             if m.isProvisional { length += "*" }
             return [String(m.id.description.prefix(8)).lowercased(), statusLabel(m), localDate(m.createdAt), length,
-                    String(m.segments.count), displayTitle(m.title)]
+                    String(m.segments.count), m.tags.joined(separator: ", "), displayTitle(m.title)]
         }
-        let headerRow = ["ID", "STATUS", "STARTED", "LENGTH", "SEGS", "TITLE"]
+        let headerRow = ["ID", "STATUS", "STARTED", "LENGTH", "SEGS", "TAGS", "TITLE"]
         let widths = (0..<headerRow.count - 1).map { column in
             ([headerRow] + rows).map { $0[column].count }.max() ?? 0
         }
@@ -314,26 +352,6 @@ enum MeetingsCommand {
         case .final: return m.inProgress ? "[LIVE]" : "[FINAL]"
         case .none: return m.inProgress ? "[LIVE]" : "[NO TRANSCRIPT]"
         }
-    }
-
-    /// Field-for-field copy of MCP `list_meetings` entries (`MCPServer.summary`).
-    static func summaryJSON(_ m: MeetingRecord) -> MCPValue {
-        [
-            "meeting_id": .string(m.id.description),
-            "uri": .string(MCPServer.resourceScheme + m.id.description),
-            "title": .string(m.title),
-            "created_at": .string(m.createdAt.ISO8601Format()),
-            "ended_at": m.endedAt.map { .string($0.ISO8601Format()) } ?? .null,
-            "duration_seconds": m.durationSeconds.map { .double(rounded($0)) } ?? .null,
-            "segment_count": .int(m.segments.count),
-            "speakers": .array(m.speakers.map { .string($0) }),
-            "has_notes": .bool(m.notesText != nil),
-            "chapter_count": .int(m.chapters.count),
-            "in_progress": .bool(m.inProgress),
-            "transcript_state": .string(m.transcriptState.rawValue),
-            "covered_seconds": m.coveredSeconds.map { .double(rounded($0)) } ?? .null,
-            "generation": .string(m.generation),
-        ]
     }
 
     // MARK: - show
@@ -626,37 +644,22 @@ enum MeetingsCommand {
     /// Validates flags, resolves `--meeting <meeting>` to a full UUID, then runs `lvtool search`
     /// (meetings only unless `--include-history`).
     static func search(_ args: [String]) async throws -> Int32 {
-        let parsed = try parse(args, valueFlags: searchValueFlags, boolFlags: ["--include-history", "--no-history", "--json"])
-        guard !parsed.positionals.joined().trimmingCharacters(in: .whitespaces).isEmpty else {
+        let parsed = try parse(args, valueFlags: searchValueFlags.union(["--tag"]), boolFlags: ["--include-history", "--no-history", "--no-fuzzy", "--json"])
+        let text = parsed.positionals.joined(separator: " ")
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw CommandError.usage("`lvtool meetings search` needs a query")
         }
-        var forwarded: [String] = []
-        var index = 0
-        while index < args.count {
-            let arg = args[index]
-            index += 1
-            if arg == "--include-history" { continue }
-            if arg == "--meeting" || arg.hasPrefix("--meeting=") {
-                let raw: String
-                if arg == "--meeting" {
-                    raw = index < args.count ? args[index] : ""
-                    index += 1
-                } else {
-                    raw = String(arg.dropFirst("--meeting=".count))
-                }
-                let id = try await resolve(raw, in: corpus(parsed))
-                forwarded += ["--meeting", id.description]
-                continue
-            }
-            forwarded.append(arg)
-            // Keep a value-flag's value attached so it is never mistaken for a query word.
-            if searchValueFlags.union(commonValueFlags).contains(arg), index < args.count {
-                forwarded.append(args[index])
-                index += 1
-            }
+        let tag = try tagFilter(parsed)
+        var values = parsed.values
+        values.removeValue(forKey: "--tag")
+        if let selector = values["--meeting"] {
+            values["--meeting"] = try await resolve(selector, in: corpus(parsed)).description
         }
-        if !parsed.has("--include-history"), !parsed.has("--no-history") { forwarded.append("--no-history") }
-        return await SearchCommand.run(forwarded)
+        var forwarded = values.map { "\($0.key)=\($0.value)" }
+        if parsed.has("--json") { forwarded.append("--json") }
+        if parsed.has("--no-fuzzy") { forwarded.append("--no-fuzzy") }
+        if !parsed.has("--include-history") || parsed.has("--no-history") { forwarded.append("--no-history") }
+        return await SearchCommand.run(forwarded, queryText: text, tag: tag)
     }
 
     // MARK: - Formatting helpers

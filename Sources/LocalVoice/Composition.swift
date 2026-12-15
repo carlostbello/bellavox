@@ -64,7 +64,15 @@ final class AppServices {
     let calendar: any CalendarEventProviding
     let coordinator: DictationCoordinator
     let meetingSession: MeetingSession
-    let finalizer: MeetingFinalizer
+    private var meetingEcho: EchoSuppression {
+        var suppression = EchoSuppression()
+        suppression.parameters.suppressPostMuteCopies = ProcessInfo.processInfo.environment["LV_ECHO_EXPERIMENT"] == "1"
+        let labs = dictationSettings.withLock { $0.desktopLabs }
+        suppression.parameters.reduceReference = labs[.referenceReduction]
+        suppression.parameters.reconcileTranscriptEcho = labs[.speakerphone] || labs[.referenceReduction]
+            || ProcessInfo.processInfo.environment["LV_ECHO_PARITY"] == "1"
+        return suppression
+    }
     /// Call detection: Core Audio mic-holding processes through `LVCapture.CallDetector`
     /// (2 s known-app / 20 s generic-browser stability, dropout grace, 3 s call end, 60 s snooze).
     let callMonitor: MicrophoneActivityMonitor
@@ -162,6 +170,13 @@ final class AppServices {
             modelAvailable: { assetsForStatus?.quickStatus(.asr) == .ready },
             onSessionEnded: { hotkeys.sessionEnded() },
             onPipelineEnded: { hotkeys.finalizingEnded() },
+            captureBoundary: { [exclusion = meetingCapture.dictationExclusion] job, time, starting in
+                if !starting {
+                    exclusion.end(job, at: time)
+                } else if dictationSettings.withLock({ $0.desktopLabs[.excludeDictation] }) {
+                    exclusion.begin(job, at: time)
+                }
+            },
             configuration: .init(recorderIdleDelay: nil),
             clipboardText: { await SystemPasteboard.currentPlainText() },
             readScreenVocabulary: { target, known in
@@ -191,11 +206,15 @@ final class AppServices {
         self.chapterJudge = FoundationModelsChapterJudge(isEnabled: {
             await settingsStore.loadSettings().appleIntelligenceCleanup
         })
-        self.finalizer = MeetingFinalizer(
+    }
+
+    var finalizer: MeetingFinalizer {
+        MeetingFinalizer(
             scheduler: scheduler,
             store: meetingStore,
             asrModel: Self.descriptor(.asr, manifest) ?? ModelDescriptor(kind: .asr, assetSetId: "unknown", componentId: "asr", revision: "unknown"),
-            diarizerModel: Self.descriptor(.diarizer, manifest)
+            diarizerModel: Self.descriptor(.diarizer, manifest),
+            echoSuppression: meetingEcho
         )
     }
 
@@ -212,7 +231,18 @@ final class AppServices {
         dictationSettings.withLock { $0 = settings }
     }
 
-    /// Pushes settings to services that hold a settings snapshot.
+    func configureMeetingAudio(_ selection: AppSettings.MeetingSystemAudio) async -> Set<CaptureSourceID> {
+        switch selection {
+        case .allApps:
+            guard await meetingCapture.setSystemAudioScope(.everything) else { return [.microphone] }
+        case .application(let bundleID, _):
+            guard await meetingCapture.setSystemAudioScope(.application(bundleID: bundleID)) else { return [.microphone] }
+        case .microphoneOnly:
+            return [.microphone]
+        }
+        return [.microphone, .systemAudio]
+    }
+
     func applySettings(_ settings: AppSettings) async {
         settingsGeneration &+= 1
         let generation = settingsGeneration
@@ -223,7 +253,8 @@ final class AppServices {
         let selection = MicrophoneSelection(settings)
         await meetingCapture.configureMicrophone(selection)
         guard generation == settingsGeneration else { return }
-        await recorder.configure(selection: selection, releaseWhileIdle: settings.releaseMicrophoneWhileIdle)
+        await recorder.configure(selection: selection, releaseWhileIdle: settings.releaseMicrophoneWhileIdle,
+                                 extended: settings.desktopLabs[.longDictation])
     }
 
     /// Explicit, user-initiated import of a local model folder. Copies to staging,
@@ -253,6 +284,7 @@ final class AppServices {
             asrModel: Self.descriptor(.asr, manifest),
             notesGenerator: provisionalNotes,
             chapterJudge: chapterJudge,
+            configuration: .init(echoSuppression: meetingEcho),
             onUpdate: onUpdate
         )
     }

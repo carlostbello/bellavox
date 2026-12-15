@@ -113,6 +113,13 @@ public struct MeetingFinalizer: Sendable {
         }
 
         guard frameCounts.values.contains(where: { $0 > 0 }) else { throw MeetingFinalizeError.noTracks }
+        let hasEchoTracks = (frameCounts[.microphone] ?? 0) > 0 && (frameCounts[.systemAudio] ?? 0) > 0
+        let experimentalMic = echoSuppression.enabled && (echoSuppression.parameters.reconcileTranscriptEcho || echoSuppression.parameters.reduceReference)
+        if hasEchoTracks, experimentalMic || draft?.experimentalMic == true {
+            // A durable draft contains only visible mic text. Decode the raw mic again so
+            // the full reference can rescue or suppress sentences outside the live tail.
+            reusable.remove(.microphone)
+        }
 
         var segments: [TranscriptSegment] = []
         var saturated: [CaptureSourceID] = []
@@ -121,7 +128,7 @@ public struct MeetingFinalizer: Sendable {
         // A reused mic track already passed live echo reconciliation, including the rule that a
         // sentence released after a stall stays visible. Only offline mic text needs this pass.
         let echoEnabled = echoSuppression.enabled && !reusable.contains(.microphone)
-            && (frameCounts[.microphone] ?? 0) > 0 && (frameCounts[.systemAudio] ?? 0) > 0
+            && hasEchoTracks
         var energies: [CaptureSourceID: EchoFrameEnergies] = [:]
 
         for (index, source) in sources.enumerated() {
@@ -167,7 +174,8 @@ public struct MeetingFinalizer: Sendable {
         try Task.checkCancellation()
         if let mic = energies[.microphone], let system = energies[.systemAudio] {
             let analysis = EchoBleedAnalysis(microphone: mic, system: system, parameters: echoSuppression.parameters)
-            let covered = Double(system.decibels.count) * system.frameSeconds
+            let frames = echoSuppression.parameters.reconcileTranscriptEcho ? min(mic.count, system.count) : system.count
+            let covered = Double(frames) * system.frameSeconds
             let filtered = SegmentBuilder.suppressingBleed(segments, analysis: analysis, covered: covered)
             segments = filtered.kept
             if !filtered.suppressed.isEmpty {
@@ -232,7 +240,9 @@ public struct MeetingFinalizer: Sendable {
 
         func transcribe(_ chunk: MeetingChunk) async throws {
             let firstSkip = skipped.count
-            let result = try await transcribeChunk(chunk.samples, start: chunk.start, source: source, origin: header.origin, job: job, skipped: &skipped, unheard: chunk.unheard)
+            let reduce = source == .microphone && echoSuppression.enabled && echoSuppression.parameters.reduceReference && header.sources.contains(.systemAudio)
+            let samples = reduce ? await ReferenceReduction.input(chunk, id: id, store: store) : chunk.samples
+            let result = try await transcribeChunk(samples, start: chunk.start, source: source, origin: header.origin, job: job, skipped: &skipped, unheard: chunk.unheard)
             for gap in skipped.dropFirst(firstSkip) {
                 transcript.gaps.append(TimeRange(start: Double(gap.lowerBound) / CanonicalAudio.sampleRate,
                                                  end: Double(gap.upperBound) / CanonicalAudio.sampleRate))

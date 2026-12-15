@@ -1,5 +1,7 @@
 # Synthetic echo/bleed harness (evidence for `../meetings-hex-fluidvoice-comparison.md` §5)
 
+For the newer real-model, synthetic two-voice experiment, see [build 164 replay](build-164.md).
+
 Preserved copies of the scratch harness used in the meeting comparison. It is **not** part of
 the package build: SwiftPM only compiles `Sources/` and `Tests/`, so nothing here runs in CI.
 Everything is synthetic: generated envelopes, scripted ASR text, and no recorded audio.

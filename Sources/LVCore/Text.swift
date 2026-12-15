@@ -84,6 +84,9 @@ public struct AppOutputRule: Sendable, Codable, Hashable, Identifiable {
     public var skipAICleanup: Bool
     /// Overrides `DictationOutputSettings.stopPhrase` when set (an empty string disables it).
     public var stopPhrase: String?
+    public var removeFillerWords: Bool?
+    public var spokenFormatting: Bool?
+    public var spokenNumbers: Bool?
 
     public init(
         id: UUID = UUID(),
@@ -95,7 +98,10 @@ public struct AppOutputRule: Sendable, Codable, Hashable, Identifiable {
         replacements: [DictionaryEntry] = [],
         signatureLine: String? = nil,
         skipAICleanup: Bool = false,
-        stopPhrase: String? = nil
+        stopPhrase: String? = nil,
+        removeFillerWords: Bool? = nil,
+        spokenFormatting: Bool? = nil,
+        spokenNumbers: Bool? = nil
     ) {
         self.id = id
         self.name = name
@@ -107,10 +113,14 @@ public struct AppOutputRule: Sendable, Codable, Hashable, Identifiable {
         self.signatureLine = signatureLine
         self.skipAICleanup = skipAICleanup
         self.stopPhrase = stopPhrase
+        self.removeFillerWords = removeFillerWords
+        self.spokenFormatting = spokenFormatting
+        self.spokenNumbers = spokenNumbers
     }
 
     enum CodingKeys: String, CodingKey {
         case id, name, isEnabled, bundleIdentifier, domainContains, style, replacements, signatureLine, skipAICleanup, stopPhrase
+        case removeFillerWords, spokenFormatting, spokenNumbers
     }
 
     public init(from decoder: any Decoder) throws {
@@ -126,6 +136,9 @@ public struct AppOutputRule: Sendable, Codable, Hashable, Identifiable {
         signatureLine = try c.decodeIfPresent(String.self, forKey: .signatureLine)
         skipAICleanup = try c.decodeIfPresent(Bool.self, forKey: .skipAICleanup) ?? false
         stopPhrase = try c.decodeIfPresent(String.self, forKey: .stopPhrase)
+        removeFillerWords = try c.decodeIfPresent(Bool.self, forKey: .removeFillerWords)
+        spokenFormatting = try c.decodeIfPresent(Bool.self, forKey: .spokenFormatting)
+        spokenNumbers = try c.decodeIfPresent(Bool.self, forKey: .spokenNumbers)
     }
 }
 

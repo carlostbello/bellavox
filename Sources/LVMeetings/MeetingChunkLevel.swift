@@ -56,11 +56,13 @@ enum MeetingChunkLevel {
         }
     }
 
-    static func raise(_ samples: inout [Float], gain: Float) {
-        guard gain > 1 else { return }
+    @discardableResult
+    static func raise(_ samples: inout [Float], gain: Float) -> Float {
+        guard gain > 1 else { return 1 }
         let peak = samples.reduce(Float.zero) { max($0, abs($1)) }
         let limited = peak > 0 ? min(gain, 0.891 / peak) : gain
-        guard limited > 1 else { return }
+        guard limited > 1 else { return 1 }
         for index in samples.indices { samples[index] = min(1, max(-1, samples[index] * limited)) }
+        return limited
     }
 }

@@ -3,24 +3,56 @@ import LVCore
 import LVMeetings
 import SwiftUI
 
+enum MeetingNotesFileAction: CaseIterable, Sendable {
+    case createAndOpen, open, reveal
+
+    var label: String {
+        switch self {
+        case .createAndOpen: "Create and Open Notes File"
+        case .open: "Open Notes File"
+        case .reveal: "Reveal Notes File in Finder"
+        }
+    }
+}
+
 // Hex src/rune_ui/meetings.rs and list_detail.rs.
 struct MeetingsView: View {
     let model: AppModel
     @ViewState private var headers: [MeetingHeader] = []
     @ViewState private var selection: MeetingID?
     @ViewState private var searchText = ""
+    @ViewState private var tagFilter: String?
+    @ViewState private var tagging: MeetingHeader?
+    @ViewState private var tagDraft = ""
     /// BM25 matches for `searchText`; nil when not searching.
     @ViewState private var searchMatches: [MeetingSearchMatch]?
     @ViewState private var pendingDelete: MeetingHeader?
     @ViewState private var renaming: MeetingHeader?
     @ViewState private var renameDraft = ""
+    @ViewState private var notesFileMessage: String?
     @FocusState private var listFocused: Bool
 
     /// Headers shown in the sidebar: all meetings, or search matches in rank order.
     private var visibleHeaders: [MeetingHeader] {
-        guard let searchMatches else { return headers }
-        let byID = Dictionary(headers.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-        return searchMatches.compactMap { byID[$0.meetingID] }
+        let ranked: [MeetingHeader]
+        if let searchMatches {
+            let byID = Dictionary(headers.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+            ranked = searchMatches.compactMap { byID[$0.meetingID] }
+        } else {
+            ranked = headers
+        }
+        guard let tagFilter else { return ranked }
+        return ranked.filter { header in
+            header.tags?.contains { MeetingHeader.tagKey($0) == tagFilter } == true
+        }
+    }
+
+    private var availableTags: [(key: String, label: String)] {
+        var seen: Set<String> = []
+        return headers.flatMap { $0.tags ?? [] }.compactMap { label in
+            let key = MeetingHeader.tagKey(label)
+            return seen.insert(key).inserted ? (key, label) : nil
+        }.sorted { $0.label.localizedStandardCompare($1.label) == .orderedAscending }
     }
 
     var body: some View {
@@ -51,6 +83,16 @@ struct MeetingsView: View {
                     VStack(spacing: 8) {
                         HistorySearchField(prompt: "Search meetings", query: $searchText)
                             .padding(.horizontal, 12)
+                        if !availableTags.isEmpty {
+                            Picker("Filter by tag", selection: $tagFilter) {
+                                Text("All tags").tag(nil as String?)
+                                ForEach(availableTags, id: \.key) { tag in
+                                    Text(tag.label).tag(Optional(tag.key))
+                                }
+                            }
+                            .pickerStyle(.menu)
+                            .padding(.horizontal, 12)
+                        }
                         sidebarList
                     }
                     .padding(.top, 12)
@@ -65,10 +107,13 @@ struct MeetingsView: View {
             guard !Task.isCancelled else { return }
             headers = updated
             if let requested = model.meetingsSelectionRequest, updated.contains(where: { $0.id == requested }) {
+                tagFilter = nil
+                searchText = ""
+                searchMatches = nil
                 selection = requested
                 model.meetingsSelectionRequest = nil
-            } else if !updated.contains(where: { $0.id == selection }) {
-                selection = updated.first?.id
+            } else if let tagFilter, !availableTags.contains(where: { $0.key == tagFilter }) {
+                self.tagFilter = nil
             }
             await runSearch()
         }
@@ -81,14 +126,37 @@ struct MeetingsView: View {
         .onChange(of: model.meetingsSelectionRequest) { _, requested in
             guard let requested, headers.contains(where: { $0.id == requested }) else { return }
             searchText = ""
+            tagFilter = nil
+            searchMatches = nil
             selection = requested
             model.meetingsSelectionRequest = nil
+        }
+        .onChange(of: tagFilter) { _, _ in selectVisibleMeeting() }
+        .alert("Meeting Notes File", isPresented: Binding(
+            get: { notesFileMessage != nil }, set: { if !$0 { notesFileMessage = nil } }
+        )) {
+            Button("OK", role: .cancel) { notesFileMessage = nil }
+        } message: {
+            Text(notesFileMessage ?? "")
         }
         .alert("Rename Meeting", isPresented: renameAlertShown, presenting: renaming) { header in
             TextField("Title", text: $renameDraft)
             Button("Rename") { commitRename(header) }
                 .disabled(renameDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             Button("Cancel", role: .cancel) { renaming = nil }
+        }
+        .alert("Edit Meeting Tags", isPresented: Binding(
+            get: { tagging != nil }, set: { if !$0 { tagging = nil } }
+        ), presenting: tagging) { header in
+            TextField("Comma-separated tags", text: $tagDraft)
+            Button("Save") {
+                let tags = tagDraft.components(separatedBy: ",")
+                tagging = nil
+                Task { await model.setMeetingTags(header.id, tags: tags) }
+            }
+            Button("Cancel", role: .cancel) { tagging = nil }
+        } message: { _ in
+            Text("Enter up to \(MeetingHeader.maximumTags) comma-separated tags, each up to \(MeetingHeader.maximumTagLength) characters. Clear the field to remove all tags.")
         }
     }
 
@@ -144,7 +212,7 @@ struct MeetingsView: View {
             }
             .overlay {
                 if visibleHeaders.isEmpty {
-                    ContentUnavailableView("No matches", systemImage: "magnifyingglass", description: Text("Try a different search."))
+                    ContentUnavailableView("No matches", systemImage: "magnifyingglass", description: Text("Try a different search or tag."))
                 }
             }
         }
@@ -168,8 +236,9 @@ struct MeetingsView: View {
         }
         let canCopy = header.endedAt != nil || model.draftTranscripts.contains(header.id) || model.readyTranscripts.contains(header.id)
         let snippet = searchMatches?.first { $0.meetingID == header.id }?.snippet
+        let tags = header.tags?.joined(separator: ", ")
         return CompactHistoryRow(title: header.title, date: header.createdAt,
-                                 symbol: status?.icon, subtitle: status?.label, canCopy: canCopy) {
+                                 symbol: status?.icon, subtitle: status?.label ?? tags, canCopy: canCopy) {
             Task { _ = await model.copyMeetingTranscript(header.id) }
         }
         .accessibilityHint(status?.label ?? "")
@@ -177,8 +246,13 @@ struct MeetingsView: View {
         .contextMenu {
             Button("Copy Transcript") { Task { _ = await model.copyMeetingTranscript(header.id) } }
                 .disabled(!canCopy)
+            Menu("Notes File") {
+                notesFileButtons { handleNotesFile($0, for: header) }
+            }
             Button("Rename…") { beginRename(header) }
                 .disabled(!model.canModifyMeeting(header.id))
+            Button("Edit Tags…") { beginTagging(header) }
+                .disabled(!canDelete(header.id))
             Button("Delete…", role: .destructive) { pendingDelete = header }
                 .disabled(!canDelete(header.id))
         }
@@ -190,11 +264,52 @@ struct MeetingsView: View {
                 model: model,
                 meetingID: selection,
                 onRename: { header in beginRename(header) },
-                onDelete: { header in pendingDelete = header }
+                onEditTags: { header in beginTagging(header) },
+                onDelete: { header in pendingDelete = header },
+                onNotesFile: { action, header in handleNotesFile(action, for: header) }
             )
             .id(selection)
         } else {
             ContentUnavailableView("Select a meeting", systemImage: "text.document", description: Text("Choose a row to see its transcript."))
+        }
+    }
+
+    private func handleNotesFile(_ action: MeetingNotesFileAction, for header: MeetingHeader) {
+        guard let path = model.settings.autoExportFolderPath?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !path.isEmpty else {
+            notesFileMessage = "Choose a Markdown export folder in Settings before using a meeting notes file."
+            return
+        }
+        let directory = URL(fileURLWithPath: path, isDirectory: true)
+        let meetingsDirectory = model.services.retention.paths.meetingsDirectory
+        let resolvedPath = directory.resolvingSymlinksInPath().pathComponents
+        if action == .createAndOpen,
+           resolvedPath.starts(with: meetingsDirectory.resolvingSymlinksInPath().pathComponents) {
+            notesFileMessage = "Choose an export folder outside BellaVox’s meeting storage to keep notes after deletion."
+            return
+        }
+        Task {
+            do {
+                let url = try await Task.detached(priority: .utility) { () throws -> URL? in
+                    switch action {
+                    case .createAndOpen:
+                        return try MarkdownAutoExporter.createUserNotes(for: header, in: directory)
+                    case .open, .reveal:
+                        return try MarkdownAutoExporter.userNotesURL(for: header.id, in: directory)
+                    }
+                }.value
+                guard let url else {
+                    notesFileMessage = "This meeting has no notes file in the configured folder. Use Create and Open Notes File to start one."
+                    return
+                }
+                if action == .reveal {
+                    NSWorkspace.shared.activateFileViewerSelecting([url])
+                } else if !NSWorkspace.shared.open(url) {
+                    notesFileMessage = "The notes file could not be opened. You can reveal it in Finder."
+                }
+            } catch {
+                notesFileMessage = "The notes file could not be accessed. Check the configured Markdown export folder."
+            }
         }
     }
 
@@ -210,17 +325,24 @@ struct MeetingsView: View {
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !query.isEmpty else {
             searchMatches = nil
+            selectVisibleMeeting()
             return
         }
         let matches = await model.searchMeetings(query, in: headers)
         // The query may have changed while the index was built.
-        guard query == searchText.trimmingCharacters(in: .whitespacesAndNewlines) else { return }
+        guard !Task.isCancelled, query == searchText.trimmingCharacters(in: .whitespacesAndNewlines) else { return }
         searchMatches = matches
-        if let current = selection, !matches.contains(where: { $0.meetingID == current }) {
-            selection = matches.first?.meetingID
-        } else if selection == nil {
-            selection = matches.first?.meetingID
-        }
+        selectVisibleMeeting()
+    }
+
+    private func selectVisibleMeeting() {
+        let visible = visibleHeaders
+        if !visible.contains(where: { $0.id == selection }) { selection = visible.first?.id }
+    }
+
+    private func beginTagging(_ header: MeetingHeader) {
+        tagDraft = header.tags?.joined(separator: ", ") ?? ""
+        tagging = header
     }
 
     private func beginRename(_ header: MeetingHeader) {
@@ -266,11 +388,20 @@ final class SerialTaskQueue {
     }
 }
 
+@MainActor @ViewBuilder
+private func notesFileButtons(perform: @escaping @MainActor (MeetingNotesFileAction) -> Void) -> some View {
+    ForEach(MeetingNotesFileAction.allCases, id: \.self) { action in
+        Button(action.label) { perform(action) }
+    }
+}
+
 struct MeetingEditorView: View {
     let model: AppModel
     let meetingID: MeetingID
     var onRename: (MeetingHeader) -> Void = { _ in }
+    var onEditTags: ((MeetingHeader) -> Void)?
     var onDelete: (MeetingHeader) -> Void = { _ in }
+    var onNotesFile: ((MeetingNotesFileAction, MeetingHeader) -> Void)?
 
     @ViewState private var document: MeetingDocumentModel?
     @ViewState private var loadFailed = false
@@ -278,6 +409,7 @@ struct MeetingEditorView: View {
     @ViewState private var nameDrafts: [SpeakerKey: String] = [:]
     @ViewState private var player = SegmentPlayer()
     @ViewState private var message: String?
+    @ViewState private var restorableRun: UUID?
     @ViewState private var editQueue = SerialTaskQueue()
     @FocusState private var focusedRow: String?
     /// Natural height of the banners + notes/chapters block, measured inside its scroll view.
@@ -376,6 +508,13 @@ struct MeetingEditorView: View {
                 if let header = document?.header {
                     Text(sourceSummary(header)).font(.caption).foregroundStyle(.secondary)
                         .lineLimit(2)
+                    if let tags = header.tags, !tags.isEmpty {
+                        Label(tags.joined(separator: ", "), systemImage: "tag")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                            .help(tags.joined(separator: ", "))
+                    }
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -387,7 +526,10 @@ struct MeetingEditorView: View {
     }
 
     @ViewBuilder private func toolbarActions(compact: Bool) -> some View {
-        if let state = finalizeState, state.running {
+        if finalizeState?.running == true, !model.canCancelFinalize(meetingID) {
+            ProgressView().controlSize(.small)
+            Text("Restoring transcript…").font(.caption)
+        } else if let state = finalizeState, state.running {
             ProgressView(value: state.progress?.fraction ?? 0)
                 .frame(width: 100)
             if !compact {
@@ -396,8 +538,24 @@ struct MeetingEditorView: View {
             }
             Button("Cancel") { model.cancelFinalize(meetingID) }
                 .fixedSize()
+        } else if let run = document?.derived?.runID {
+            Menu("Reprocess") {
+                Button("Reprocess Transcript") { model.finalize(meetingID) }
+                    .disabled(model.asrStatus != .ready)
+                Button("Restore Previous Transcript") {
+                    for id in Array(drafts.keys) { commitText(id) }
+                    editQueue.enqueue { await model.restorePreviousTranscript(meetingID, current: run) }
+                }
+                .disabled(restorableRun != run)
+            }
+            .fixedSize()
+            .disabled(isCurrentlyRecording)
+            .task(id: run) {
+                let available = await model.canRestorePreviousTranscript(meetingID, current: run)
+                if !Task.isCancelled { restorableRun = available ? run : nil }
+            }
         } else {
-            Button(document?.hasTranscript == true ? "Reprocess" : "Finalize") {
+            Button("Finalize") {
                 model.finalize(meetingID)
             }
             .fixedSize()
@@ -432,10 +590,21 @@ struct MeetingEditorView: View {
         .fixedSize()
         .disabled(document?.hasAnyTranscript != true)
         Menu {
+            if let header = document?.header, let onNotesFile {
+                Menu("Notes File") {
+                    notesFileButtons { onNotesFile($0, header) }
+                }
+            }
             Button("Rename Meeting…") {
                 if let header = document?.header { onRename(header) }
             }
             .disabled(isCurrentlyRecording || document == nil)
+            if let onEditTags {
+                Button("Edit Tags…") {
+                    if let header = document?.header { onEditTags(header) }
+                }
+                .disabled(!model.canModifyMeeting(meetingID) || finalizeState?.running == true || document == nil)
+            }
             Divider()
             Button("Delete Meeting…", role: .destructive) {
                 if let header = document?.header { onDelete(header) }

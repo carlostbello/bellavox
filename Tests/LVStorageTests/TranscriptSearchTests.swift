@@ -235,3 +235,22 @@ struct SearchDateParserTests {
         #expect(parse("d") == nil)
     }
 }
+
+@Suite struct PhraseSearchTests {
+    @Test func quotesRequireAdjacentStemmedTokensIncludingStopwords() {
+        let passages = ["launching the rocket, today", "launch rocket", "the rocket will launch", "launch the rockit today"]
+        let index = TranscriptSearchIndex(documents: passages.map { SearchFixtures.doc($0) })
+        #expect(index.search(SearchQuery(#""launch the rocket" missing"#)).map(\.document.text) == [passages[0]])
+        #expect(index.search(SearchQuery(#""the rocket" "today""#)).count == 1)
+        #expect(index.search(SearchQuery(#""the""#)).count == 3)
+        #expect(index.search(SearchQuery(#""launch the rocket" "missing""#)).isEmpty)
+    }
+
+    @Test func fuzzySwitchKeepsStemming() {
+        let index = TranscriptSearchIndex(documents: [SearchFixtures.doc("rockets"), SearchFixtures.doc("rockit")])
+        var query = SearchQuery("rocket")
+        #expect(index.search(query).count == 2)
+        query.fuzzy = false
+        #expect(index.search(query).map(\.document.text) == ["rockets"])
+    }
+}

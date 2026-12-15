@@ -42,6 +42,41 @@ private func event(_ id: String, _ title: String = "Sync", from: Double, to: Dou
 }
 
 @Suite struct CalendarMeetingMonitorTests {
+    @Test func reminderWindowUsesSelectedLeadAndRequiresAnOpenMeetingLink() throws {
+        let url = "https://acme.zoom.us/j/1"
+        let meeting = try #require(CalendarMeetingMonitor.context(from: event("a", from: 15, to: 30, url: url)))
+        #expect(CalendarMeetingMonitor.isReminderCandidate(meeting, now: now, lead: .fifteen))
+        #expect(!CalendarMeetingMonitor.isReminderCandidate(meeting, now: now, lead: .ten))
+        #expect(CalendarMeetingMonitor.isReminderCandidate(meeting, now: at(16), lead: .two))
+        #expect(!CalendarMeetingMonitor.isReminderCandidate(meeting, now: at(16.1), lead: .two))
+
+        let ended = try #require(CalendarMeetingMonitor.context(from: event("b", from: -1, to: 0, url: url)))
+        #expect(!CalendarMeetingMonitor.isReminderCandidate(ended, now: now, lead: .two))
+        let noLink = try #require(CalendarMeetingMonitor.context(from: event("c", from: 0, to: 30)))
+        #expect(!CalendarMeetingMonitor.isReminderCandidate(noLink, now: now, lead: .two))
+    }
+
+    @Test func exclusionsApplyToUpcomingAndMatching() async {
+        var excluded = event("excluded", from: 0, to: 30)
+        excluded.calendarID = "personal"
+        var free = event("free", from: -1, to: 30)
+        free.isFree = true
+        var pending = event("pending", from: -2, to: 30)
+        pending.currentUserUnanswered = true
+        let busy = event("busy", from: -3, to: 30)
+        let provider = FakeCalendar(records: [excluded, free, pending, busy])
+        let monitor = CalendarMeetingMonitor(provider: provider)
+        #expect(await monitor.context(for: nil, now: now)?.eventIdentifier == "excluded")
+
+        monitor.updateFilters(.init(excludedCalendarIDs: ["personal"], hideFreeEvents: true, hideUnansweredInvites: true))
+        #expect(await monitor.upcomingMeetings(now: now).map(\.eventIdentifier) == ["busy"])
+        #expect(await monitor.context(for: nil, now: now)?.eventIdentifier == "busy")
+
+        monitor.updateFilters(.init(excludedCalendarIDs: ["personal"]))
+        #expect(await monitor.upcomingMeetings(now: now).map(\.eventIdentifier) == ["busy", "pending", "free"])
+        #expect(provider.requests == 0)
+    }
+
     @Test func filtersIneligibleEventsAndSortsByStart() async {
         let calendar = FakeCalendar(records: [
             event("b", "Design review", from: 5, to: 35),
@@ -183,5 +218,46 @@ private func event(_ id: String, _ title: String = "Sync", from: Double, to: Dou
         #expect(EventKitCalendarProvider.email(from: URL(string: "mailto:ada%40example.com")!) == "ada@example.com")
         #expect(EventKitCalendarProvider.email(from: URL(string: "mailto:bob@example.com")!) == "bob@example.com")
         #expect(EventKitCalendarProvider.email(from: URL(string: "https://example.com")!) == nil)
+    }
+}
+
+@Suite struct ReminderScheduleTests {
+    @Test func snoozeIsLimitedToFiveMinutesAndNeverGoesPastStart() throws {
+        let meeting = try #require(CalendarMeetingMonitor.context(from: event("a", from: 8, to: 30, url: "https://acme.zoom.us/j/1")))
+        var schedule = ReminderSchedule()
+        schedule.markShown(meeting)
+        #expect(!schedule.ready(meeting, now: at(1)))
+        schedule.snooze(meeting, now: now)
+        #expect(!schedule.ready(meeting, now: at(4.99)))
+        #expect(schedule.ready(meeting, now: at(5)))
+        schedule.markShown(meeting)
+        schedule.snooze(meeting, now: at(5))
+        #expect(!schedule.ready(meeting, now: at(7.99)))
+        #expect(schedule.ready(meeting, now: at(8)))
+        #expect(!CalendarMeetingMonitor.isReminderCandidate(meeting, now: at(7.99), lead: .atStart))
+        #expect(CalendarMeetingMonitor.isReminderCandidate(meeting, now: at(8), lead: .atStart))
+        schedule.markShown(meeting)
+        schedule.snooze(meeting, now: at(8))
+        #expect(!schedule.ready(meeting, now: at(8)))
+        var recurring = meeting
+        recurring.start = at(100)
+        #expect(schedule.ready(recurring, now: at(99)))
+    }
+
+    @Test func callOfferPreferencesRespectProviderAndBrowserIndependently() throws {
+        var settings = try JSONDecoder().decode(AppSettings.self, from: Data("{}".utf8))
+        let teams = CallDetection(appID: "com.microsoft.teams2", provider: .microsoftTeams, kind: .knownApp, startedAt: 1, detectedAt: 3)
+        let browser = CallDetection(appID: "com.google.chrome", provider: nil, kind: .genericBrowser, startedAt: 1, detectedAt: 21)
+        #expect(settings.allowsCallOffer(teams) && settings.allowsCallOffer(browser))
+        settings.excludedCallProviders = [CallProvider.microsoftTeams.rawValue]
+        #expect(!settings.allowsCallOffer(teams) && settings.allowsCallOffer(browser))
+        settings.offerBrowserCalls = false
+        settings.calendarReminderLead = .atStart
+        let decoded = try JSONDecoder().decode(AppSettings.self, from: JSONEncoder().encode(settings))
+        #expect(decoded == settings)
+        #expect(!decoded.allowsCallOffer(browser))
+        settings.offerToRecordCalls = false
+        settings.offerBrowserCalls = true
+        #expect(!settings.allowsCallOffer(browser))
     }
 }

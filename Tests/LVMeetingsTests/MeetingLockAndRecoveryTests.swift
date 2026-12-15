@@ -23,6 +23,7 @@ import Testing
         // Released only after the final header (with endedAt) is stored.
         #expect(await store.headers[id]?.endedAt != nil)
         #expect(summary.header.endedAt != nil)
+        #expect(summary.header.pendingFinalization == true)
         #expect(try await store.loadDocument(id).transcriptState == .none)
     }
 
@@ -101,8 +102,8 @@ import Testing
         #expect(prepared.endedAt == createdAt.addingTimeInterval(12))
         #expect(prepared.recoveryAttempts == 1)
         #expect(await store.headers[interrupted.id] == prepared)
-        // Now ended: no longer offered for automatic recovery.
-        #expect(await recovery.recoverableMeetings(in: store).isEmpty)
+        // A crash after saving the header still leaves one attempt on the next launch.
+        #expect(await recovery.recoverableMeetings(in: store).map(\.id) == [interrupted.id])
     }
 
     @Test func endedAtIsClampedToNow() async throws {
@@ -135,25 +136,33 @@ import Testing
         #expect(await MeetingRecovery().recoverableMeetings(in: store).map(\.id) == [once.id])
 
         // A finalize that keeps failing: each launch counts an attempt before finalizing.
-        var current = once
-        current.endedAt = nil
-        let prepared = try await MeetingRecovery().prepareForFinalize(current, in: store)
+        let prepared = try await MeetingRecovery().prepareForFinalize(once, in: store)
         #expect(prepared.recoveryAttempts == 2)
-        var crashedAgain = prepared
-        crashedAgain.endedAt = nil
-        try await store.updateHeader(crashedAgain)
         #expect(await MeetingRecovery().recoverableMeetings(in: store).isEmpty)
     }
 
-    @Test func meetingsWithoutAudioOrAlreadyEndedAreSkipped() async throws {
+    @Test func stoppedUnpublishedMeetingIsRecoveredWithoutChangingItsEndTime() async throws {
         let store = MemoryMeetingStore()
         let empty = header()
         let missing = header()
-        let ended = header(endedAt: createdAt.addingTimeInterval(60))
+        var ended = header(endedAt: createdAt.addingTimeInterval(60))
+        let legacy = header(endedAt: createdAt.addingTimeInterval(60))
+        var cancelled = header(endedAt: createdAt.addingTimeInterval(60))
+        cancelled.pendingFinalization = false
+        ended.pendingFinalization = true
+        await store.seed(header: legacy, tracks: [.microphone: Signals.silence(seconds: 1)])
+        await store.seed(header: cancelled, tracks: [.microphone: Signals.silence(seconds: 1)])
         await store.seed(header: empty, tracks: [.microphone: [], .systemAudio: []])
         await store.seed(header: missing, tracks: [:])
         await store.seed(header: ended, tracks: [.microphone: Signals.silence(seconds: 5)])
-        #expect(await MeetingRecovery().recoverableMeetings(in: store).isEmpty)
+        let recovery = MeetingRecovery()
+        #expect(await recovery.recoverableMeetings(in: store).map(\.id) == [ended.id])
+        let prepared = try await recovery.prepareForFinalize(ended, in: store)
+        #expect(prepared.endedAt == ended.endedAt)
+        #expect(prepared.recoveryAttempts == 1)
+        let second = try await recovery.prepareForFinalize(ended, in: store)
+        #expect(second.recoveryAttempts == 2)
+        #expect(await recovery.recoverableMeetings(in: store).isEmpty)
     }
 
     @Test func recoveredMeetingFinalizes() async throws {
@@ -171,5 +180,9 @@ import Testing
         #expect(document.transcriptState == .final)
         #expect(document.derived?.segments.map(\.text) == ["Hello there.", "How are you?"])
         #expect(document.header.recoveryAttempts == 1)
+        #expect(await recovery.recoverableMeetings(in: store).isEmpty)
+        await #expect(throws: StorageError.self) {
+            try await recovery.prepareForFinalize(interrupted, in: store)
+        }
     }
 }

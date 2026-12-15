@@ -35,6 +35,7 @@ actor ScriptedRollingScheduler: InferenceScheduling {
     }
 
     func setPersistentFailure(_ error: (any Error)?) { persistentFailure = error }
+    func setScript(_ words: [TimedWord]) { script = words }
     func enqueueFailure(_ error: any Error) { failures.append(error) }
     func setBlocking(_ block: Bool) { blockCalls = block }
     func releaseBlocked() {
@@ -317,6 +318,33 @@ enum RollingFixtures {
         #expect(second.segments.map(\.id) == ["microphone-0", "systemAudio-0", "microphone-3000", "systemAudio-3000"])
         #expect(second.segments.filter { $0.source == .microphone } == first.segments)
         #expect(second.rewriteHistory == [RollingRewrite(revision: second.revision, fromSeconds: 0)])
+    }
+
+    @Test(arguments: [true, false])
+    func experimentalLateReferenceReplacesPublishedCopyAndRecordsRewrite(systemTranscribed: Bool) async throws {
+        var suppression = EchoSuppression()
+        suppression.parameters.reconcileTranscriptEcho = true
+        let config = RollingTranscriber.Configuration(publishThrottleSeconds: 0, echoSuppression: suppression)
+        let script = RollingFixtures.sentence("Please open the window.", 0, 1.2)
+            + RollingFixtures.sentence("How are you?", 3, 4)
+        let (store, scheduler, rolling, header) = await setUp(sources: [.microphone, .systemAudio], script: script, configuration: config)
+        let local = BleedMeeting.speech(3...4, amplitude: 0.3, syllableHz: 5, seed: 12)
+        let microphone = zip(BleedMeeting.system, local).map { $0 * 0.1 + $1 }
+        await store.append(microphone + Signals.silence(seconds: 8), to: header.id, source: .microphone)
+        await rolling.processOnce()
+        let first = try #require(await store.rolling[header.id])
+        #expect(first.segments.map(\.id) == ["microphone-0", "microphone-3000"])
+
+        if !systemTranscribed { await scheduler.setScript([]) }
+        await store.append(BleedMeeting.system + Signals.silence(seconds: 8), to: header.id, source: .systemAudio)
+        await rolling.processOnce()
+        let second = try #require(await store.rolling[header.id])
+        let expected = systemTranscribed ? ["systemAudio-0", "microphone-3000", "systemAudio-3000"] : ["microphone-3000"]
+        #expect(second.segments.map(\.id) == expected)
+        #expect(second.coveredSeconds >= first.coveredSeconds)
+        #expect(second.rewriteHistory == [RollingRewrite(revision: second.revision, fromSeconds: 0)])
+        await rolling.processOnce()
+        #expect(await store.rolling[header.id] == second)
     }
 
     @Test func microphoneWaitsForAnAdvancingSystemTrack() async throws {

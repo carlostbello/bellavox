@@ -32,12 +32,62 @@ import Testing
         }
     }
 
+    @Test func thirtyMinuteCaptureClipsAndExcisesMute() throws {
+        let cap = 30 * 60
+        let rate = CanonicalAudio.sampleRateInt
+        let job = JobID()
+        var timeline = DictationTimeline(preRollSeconds: 0, maxDictationSeconds: Double(cap))
+        let audible = Array(repeating: Self.speech, count: rate)
+        let muted = Array(repeating: Self.secret, count: rate)
+        timeline.begin(job, pressedAt: origin)
+        for second in 0...cap {
+            let time = at(Double(second))
+            if second == 700 { timeline.setMuted(true, at: time, job: job) }
+            if second == 701 { timeline.setMuted(false, at: time, job: job) }
+            timeline.append(second == 700 || second == cap ? muted : audible,
+                            start: time, startsSegment: false)
+        }
+
+        #expect(timeline.reachedMaximum)
+        #expect(timeline.bufferedSampleCount == cap * rate)
+        let span = try timeline.finish(job, end: at(Double(cap + 1)))
+        #expect(span.samples.count == (cap - 1) * rate)
+        #expect(span.muteRanges == [MuteRange(start: at(700), end: at(701))])
+        #expect(!span.samples.contains(Self.secret))
+        #expect(timeline.bufferedSampleCount == 0)
+    }
+
     @Test func idlePreRollIsBounded() {
         var tl = DictationTimeline(config: CaptureConfig(preRollSeconds: 0.4))
         feed(&tl, from: 0, to: 5)
         let buffered = Double(tl.bufferedSampleCount) / 16_000
         #expect(buffered <= 0.41)
         #expect(buffered >= 0.39)
+    }
+
+    @Test func liveSnapshotIsBoundedAndNeverCrossesMuteOrGap() throws {
+        var timeline = DictationTimeline(config: CaptureConfig())
+        let job = JobID()
+        feed(&timeline, from: 0, to: 1)
+        timeline.begin(job, pressedAt: at(1))
+        feed(&timeline, from: 1, to: 1.5)
+        #expect(timeline.recentAudio(job, maximumSamples: 16_000)?.start == at(1))
+        #expect(timeline.recentAudio(job, maximumSamples: 1_600)?.start == at(1.4))
+        #expect(timeline.recentAudio(JobID(), maximumSamples: 16_000) == nil)
+        timeline.setMuted(true, at: at(1.5), job: job)
+        feed(&timeline, from: 1.5, to: 2, secretWindows: [(1.5, 2)])
+        #expect(timeline.recentAudio(job, maximumSamples: 16_000) == nil)
+        timeline.setMuted(false, at: at(2), job: job)
+        feed(&timeline, from: 2, to: 2.2)
+        #expect(timeline.recentAudio(job, maximumSamples: 16_000)?.start == at(2))
+        feed(&timeline, from: 2.3, to: 2.4)
+        let recent = try #require(timeline.recentAudio(job, maximumSamples: 16_000))
+        #expect(recent.start == at(2.3))
+        #expect(recent.samples.count == 1_600)
+        let final = try timeline.finish(job, end: at(2.4))
+        #expect(final.start == at(0.6))
+        #expect(!final.samples.contains(Self.secret))
+        #expect(timeline.recentAudio(job, maximumSamples: 16_000) == nil)
     }
 
     @Test func finishSlicesPreRollThroughTail() throws {
@@ -134,6 +184,31 @@ import Testing
         let cancelledOther = tl.cancel(JobID())
         #expect(!cancelledOther)
         #expect(throws: CaptureError.jobMismatch) { try tl.finish(JobID(), end: at(1)) }
+    }
+
+    @Test func extendedCaptureIsBoundedAndClearsOnCancel() throws {
+        var timeline = DictationTimeline(config: CaptureConfig())
+        #expect(timeline.maxDictationSeconds == 300)
+        timeline.maxDictationSeconds = 600
+        let second = Array(repeating: Float(0.25), count: 16_000)
+        for cancel in [false, true] {
+            let job = JobID()
+            timeline.begin(job, pressedAt: origin)
+            for offset in 0...600 {
+                timeline.append(second, start: at(Double(offset)), startsSegment: false)
+            }
+            #expect(timeline.reachedMaximum)
+            #expect(timeline.bufferedSampleCount == 9_600_000)
+            if cancel {
+                let cancelled = timeline.cancel(job)
+                #expect(cancelled)
+            } else {
+                let span = try timeline.finish(job, end: at(601))
+                #expect(span.samples.count == 9_600_000)
+                #expect(span.samples.last == 0.25)
+            }
+            #expect(timeline.bufferedSampleCount == 0)
+        }
     }
 
     @Test func maxDurationClipsAudio() throws {

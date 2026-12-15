@@ -12,7 +12,8 @@ enum MCPCommand {
     usage: lvtool mcp [--root <dir>]
 
     Serves BellaVox meetings to an MCP client over stdin/stdout (read-only).
-    Tools: list_meetings, search_transcripts, get_transcript, get_meeting_notes, get_chapters.
+    Tools: list_meeting_tags, list_meetings, search_transcripts, get_transcript,
+           get_meeting_notes, get_chapters.
     Resources: localvoice-meeting://<meeting_id> (Markdown).
 
     Meetings that are recording right now are listed with in_progress: true and serve a

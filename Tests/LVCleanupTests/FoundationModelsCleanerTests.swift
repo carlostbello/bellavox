@@ -136,4 +136,29 @@ final class CallCounter: Sendable {
         let outcome = await cleaner(FakeLanguageModel(behavior: .reply("We met with Open AI about the new research agreement."))).clean(spoken, context: context, deadline: deadline())
         #expect(outcome == .unchanged(.validationFailed))
     }
+
+    @Test(arguments: [
+        ("Please close the window after the meeting.", "Please open the window after the meeting."),
+        ("When I mean this, say what I mean here.", "When this, say what here."),
+        ("Send the draft to Alice and the slides to John.", "Send the draft to John and the slides to Alice."),
+        ("Let's eat, everyone.", "Let's eat everyone."),
+        ("Um den Termin geht es morgen.", "Den Termin geht es morgen."),
+        ("Are we shipping on Friday?", "Are we shipping on Friday.")
+    ])
+    func rejectsMeaningChangingStructuralEdits(source: String, candidate: String) async {
+        let outcome = await cleaner(FakeLanguageModel(behavior: .reply(candidate)))
+            .clean(source, context: RuleContext(), deadline: deadline())
+        #expect(outcome == .unchanged(.validationFailed))
+    }
+
+    @Test(arguments: [
+        "Call 1.23 at the prompt.", "First line\nSecond line", "Contact sam@example.net.",
+        "Bitte öffnen Sie das Fenster."
+    ])
+    func structuredInputStaysOutOfModel(source: String) async {
+        let model = FakeLanguageModel(behavior: .reply(good))
+        let outcome = await cleaner(model).clean(source, context: RuleContext(), deadline: deadline())
+        #expect(outcome == .unchanged(.validationFailed))
+        #expect(model.calls.count == 0)
+    }
 }

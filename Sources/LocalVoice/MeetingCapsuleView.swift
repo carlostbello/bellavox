@@ -535,7 +535,16 @@ struct MeetingCapsuleView: View {
                     Label("Record", systemImage: "record.circle")
                 }
                 .disabled(model.meetingLifecycleBusy)
-                Button("Dismiss") { model.dismissCalendarReminder() }
+                if context.joinURL != nil {
+                    Button("Join") { model.joinCalendarMeeting(context) }
+                }
+                TimelineView(.periodic(from: .now, by: 15)) { timeline in
+                    if context.start > timeline.date {
+                        Button { model.snoozeCalendarReminder() } label: { Image(systemName: "clock.arrow.circlepath") }
+                            .help("Remind me again in five minutes or at the start, whichever comes first")
+                            .accessibilityLabel("Snooze reminder")
+                    }
+                }
             }
         }
     }

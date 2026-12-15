@@ -129,6 +129,11 @@ final class AppModel {
     var copyShortcutValidationMessage: String?
     var recordingCopyShortcut = false
     var copyShortcutActive: Bool { copyShortcutStatus.isActive }
+    private(set) var additionalShortcuts: [AdditionalShortcut: CopyShortcutConfiguration] = [:]
+    private(set) var additionalShortcutStatuses: [AdditionalShortcut: AdditionalShortcutStatus] = [:]
+    private(set) var recordingAdditionalShortcut: AdditionalShortcut?
+    @ObservationIgnored private let additionalHotkeys = AdditionalShortcutController()
+    private static let additionalShortcutDefaultsKey = "additionalGlobalShortcuts"
     #if DEBUG
     /// Debug/QA: how many times this session asked macOS to show the Accessibility prompt.
     @ObservationIgnored private(set) var accessibilityPromptCount = 0
@@ -148,9 +153,19 @@ final class AppModel {
     var cleanupAvailability: CleanupAvailability = .disabledByUser
     /// On-device model availability independent of the cleanup toggle (shown during setup).
     var appleIntelligenceAvailability: CleanupAvailability = .unavailable(reason: "checking")
-    var settings = AppSettings()
+    var settings = AppSettings() {
+        didSet {
+            if oldValue.learnFromCorrections && !settings.learnFromCorrections {
+                correctionEvidence = LearnedVocabulary.Evidence()
+            }
+        }
+    }
     /// A temporary screen-sharing override. Quitting restores the saved overlay preference.
-    private(set) var demoMode = false
+    private(set) var demoMode = false {
+        didSet {
+            if demoMode { correctionEvidence = LearnedVocabulary.Evidence() }
+        }
+    }
     var hideOverlaysFromCapture: Bool { settings.hideOverlaysFromScreenSharing && !demoMode }
     var dictionary: [DictionaryEntry] = []
     var history: [DictationEntry] = []
@@ -218,10 +233,13 @@ final class AppModel {
     @ObservationIgnored private var recoveryStarted = false
     /// Calendar reminder poll (only while enabled *and* Calendar access is already granted).
     @ObservationIgnored private var reminderPoll: Task<Void, Never>?
+    @ObservationIgnored private var calendarFilters = CalendarMeetingMonitor.Filters()
+    @ObservationIgnored private var calendarFilterRevision = 0
+    @ObservationIgnored private var reminderLead = AppSettings.CalendarReminderLead.two
     /// The calendar event the visible reminder capsule refers to.
     @ObservationIgnored private var activeReminder: MeetingCalendarContext?
     /// Event occurrences already reminded about or dismissed (one reminder per occurrence).
-    @ObservationIgnored private var dismissedReminderIDs: Set<String> = []
+    @ObservationIgnored private var reminderSchedule = ReminderSchedule()
     /// Index over dictation history (BM25, stemmed, typo-tolerant); rebuilt when history reloads.
     @ObservationIgnored private(set) var historyIndex = TranscriptSearchIndex(documents: [])
     /// The detected call the visible offer refers to, with its matched calendar event.
@@ -251,6 +269,7 @@ final class AppModel {
     @ObservationIgnored private var systemAudioSilenceSeen = false
     /// Cached BM25 index over every meeting (titles, notes, chapters, visible edited rows).
     @ObservationIgnored private var meetingSearchIndex: TranscriptSearchIndex?
+    @ObservationIgnored private let meetingHeaderUpdates = SerialTaskQueue()
     @ObservationIgnored private var activationObserver: (any NSObjectProtocol)?
 
     @ObservationIgnored private var intentTask: Task<Void, Never>?
@@ -285,19 +304,44 @@ final class AppModel {
                 await self?.toggleDictation()
             }
         }
+        if let data = UserDefaults.standard.data(forKey: Self.additionalShortcutDefaultsKey),
+           let bindings = try? JSONDecoder().decode([String: CopyShortcutConfiguration].self, from: data) {
+            for action in AdditionalShortcut.allCases {
+                additionalShortcuts[action] = bindings[action.rawValue]
+            }
+        }
+        additionalHotkeys.setTriggerHandler { [weak self] action, registrationID in
+            guard let self else { return }
+            switch action {
+            case .dictationToggle:
+                Task { @MainActor [weak self] in
+                    guard let self, self.additionalHotkeys.isCurrent(action, registrationID: registrationID) else { return }
+                    await self.toggleDictation()
+                }
+            case .meetingToggle:
+                self.handleMeetingShortcut(registrationID: registrationID)
+            }
+        }
     }
 
     // MARK: - Launch
 
+    private var correctionEvidence = LearnedVocabulary.Evidence()
+    var correctionSuggestions: [String] { correctionEvidence.suggestions }
+
+    func resolveCorrection(_ spelling: String, save: Bool) {
+        guard settingsLoaded, settings.learnFromCorrections, !demoMode,
+              correctionEvidence.suggestions.contains(spelling) else { return }
+        correctionEvidence.dismiss(spelling)
+        if save, LearnedVocabulary.insert([spelling], into: &dictionary) > 0 {
+            persistDictionary()
+        }
+    }
+
     func start() {
         services.correctionWatch.onEdit = { [weak self] baseline, inserted, edited in
-            guard let self, self.settingsLoaded, self.settings.learnFromCorrections else { return }
-            let terms = LearnedVocabulary.terms(baseline: baseline, inserted: inserted, edited: edited, known: self.dictionary)
-            var entries = self.dictionary
-            if LearnedVocabulary.insert(terms, into: &entries) > 0 {
-                self.dictionary = entries
-                self.persistDictionary()
-            }
+            guard let self, self.settingsLoaded, self.settings.learnFromCorrections, !self.demoMode else { return }
+            self.correctionEvidence.observe(baseline: baseline, inserted: inserted, edited: edited, known: self.dictionary)
         }
         let recorder = services.recorder
         hud = HUDController(level: { recorder.currentLevel() }, model: self)
@@ -306,8 +350,11 @@ final class AppModel {
         refreshModelStatus()
 
         Task {
-            for await state in await services.coordinator.stateUpdates() {
+            for await presentation in await services.coordinator.presentationUpdates() {
+                let state = presentation.state
                 let previous = self.dictationState
+                self.hud?.setPreview(state.isRecording && self.settings.desktopLabs[.liveDictation] ? presentation.preview : nil)
+                if state.isRecording, state == previous { continue }
                 self.dictationState = state
                 self.hud?.update(state)
                 if previous.isRecording != state.isRecording {
@@ -685,7 +732,10 @@ final class AppModel {
 
     /// Reconciles the copy-mode Carbon shortcut and Enhanced Mode event tap synchronously on the
     /// main actor so the two never run concurrently and revoked Accessibility falls back to copy.
-    func reconcileInputShortcuts(forceRetryCopyShortcut: Bool = false) {
+    func reconcileInputShortcuts(
+        forceRetryCopyShortcut: Bool = false,
+        retryAdditionalShortcut: AdditionalShortcut? = nil
+    ) {
         guard settingsLoaded, let inputController else { return }
         if settings.accessibilityEnhancedMode {
             accessibilityPermission = readAccessibilityTrust()
@@ -695,12 +745,22 @@ final class AppModel {
             effectiveSettings.accessibilityEnhancedMode = false
             effectiveSettings.copyShortcut.isEnabled = false
         }
-        inputController.reconcile(
-            settings: effectiveSettings,
-            isAccessibilityGranted: accessibilityPermission == .granted,
-            isRecordingShortcut: recordingCopyShortcut,
-            forceRetryCopyShortcut: forceRetryCopyShortcut
-        )
+        let recordingShortcut = recordingCopyShortcut || recordingAdditionalShortcut != nil
+        additionalHotkeys.reconcile(
+            bindings: additionalShortcuts,
+            copyShortcut: settings.copyShortcut,
+            enhancedConfiguration: settings.accessibilityEnhancedMode ? settings.hotkey : nil,
+            paused: shortcutsPaused || recordingShortcut,
+            retry: retryAdditionalShortcut
+        ) {
+            inputController.reconcile(
+                settings: effectiveSettings,
+                isAccessibilityGranted: accessibilityPermission == .granted,
+                isRecordingShortcut: recordingShortcut,
+                forceRetryCopyShortcut: forceRetryCopyShortcut
+            )
+        }
+        additionalShortcutStatuses = additionalHotkeys.statuses
         hotkeyActive = inputController.enhancedActive
         copyShortcutStatus = inputController.copyStatus
         if settings.accessibilityEnhancedMode && !hotkeyActive {
@@ -737,7 +797,7 @@ final class AppModel {
     }
 
     func beginRecordingCopyShortcut() {
-        guard !recordingCopyShortcut else { return }
+        guard !recordingCopyShortcut, recordingAdditionalShortcut == nil else { return }
         recordingCopyShortcut = true
         copyShortcutValidationMessage = nil
         reconcileInputShortcuts()
@@ -746,15 +806,16 @@ final class AppModel {
 
     func cancelRecordingCopyShortcut() {
         removeCopyShortcutCaptureMonitor()
-        guard recordingCopyShortcut else { return }
+        guard recordingCopyShortcut || recordingAdditionalShortcut != nil else { return }
         recordingCopyShortcut = false
+        recordingAdditionalShortcut = nil
         copyShortcutValidationMessage = nil
         reconcileInputShortcuts()
     }
 
     @discardableResult
     func handleCapturedCopyShortcutKey(keyCode: UInt16, modifiers: CopyShortcutModifiers, isRepeat: Bool = false) -> Bool {
-        guard recordingCopyShortcut else { return false }
+        guard recordingCopyShortcut || recordingAdditionalShortcut != nil else { return false }
         if isRepeat { return true }
         // Bare Escape cancels rebinding and restores the previous shortcut.
         if keyCode == 0x35 && modifiers.isEmpty {
@@ -769,6 +830,29 @@ final class AppModel {
             copyShortcutValidationMessage = issue.userMessage
             return true
         }
+        if let action = recordingAdditionalShortcut {
+            if AdditionalShortcutController.conflicts(candidate, with: settings.copyShortcut) {
+                copyShortcutValidationMessage = AdditionalShortcutStatus.conflictsWithCopyShortcut.detail
+                return true
+            }
+            if AdditionalShortcutController.conflictsWithEnhanced(candidate, configuration: settings.accessibilityEnhancedMode ? settings.hotkey : nil) {
+                copyShortcutValidationMessage = AdditionalShortcutStatus.conflictsWithEnhancedShortcut.detail
+                return true
+            }
+            if let other = additionalShortcutConflict(candidate, excluding: action) {
+                copyShortcutValidationMessage = AdditionalShortcutStatus.conflictsWith(other).detail
+                return true
+            }
+            recordingAdditionalShortcut = nil
+            copyShortcutValidationMessage = nil
+            removeCopyShortcutCaptureMonitor()
+            setAdditionalShortcut(candidate, for: action)
+            return true
+        }
+        if let other = additionalShortcutConflict(candidate, excluding: nil) {
+            copyShortcutValidationMessage = AdditionalShortcutStatus.conflictsWith(other).detail
+            return true
+        }
         recordingCopyShortcut = false
         copyShortcutValidationMessage = nil
         removeCopyShortcutCaptureMonitor()
@@ -779,6 +863,50 @@ final class AppModel {
             persistSettings()
         }
         return true
+    }
+
+    func beginRecordingAdditionalShortcut(_ action: AdditionalShortcut) {
+        guard !recordingCopyShortcut, recordingAdditionalShortcut == nil else { return }
+        recordingAdditionalShortcut = action
+        copyShortcutValidationMessage = nil
+        reconcileInputShortcuts()
+        installCopyShortcutCaptureMonitor()
+    }
+
+    func setAdditionalShortcut(_ binding: CopyShortcutConfiguration?, for action: AdditionalShortcut) {
+        additionalShortcuts[action] = binding
+        let saved = Dictionary(uniqueKeysWithValues: additionalShortcuts.map { ($0.key.rawValue, $0.value) })
+        if let data = try? JSONEncoder().encode(saved) {
+            UserDefaults.standard.set(data, forKey: Self.additionalShortcutDefaultsKey)
+        }
+        reconcileInputShortcuts(retryAdditionalShortcut: action)
+    }
+
+    private func additionalShortcutConflict(_ candidate: CopyShortcutConfiguration, excluding action: AdditionalShortcut?) -> AdditionalShortcut? {
+        AdditionalShortcut.allCases.first { other in
+            other != action && AdditionalShortcutController.conflicts(candidate, with: additionalShortcuts[other])
+        }
+    }
+
+    private var meetingShortcutCommand: MeetingShortcutCommand? {
+        MeetingShortcutCommand.resolve(
+            recording: activeMeetingID,
+            transitioning: startingMeeting || stopGate.inFlight != nil || isMeetingStopping
+        )
+    }
+
+    private func handleMeetingShortcut(registrationID: UInt32) {
+        guard let command = meetingShortcutCommand else { return }
+        Task { @MainActor [weak self] in
+            guard let self, self.additionalHotkeys.isCurrent(.meetingToggle, registrationID: registrationID),
+                  self.meetingShortcutCommand == command else { return }
+            switch command {
+            case .start:
+                await self.startMeeting()
+            case .stop(let id):
+                await self.stopMeeting(finalizeAfter: true, expecting: id)
+            }
+        }
     }
 
     private func installCopyShortcutCaptureMonitor() {
@@ -796,7 +924,7 @@ final class AppModel {
             if flags.contains(.shift) { mods.insert(.shift) }
             if flags.contains(.command) { mods.insert(.command) }
             let consumed = MainActor.assumeIsolated { () -> Bool in
-                guard let self, self.recordingCopyShortcut, windowNumber == targetWindowNumber else {
+                guard let self, windowNumber == targetWindowNumber else {
                     return false
                 }
                 return self.handleCapturedCopyShortcutKey(keyCode: keyCode, modifiers: mods, isRepeat: isRepeat)
@@ -836,6 +964,7 @@ final class AppModel {
     func shutdown() {
         removeCopyShortcutCaptureMonitor()
         recordingCopyShortcut = false
+        recordingAdditionalShortcut = nil
         permissionPoll?.cancel()
         permissionPoll = nil
         if let activationObserver {
@@ -843,6 +972,8 @@ final class AppModel {
             self.activationObserver = nil
         }
         inputController?.shutdown()
+        additionalHotkeys.shutdown()
+        additionalShortcutStatuses = [:]
         hotkeyActive = false
         copyShortcutStatus = .disabled
     }
@@ -1399,6 +1530,7 @@ final class AppModel {
         guard !meetingLifecycleBusy else { return false }
         startingMeeting = true
         defer { startingMeeting = false }
+        let filterRevision = calendarFilterRevision
         if microphonePermission != .granted {
             microphonePermission = await services.permissions.requestMicrophone()
             guard microphonePermission == .granted else {
@@ -1407,7 +1539,8 @@ final class AppModel {
                 return false
             }
         }
-        var calendar = calendar
+        let sources = await services.configureMeetingAudio(settings.meetingSystemAudio)
+        var calendar = filterRevision == calendarFilterRevision ? calendar : nil
         if calendar == nil, services.calendarMonitor.access() == .granted {
             calendar = await services.calendarMonitor.context(for: nil, now: Date())
         }
@@ -1419,7 +1552,7 @@ final class AppModel {
         }
         do {
             systemAudioSilenceSeen = false
-            let id = try await services.meetingSession.start(title: resolvedTitle, calendar: calendar)
+            let id = try await services.meetingSession.start(title: resolvedTitle, sources: sources, calendar: calendar)
             lastMeetingMessage = nil
             meetingsRevision += 1
             if settings.liveRollingTranscription {
@@ -1717,6 +1850,10 @@ final class AppModel {
     /// Polls only while offers are wanted or a call-started recording needs its end detected.
     /// Stopping resets the detector (accumulation, active calls and snoozes).
     private func updateCallMonitoring() {
+        if let offer = pendingCallOffer, !settings.allowsCallOffer(offer.detection) {
+            pendingCallOffer = nil
+            capsule?.withdrawOffer()
+        }
         let wanted = settings.offerToRecordCalls || meetingFromCallOffer
         guard wanted != callMonitorRunning else { return }
         callMonitorRunning = wanted
@@ -1735,15 +1872,17 @@ final class AppModel {
         case .callDetected(let detection):
             // An offer that timed out on its own no longer blocks a new one.
             if pendingCallOffer != nil, !isOfferVisible { pendingCallOffer = nil }
-            guard !meetingLifecycleBusy, settings.offerToRecordCalls, pendingCallOffer == nil else { return }
+            guard !meetingLifecycleBusy, settings.allowsCallOffer(detection), pendingCallOffer == nil else { return }
             let now = Date()
+            let filterRevision = calendarFilterRevision
             calendarAccess = services.calendarMonitor.access()
-            let calendar = calendarAccess == .granted ? await services.calendarMonitor.context(for: detection, now: now) : nil
+            let match = calendarAccess == .granted ? await services.calendarMonitor.context(for: detection, now: now) : nil
+            let calendar = filterRevision == calendarFilterRevision ? match : nil
             calendarSuppression.prune(now: now)
             // A dismissed calendar event suppresses offers from any app until it ends.
             guard !calendarSuppression.isSuppressed(calendar, now: now) else { return }
             // State may have changed during the calendar lookup.
-            guard !meetingLifecycleBusy, settings.offerToRecordCalls, pendingCallOffer == nil else { return }
+            guard !meetingLifecycleBusy, settings.allowsCallOffer(detection), pendingCallOffer == nil else { return }
             pendingCallOffer = (detection, calendar)
             // A call offer replaces a visible calendar reminder.
             activeReminder = nil
@@ -1812,13 +1951,34 @@ final class AppModel {
 
     // MARK: - Calendar reminders
 
-    /// Reminder window around an event's start: from 2 min before to 1 min after.
-    static let reminderLeadSeconds: TimeInterval = 120
-    static let reminderLateSeconds: TimeInterval = 60
-
     /// Polls every 30 s only while reminders are on *and* Calendar access was already granted
     /// (from Setup or Settings). Never asks for Calendar access and never records on its own.
     private func updateCalendarReminderMonitoring() {
+        let filters = CalendarMeetingMonitor.Filters(
+            excludedCalendarIDs: settings.excludedCalendarIDs,
+            hideFreeEvents: settings.hideFreeCalendarEvents,
+            hideUnansweredInvites: settings.hideUnansweredCalendarInvites
+        )
+        let filtersChanged = filters != calendarFilters
+        if filtersChanged {
+            calendarFilters = filters
+            calendarFilterRevision += 1
+            services.calendarMonitor.updateFilters(filters)
+            if let offer = pendingCallOffer, offer.calendar != nil {
+                pendingCallOffer = (offer.detection, nil)
+                if isOfferVisible { capsule?.showOffer(app: Self.callAppName(offer.detection), event: nil) }
+            }
+        }
+        if filtersChanged || reminderLead != settings.calendarReminderLead {
+            reminderLead = settings.calendarReminderLead
+            reminderPoll?.cancel()
+            reminderPoll = nil
+            if case .reminder = capsule?.state.mode {
+                if let activeReminder { reminderSchedule.reconsider(activeReminder) }
+                capsule?.hide()
+            }
+            activeReminder = nil
+        }
         let wanted = settingsLoaded && settings.showCalendarReminders && calendarAccess == .granted
         if wanted {
             guard reminderPoll == nil else { return }
@@ -1853,20 +2013,21 @@ final class AppModel {
         guard services.calendarMonitor.access() == .granted else { return }
         let now = Date()
         calendarSuppression.prune(now: now)
-        let upcoming = await services.calendarMonitor.upcomingMeetings(now: now, horizon: 5 * 60)
+        let lead = settings.calendarReminderLead
+        let upcoming = await services.calendarMonitor.upcomingMeetings(now: now, horizon: lead.seconds + 1)
         // State may have changed during the calendar read.
-        guard settings.showCalendarReminders, calendarAccess == .granted, canShowReminder else { return }
+        guard !Task.isCancelled, settings.showCalendarReminders, settings.calendarReminderLead == lead,
+              calendarAccess == .granted, services.calendarMonitor.access() == .granted, canShowReminder else { return }
+        let checkedAt = Date()
+        reminderSchedule.prune(now: checkedAt)
         let candidate = upcoming.first { event in
-            let untilStart = event.start.timeIntervalSince(now)
-            return event.joinURL != nil
-                && untilStart >= -Self.reminderLateSeconds
-                && untilStart <= Self.reminderLeadSeconds
+            CalendarMeetingMonitor.isReminderCandidate(event, now: checkedAt, lead: lead)
                 && !calendarSuppression.isSuppressed(event, now: now)
-                && !dismissedReminderIDs.contains(Self.reminderKey(event))
+                && reminderSchedule.ready(event, now: checkedAt)
         }
         guard let candidate else { return }
         // One reminder per occurrence, even if it times out unanswered.
-        dismissedReminderIDs.insert(Self.reminderKey(candidate))
+        reminderSchedule.markShown(candidate)
         activeReminder = candidate
         capsule?.showReminder(candidate)
     }
@@ -1877,23 +2038,30 @@ final class AppModel {
         if reminder == nil, case .reminder(let shown) = capsule?.state.mode { reminder = shown }
         guard let reminder else { capsule?.hide(); return }
         activeReminder = nil
-        dismissedReminderIDs.insert(Self.reminderKey(reminder))
+        reminderSchedule.markShown(reminder)
         if joinFirst, let url = reminder.joinURL, Self.isOpenableJoinURL(url) {
             NSWorkspace.shared.open(url)
         }
-        let started = await startMeeting(title: reminder.title, calendar: reminder)
+        let started = await startMeeting(calendar: reminder)
         if !started, case .reminder = capsule?.state.mode { capsule?.hide() }
     }
 
     func joinCalendarMeeting(_ meeting: MeetingCalendarContext) {
         guard let url = meeting.joinURL, Self.isOpenableJoinURL(url) else { return }
-        dismissedReminderIDs.insert(Self.reminderKey(meeting))
+        reminderSchedule.markShown(meeting)
         if activeReminder.map(Self.reminderKey) == Self.reminderKey(meeting) { dismissCalendarReminder() }
         NSWorkspace.shared.open(url)
     }
 
+    func snoozeCalendarReminder() {
+        guard case .reminder(let event) = capsule?.state.mode, event == activeReminder else { return }
+        reminderSchedule.snooze(event, now: Date())
+        activeReminder = nil
+        capsule?.hide()
+    }
+
     func dismissCalendarReminder() {
-        if let reminder = activeReminder { dismissedReminderIDs.insert(Self.reminderKey(reminder)) }
+        if let reminder = activeReminder { reminderSchedule.markShown(reminder) }
         activeReminder = nil
         if case .reminder = capsule?.state.mode { capsule?.hide() }
     }
@@ -1905,11 +2073,7 @@ final class AppModel {
 
     // MARK: - Launch recovery
 
-    /// Finishes meetings interrupted while recording (crash, `kill -9`, power loss): each one gets
-    /// its end time stamped from its longest track (`MeetingRecovery`, at most 2 automatic
-    /// attempts per meeting), then is finalized when the speech model is ready. Strictly one at a
-    /// time, each finalize awaited before the next, so launch stays bounded and dictation keeps
-    /// priority on the scheduler. Meetings locked by an active recording are never touched.
+    /// Finish unpublished recordings after a crash or quit, one at a time when ASR is ready.
     func recoverInterruptedMeetings() async {
         guard !recoveryStarted else { return }
         refreshModelStatus()
@@ -1924,16 +2088,8 @@ final class AppModel {
             guard !isRecordingMeeting(header.id), finalizeTasks[header.id] == nil else { continue }
             refreshModelStatus()
             guard asrStatus == .ready else { break }
-            let prepared: MeetingHeader
-            do {
-                prepared = try await recovery.prepareForFinalize(header, in: store)
-            } catch {
-                LVLog.meetings.error("recovery: meeting could not be prepared")
-                continue
-            }
-            meetingChanged(prepared.id)
-            finalize(prepared.id)
-            await finalizeTasks[prepared.id]?.value
+            finalize(header.id, recovering: header)
+            await finalizeTasks[header.id]?.value
         }
     }
 
@@ -2065,17 +2221,14 @@ final class AppModel {
         pendingIntelligence[id] = targets
         if targets.any { intelligencePending.insert(id) }
 
-        let store = services.meetingStore
-        if var stored = try? await store.loadDocument(id).header, stored.notes != nil || stored.chapters != nil {
-            targets.include(stored)
-            stored.notes = nil
-            stored.chapters = nil
-            do {
-                try await store.updateHeader(stored)
-                meetingChanged(id)
-            } catch {
-                LVLog.storage.error("meeting notes clear failed")
+        do {
+            try await editLibraryHeader(id) { stored in
+                targets.include(stored)
+                stored.notes = nil
+                stored.chapters = nil
             }
+        } catch {
+            LVLog.storage.error("meeting notes clear failed")
         }
         // A newer edit ran while this one was clearing: it schedules the regeneration.
         guard intelligenceGeneration[id, default: 0] == generation else {
@@ -2090,17 +2243,35 @@ final class AppModel {
         refreshMeetingIntelligence(id, trigger: .edited(targets), delay: .seconds(1.5))
     }
 
-    func finalize(_ id: MeetingID) {
-        guard finalizeTasks[id] == nil else { return }
+    func finalize(_ id: MeetingID, recovering candidate: MeetingHeader? = nil) {
+        guard finalizeStates[id]?.running != true, stopGate.inFlight != id else { return }
         let job = JobID()
         finalizeStates[id] = FinalizeUIState(job: job, progress: nil, running: true, errorMessage: nil)
         let finalizer = services.finalizer
+        let store = services.meetingStore
         finalizeTasks[id] = Task {
             do {
-                // AppModel lives for the whole app session, so a strong capture is fine here.
-                _ = try await finalizer.finalize(id, job: job, progress: { progress in
-                    Task { @MainActor in self.finalizeStates[id]?.progress = progress }
-                })
+                let lock = try await store.acquireActiveLock(id)
+                do {
+                    try Task.checkCancellation()
+                    if let candidate {
+                        _ = try await self.services.meetingRecovery.prepareForFinalize(candidate, in: store)
+                        self.meetingChanged(id)
+                    }
+                    _ = try await finalizer.finalize(id, job: job, progress: { progress in
+                        Task { @MainActor in
+                            if self.finalizeStates[id]?.job == job { self.finalizeStates[id]?.progress = progress }
+                        }
+                    })
+                } catch {
+                    if Task.isCancelled, var header = try? await store.meetingHeader(id) {
+                        header.pendingFinalization = false
+                        try? await store.updateHeader(header)
+                    }
+                    await lock?.release()
+                    throw error
+                }
+                await lock?.release()
                 self.finalizeStates[id] = nil
                 self.readyTranscripts.insert(id)
                 self.draftTranscripts.remove(id)
@@ -2118,6 +2289,34 @@ final class AppModel {
             // The cached editor stays: its next load re-reads the new derived output and keeps
             // any edits made meanwhile (dropping it could race an in-flight edits save).
             self.meetingChanged(id)
+        }
+    }
+
+    func canRestorePreviousTranscript(_ id: MeetingID, current: UUID) async -> Bool {
+        guard let store = services.meetingStore as? FileMeetingStore else { return false }
+        return await store.previousTranscriptRunID(id, current: current) != nil
+    }
+
+    func restorePreviousTranscript(_ id: MeetingID, current: UUID) async {
+        guard canModifyMeeting(id), finalizeTasks[id] == nil,
+              finalizeStates[id]?.running != true,
+              let store = services.meetingStore as? FileMeetingStore else { return }
+        finalizeStates[id] = FinalizeUIState(job: JobID(), progress: nil, running: true, errorMessage: nil)
+        defer {
+            finalizeStates[id] = nil
+            meetingChanged(id)
+        }
+        intelligenceGeneration[id, default: 0] += 1
+        let previousNotesTask = notesTasks[id]
+        previousNotesTask?.cancel()
+        notesTasks[id] = nil
+        await previousNotesTask?.value
+        do {
+            guard try await store.restorePreviousTranscript(id, current: current) else { return }
+            refreshMeetingIntelligence(id, trigger: .finalized)
+            autoExportMeetingIfEnabled(id)
+        } catch {
+            lastMeetingMessage = "The previous transcript could not be restored."
         }
     }
 
@@ -2167,7 +2366,6 @@ final class AppModel {
         notesTasks[id]?.cancel()
         let generator = services.notesGenerator
         let judge = services.chapterJudge
-        let store = services.meetingStore
         let generation = intelligenceGeneration[id, default: 0]
         pendingIntelligence[id, default: IntelligenceTargets()].formUnion(trigger.targets)
         if case .edited = trigger { intelligencePending.insert(id) }
@@ -2192,28 +2390,24 @@ final class AppModel {
             let outcome: MeetingNotesOutcome? = lines.isEmpty || !targets.notes ? nil : await generator.finalNotes(from: lines, calendar: before.calendar)
             let chapters = lines.isEmpty || !targets.chapters ? [] : await MeetingChapterDetector.detectChapters(from: document.rows, judge: judge)
             guard !Task.isCancelled, self.intelligenceGeneration[id, default: 0] == generation else { return }
-            // Re-read right before writing so a concurrent header change is not clobbered.
-            guard var header = try? await store.loadDocument(id).header else { return }
-            // The transcript may have changed while generating: never publish stale output.
-            guard !Task.isCancelled, self.intelligenceGeneration[id, default: 0] == generation else { return }
-            switch trigger {
-            case .finalized:
-                if let notes = outcome?.notes {
-                    let keepExisting: Bool
-                    if case .fallback = outcome, let existing = header.notes, !existing.isProvisional { keepExisting = true } else { keepExisting = false }
-                    if !keepExisting { header.notes = notes }
-                }
-                if !chapters.isEmpty { header.chapters = chapters }
-            case .edited:
-                // Generated or fallback (calendar title only, no transcript text), never stale.
-                if targets.notes { header.notes = outcome?.notes }
-                if targets.chapters { header.chapters = chapters.isEmpty ? nil : chapters }
-            }
-            guard header != before else { return }
             do {
-                try await store.updateHeader(header)
-                self.meetingChanged(id)
-                self.autoExportMeetingIfEnabled(id)
+                let changed = try await self.editLibraryHeader(id) { header in
+                    guard self.intelligenceGeneration[id, default: 0] == generation,
+                          self.notesTasks[id]?.isCancelled == false else { return }
+                    switch trigger {
+                    case .finalized:
+                        if let notes = outcome?.notes {
+                            let keepExisting: Bool
+                            if case .fallback = outcome, let existing = header.notes, !existing.isProvisional { keepExisting = true } else { keepExisting = false }
+                            if !keepExisting { header.notes = notes }
+                        }
+                        if !chapters.isEmpty { header.chapters = chapters }
+                    case .edited:
+                        if targets.notes { header.notes = outcome?.notes }
+                        if targets.chapters { header.chapters = chapters.isEmpty ? nil : chapters }
+                    }
+                }
+                if changed { self.autoExportMeetingIfEnabled(id) }
             } catch {
                 LVLog.storage.error("meeting notes save failed")
             }
@@ -2234,7 +2428,7 @@ final class AppModel {
     /// finalizes.
     @discardableResult
     func deleteMeeting(_ id: MeetingID) async -> Bool {
-        guard canModifyMeeting(id), finalizeTasks[id] == nil else {
+        guard canModifyMeeting(id), finalizeStates[id]?.running != true else {
             lastMeetingMessage = "Stop recording and finalizing before deleting this meeting."
             return false
         }
@@ -2273,15 +2467,50 @@ final class AppModel {
             return false
         }
         do {
-            var header = try await services.meetingStore.loadDocument(id).header
-            guard header.title != trimmed else { return true }
-            header.title = trimmed
-            try await services.meetingStore.updateHeader(header)
-            meetingChanged(id)
+            try await editLibraryHeader(id) { $0.title = trimmed }
             return true
         } catch {
             lastMeetingMessage = "The meeting could not be renamed."
             return false
+        }
+    }
+
+    func setMeetingTags(_ id: MeetingID, tags: [String]) async {
+        let tags = MeetingHeader.normalizedTags(tags)
+        do {
+            if try await editLibraryHeader(id, { header in
+                guard self.canModifyMeeting(id), self.finalizeStates[id]?.running != true else {
+                    self.lastMeetingMessage = "Wait for recording or transcription to finish before editing tags."
+                    return
+                }
+                header.tags = tags.isEmpty ? nil : tags
+            }) {
+                autoExportMeetingIfEnabled(id)
+            }
+        } catch {
+            lastMeetingMessage = "The meeting tags could not be saved."
+        }
+    }
+
+    /// Serialize library header edits so each change starts from the last saved header.
+    @discardableResult
+    private func editLibraryHeader(_ id: MeetingID, _ edit: @escaping (inout MeetingHeader) -> Void) async throws -> Bool {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Bool, any Error>) in
+            meetingHeaderUpdates.enqueue {
+                do {
+                    let store = self.services.meetingStore
+                    let original = try await store.meetingHeader(id)
+                    var header = original
+                    edit(&header)
+                    if header != original {
+                        try await store.updateHeader(header)
+                        self.meetingChanged(id)
+                    }
+                    continuation.resume(returning: header != original)
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
         }
     }
 
@@ -2295,7 +2524,7 @@ final class AppModel {
     }
 
     /// Meetings matching `query`, best first: BM25 (stemmed, typo-tolerant) over titles, notes,
-    /// chapters and the visible edited transcript, then plain title substring matches.
+    /// chapters and the visible edited transcript, then title and tag substring matches.
     func searchMeetings(_ query: String, in headers: [MeetingHeader]) async -> [MeetingSearchMatch] {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return [] }
@@ -2317,9 +2546,11 @@ final class AppModel {
             guard let id = hit.meetingID, seen.insert(id).inserted else { continue }
             matches.append(MeetingSearchMatch(meetingID: id, snippet: hit.snippet))
         }
-        for header in headers where !seen.contains(header.id) && header.title.localizedCaseInsensitiveContains(trimmed) {
-            seen.insert(header.id)
-            matches.append(MeetingSearchMatch(meetingID: header.id, snippet: ""))
+        for header in headers where !seen.contains(header.id) {
+            let tag = header.tags?.first { $0.localizedCaseInsensitiveContains(trimmed) }
+            if tag != nil || header.title.localizedCaseInsensitiveContains(trimmed) {
+                matches.append(MeetingSearchMatch(meetingID: header.id, snippet: tag ?? ""))
+            }
         }
         return matches
     }
@@ -2430,6 +2661,8 @@ final class AppModel {
         case nil: return "The recording could not be imported."
         }
     }
+
+    func canCancelFinalize(_ id: MeetingID) -> Bool { finalizeTasks[id] != nil }
 
     func cancelFinalize(_ id: MeetingID) {
         guard let task = finalizeTasks[id], let job = finalizeStates[id]?.job else { return }

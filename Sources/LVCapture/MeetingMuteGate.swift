@@ -1,6 +1,40 @@
 import Synchronization
 import LVCore
 
+public final class DictationExclusion: Sendable {
+    private struct State {
+        var jobs: Set<JobID> = []
+        weak var gate: MeetingMuteGate?
+    }
+
+    private let state = Mutex(State())
+
+    public init() {}
+
+    func newMeeting(at time: HostTime) -> MeetingMuteGate {
+        state.withLock { current in
+            let gate = MeetingMuteGate()
+            if !current.jobs.isEmpty { gate.setMuted(true, at: time) }
+            current.gate = gate
+            return gate
+        }
+    }
+
+    public func begin(_ job: JobID, at time: HostTime) {
+        state.withLock { current in
+            if current.jobs.insert(job).inserted { current.gate?.setMuted(true, at: time) }
+        }
+    }
+
+    public func end(_ job: JobID, at time: HostTime) {
+        state.withLock { current in
+            if current.jobs.remove(job) != nil && current.jobs.isEmpty {
+                current.gate?.setMuted(false, at: time)
+            }
+        }
+    }
+}
+
 /// Mid-meeting microphone mute.
 ///
 /// Meeting tracks are placed by host time (track time = meeting time), so muted microphone audio

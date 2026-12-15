@@ -124,6 +124,19 @@ enum LiveFixtures {
 }
 
 @Suite struct TranscriptExporterParityTests {
+    @Test func tagsExportAsYamlAndJson() throws {
+        var header = LiveFixtures.header()
+        header.tags = ["Team sync", #"Plan: "Q4""#, "<internal>"]
+        let model = MeetingDocumentModel(header: header, derived: nil, edits: MeetingEdits())
+        let frontMatter = #"tags: ["Team sync","Plan: \"Q4\"","\u003cinternal>"]"#
+        #expect(TranscriptExporter.markdown(model).hasPrefix("---\n\(frontMatter)\n---\n"))
+        let automatic = MarkdownAutoExporter.markdown(model)
+        #expect(automatic.hasPrefix("---\n\(frontMatter)\n---\n"))
+        #expect(automatic.contains(MarkdownAutoExporter.idMarker(header.id)))
+        let json = try JSONSerialization.jsonObject(with: TranscriptExporter.json(model)) as? [String: Any]
+        #expect(json?["tags"] as? [String] == header.tags)
+    }
+
     private func chaptered() -> MeetingDocumentModel {
         let chapters = [
             MeetingChapter(id: "chapter-0", title: "Greetings", startSeconds: 0, endSeconds: 4, summary: "Everyone joins."),
@@ -308,6 +321,68 @@ enum LiveFixtures {
         let second = try MarkdownAutoExporter.export(model(), toDirectory: directory)
         #expect(second == url)
         #expect(try FileManager.default.contentsOfDirectory(atPath: directory.path).count == 1)
+    }
+
+    @Test func userNotesAreExplicitAndKeepTheirContentsAfterExportAndRename() throws {
+        let directory = tempDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let original = model()
+        #expect(try MarkdownAutoExporter.userNotesURL(for: original.header.id, in: directory) == nil)
+
+        let transcript = try MarkdownAutoExporter.export(original, toDirectory: directory)
+        #expect(try MarkdownAutoExporter.userNotesURL(for: original.header.id, in: directory) == nil)
+
+        let notes = try MarkdownAutoExporter.createUserNotes(for: original.header, in: directory)
+        #expect(notes.lastPathComponent == transcript.deletingPathExtension().lastPathComponent + ".notes.md")
+        let starter = try String(contentsOf: notes, encoding: .utf8)
+        #expect(starter.contains("# Weekly sync"))
+        let edited = Data((starter + "My follow-up notes.\n").utf8)
+        try edited.write(to: notes, options: .atomic)
+
+        try MarkdownAutoExporter.export(original, toDirectory: directory)
+        let renamed = model(title: "Renamed sync")
+        try MarkdownAutoExporter.export(renamed, toDirectory: directory)
+        let located = try MarkdownAutoExporter.userNotesURL(for: renamed.header.id, in: directory)
+        let reopened = try MarkdownAutoExporter.createUserNotes(for: renamed.header, in: directory)
+        #expect(located?.path == notes.path)
+        #expect(reopened.path == notes.path)
+        #expect(try Data(contentsOf: notes) == edited)
+    }
+
+    @Test func userNotesRespectTranscriptSuffixAndSkipFilesAndSymlinks() throws {
+        let directory = tempDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let meeting = model()
+        let fm = FileManager.default
+        try fm.createDirectory(at: directory, withIntermediateDirectories: true)
+        let occupiedTranscript = directory.appendingPathComponent(MarkdownAutoExporter.filename(for: meeting.header))
+        let userData = Data("User-owned Markdown.".utf8)
+        try userData.write(to: occupiedTranscript)
+
+        let transcript = try MarkdownAutoExporter.export(meeting, toDirectory: directory)
+        let pairedStem = transcript.deletingPathExtension().lastPathComponent
+        let occupiedNotes = directory.appendingPathComponent(pairedStem + ".notes.md")
+        try userData.write(to: occupiedNotes)
+        let danglingLink = directory.appendingPathComponent(pairedStem + "-2.notes.md")
+        let missingTarget = directory.appendingPathComponent("outside.md")
+        try fm.createSymbolicLink(at: danglingLink, withDestinationURL: missingTarget)
+
+        let notes = try MarkdownAutoExporter.createUserNotes(for: meeting.header, in: directory)
+        #expect(notes.lastPathComponent == pairedStem + "-3.notes.md")
+        #expect(try Data(contentsOf: occupiedNotes) == userData)
+        #expect(try fm.destinationOfSymbolicLink(atPath: danglingLink.path) == missingTarget.path)
+        #expect(!fm.fileExists(atPath: missingTarget.path))
+        let reopened = try MarkdownAutoExporter.createUserNotes(for: meeting.header, in: directory)
+        #expect(reopened.path == notes.path)
+    }
+
+    @Test func userNotesSupportLongUnicodeTitles() throws {
+        let directory = tempDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let meeting = model(title: String(repeating: "📝", count: 80))
+        let notes = try MarkdownAutoExporter.createUserNotes(for: meeting.header, in: directory)
+        let transcript = try MarkdownAutoExporter.export(meeting, toDirectory: directory)
+        #expect(notes.lastPathComponent == transcript.deletingPathExtension().lastPathComponent + ".notes.md")
     }
 
     @Test func anotherMeetingWithSameNameGetsItsOwnFile() throws {

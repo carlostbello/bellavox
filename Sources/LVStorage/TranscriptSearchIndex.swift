@@ -58,6 +58,7 @@ public struct MeetingRecord: Sendable, Equatable {
     public let title: String
     public let createdAt: Date
     public let endedAt: Date?
+    public let tags: [String]
     public let notes: MeetingNotes?
     /// Ordered by start time.
     public let chapters: [MeetingChapter]
@@ -139,11 +140,12 @@ public struct MeetingRecord: Sendable, Equatable {
                 transcriptState: MeetingTranscriptState? = nil, inProgress: Bool = false, coveredSeconds: Double? = nil,
                 generation: String = MeetingRecord.defaultFinalGeneration, revision: Int = 0, lastRewriteRevision: Int = 0,
                 lastRewriteFromSeconds: Double? = nil, rewriteHistory: [RollingRewrite]? = nil,
-                rewriteHistoryBaseRevision: Int? = nil, rollingError: String? = nil) {
+                rewriteHistoryBaseRevision: Int? = nil, rollingError: String? = nil, tags: [String] = []) {
         self.id = id
         self.title = title
         self.createdAt = createdAt
         self.endedAt = endedAt
+        self.tags = MeetingHeader.normalizedTags(tags)
         self.notes = notes
         self.chapters = chapters.sorted { $0.startSeconds < $1.startSeconds }
         self.segments = segments
@@ -176,7 +178,7 @@ public struct MeetingRecord: Sendable, Equatable {
                   transcriptState: transcriptState, inProgress: inProgress, coveredSeconds: coveredSeconds,
                   generation: generation, revision: revision, lastRewriteRevision: lastRewriteRevision,
                   lastRewriteFromSeconds: lastRewriteFromSeconds, rewriteHistory: rewriteHistory,
-                  rewriteHistoryBaseRevision: rewriteHistoryBaseRevision, rollingError: rollingError)
+                  rewriteHistoryBaseRevision: rewriteHistoryBaseRevision, rollingError: rollingError, tags: header.tags ?? [])
     }
 
     /// Projects a loaded document with full live/final metadata. `segments` must be the
@@ -280,6 +282,7 @@ public struct SearchQuery: Sendable, Equatable {
     public var limit: Int
     /// Restricts results to these document kinds (nil = all).
     public var kinds: Set<SearchDocument.Kind>?
+    public var fuzzy = true
 
     public init(_ text: String, meetingID: MeetingID? = nil, since: Date? = nil, until: Date? = nil, speaker: String? = nil, limit: Int = SearchQuery.defaultLimit, kinds: Set<SearchDocument.Kind>? = nil) {
         self.text = text
@@ -371,8 +374,18 @@ public struct TranscriptSearchIndex: Sendable {
     public func search(_ query: SearchQuery) -> [SearchHit] {
         let limit = min(max(query.limit, 0), SearchQuery.maxLimit)
         guard limit > 0, !documents.isEmpty else { return [] }
-        let queryTerms = TextNormalizer.queryTerms(query.text)
-        guard !queryTerms.isEmpty else { return [] }
+        var terms: [String] = []
+        var required: [[String]] = []
+        for (index, part) in query.text.components(separatedBy: "\"").enumerated() {
+            if index.isMultiple(of: 2) {
+                terms.append(part)
+            } else {
+                let phrase = TextNormalizer.tokens(part).map { TextNormalizer.stem($0.normalized) }
+                if !phrase.isEmpty { required.append(phrase) }
+            }
+        }
+        let queryTerms = TextNormalizer.queryTerms(terms.joined(separator: " "))
+        guard !queryTerms.isEmpty || !required.isEmpty else { return [] }
         let speakerNeedle = query.speaker.map(TextNormalizer.fold).flatMap { $0.isEmpty ? nil : $0 }
 
         func passes(_ index: Int) -> Bool {
@@ -390,16 +403,27 @@ public struct TranscriptSearchIndex: Sendable {
         let n = Double(documents.count)
         var scores: [Int: Double] = [:]
         var matchedStems: [Int: Set<String>] = [:]
+        // A phrase is a hard constraint, including stopwords. Unquoted terms only rank
+        // the matching passages. Tokenize once per candidate document, even for multiple phrases.
+        if !required.isEmpty {
+            for index in documents.indices where passes(index) {
+                let stems = TextNormalizer.tokens(documents[index].text).map { TextNormalizer.stem($0.normalized) }
+                guard required.allSatisfy({ stems.contains($0) }) else { continue }
+                scores[index] = Double(required.count)
+                matchedStems[index] = Set(required.joined())
+            }
+            guard !scores.isEmpty else { return [] }
+        }
         // A repeated query term counts once.
         var seenQueryStems: Set<String> = []
         for q in queryTerms where seenQueryStems.insert(q.stem).inserted {
             // Best contribution per document for this query term (exact beats fuzzy; no double count).
             var best: [Int: (score: Double, stem: String)] = [:]
-            for (stem, distance) in candidateStems(for: q) {
+            for (stem, distance) in candidateStems(for: q, fuzzy: query.fuzzy) {
                 guard let posting = postings[stem], let weight = Self.fuzzyWeight[distance] else { continue }
                 let df = Double(posting.count)
                 let idf = log(1 + (n - df + 0.5) / (df + 0.5))
-                for (doc, tf) in posting where passes(doc) {
+                for (doc, tf) in posting where required.isEmpty ? passes(doc) : scores[doc] != nil {
                     let tfd = Double(tf)
                     let norm = Self.k1 * (1 - Self.b + Self.b * Double(lengths[doc]) / max(averageLength, 1e-9))
                     let s = weight * idf * (tfd * (Self.k1 + 1)) / (tfd + norm)
@@ -426,12 +450,12 @@ public struct TranscriptSearchIndex: Sendable {
 
     /// Stems in the vocabulary that match `q`: the exact stem (distance 0) and, for long enough
     /// words, stems within the bounded Levenshtein distance.
-    func candidateStems(for q: TextNormalizer.QueryTerm) -> [(String, Int)] {
+    func candidateStems(for q: TextNormalizer.QueryTerm, fuzzy: Bool = true) -> [(String, Int)] {
         var result: [(String, Int)] = []
         if postings[q.stem] != nil { result.append((q.stem, 0)) }
         // Bound by the shorter of word and stem so short stems ("mak") never fuzz into noise.
         let maxDistance = TextNormalizer.maxEditDistance(forWordLength: min(q.wordLength, q.stem.unicodeScalars.count))
-        guard maxDistance > 0 else { return result }
+        guard fuzzy, maxDistance > 0 else { return result }
         let target = Array(q.stem.unicodeScalars)
         for length in max(1, target.count - maxDistance)...(target.count + maxDistance) {
             for candidate in vocabularyByLength[length] ?? [] {

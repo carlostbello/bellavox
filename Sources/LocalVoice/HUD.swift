@@ -9,6 +9,7 @@ import SwiftUI
 @Observable
 final class HUDViewModel {
     var state: DictationState = .idle
+    var preview: String?
     var doneAt = Date.distantPast
     /// Short instruction shown instead of the title (e.g. the long-dictation cancel confirmation).
     var hint: String?
@@ -143,6 +144,7 @@ final class HUDController {
 
     func setEnhanced(_ enhanced: Bool) { viewModel.enhanced = enhanced }
     func setCopyShortcut(_ shortcut: String?) { viewModel.copyShortcut = shortcut }
+    func setPreview(_ text: String?) { viewModel.preview = text }
 
     func setPlacement(_ placement: DictationHUDPosition, state: DictationState) {
         guard self.placement != placement else { return }
@@ -296,7 +298,18 @@ struct HUDView: View {
                 notice
             default:
                 indicator
-                if state.isRecording, viewModel.hint != nil || title != "Recording" {
+                if state.isRecording, viewModel.hint == nil, let preview = viewModel.preview, !preview.isEmpty {
+                    Text(preview)
+                        .font(.system(size: 11))
+                        .foregroundStyle(.white)
+                        .lineLimit(2)
+                        .truncationMode(.head)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4)
+                        .frame(maxWidth: 288)
+                        .background { OverlayPlate(shape: RoundedRectangle(cornerRadius: 9)) }
+                } else if state.isRecording, viewModel.hint != nil || title != "Recording" {
                     Text(title)
                         .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(viewModel.hint == nil ? Color.white : Color.orange)

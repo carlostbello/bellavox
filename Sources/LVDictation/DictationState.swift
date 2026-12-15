@@ -1,6 +1,11 @@
 import Foundation
 import LVCore
 
+public struct DictationPresentation: Sendable {
+    public let state: DictationState
+    public let preview: String?
+}
+
 /// UI-facing dictation state. Carries no user content.
 public enum DictationState: Sendable, Equatable {
     case idle
