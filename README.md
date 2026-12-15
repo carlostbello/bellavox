@@ -148,7 +148,9 @@ Enhanced Mode adds a push-to-talk hotkey and automatic paste. In Setup or **Sett
 - **Dictation history & styles** — History window with stemmed, typo-tolerant BM25 search and a stats strip (dictations, words, average WPM, streak, top app), raw-vs-final inspector and multi-select delete; Polished / Casual / Notes / Verbatim styles, filler-word removal, spoken "new line" / "new paragraph", "Spell as" / "Misheard as" vocabulary, and a second-`Esc` confirmation before discarding long dictations. Meeting segments can be deleted (restorable edits overlay) and exported as an AI agent prompt. Audio/video files can be imported as meetings (Meetings › Import Audio/Video…), and finalized meetings get an on-device title and summary when Apple Intelligence is enabled.
 - **Zero-dependency, offline-first design** — No SwiftPM dependencies, telemetry, or local HTTP server. The pinned downloader verifies model assets file by file (byte size + SHA-256) against [`Support/ModelManifest.json`](Support/ModelManifest.json) before loading. Verification receipts let later launches skip hashing unchanged files.
 
-### Settings and experimental features on this branch
+### Settings and experimental features
+
+[User testing and deferred features](docs/after-user-testing.md) covers the base workflows to verify and the future Enhanced Mode permission boundaries.
 
 - **General** adds optional dictation and meeting toggle shortcuts with conflict checks. With correction learning enabled, the same plausible spelling change on two separate pastes appears for review in **Output**. Only approved terms are saved. Paste results containing clipboard substitutions skip learning.
 - **Output** lets you try formatting on typed examples and add app-specific vocabulary. It adds per-app overrides for fillers, spoken formatting, numbers and stop phrases. Optional on-device cleanup skips structured text and keeps the original when proposed edits exceed its limits.

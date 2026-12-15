@@ -4,7 +4,7 @@
 
 ## Scope and reproduction
 
-This matrix describes the build 164 baseline. The [branch settings guide](../../README.md#settings-and-experimental-features-on-this-branch) describes subsequent changes.
+This matrix describes the build 164 baseline. The [branch settings guide](../../README.md#settings-and-experimental-features) describes subsequent changes. See [the deferred backlog](../after-user-testing.md) for the user testing plan and Enhanced Mode requirements.
 
 | Area | Experimental branch | Remaining difference |
 |---|---|---|
