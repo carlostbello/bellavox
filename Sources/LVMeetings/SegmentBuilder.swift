@@ -231,11 +231,15 @@ extension SegmentBuilder {
 
     private static func groupedBleed(_ segments: [TranscriptSegment], references: [TranscriptSegment],
                                      analysis: EchoBleedAnalysis, offset: Double, covered: Double) -> Set<String> {
-        let system = echoGroups(references.filter { $0.source == .systemAudio && $0.start >= offset && $0.end <= covered })
+        let available = references.filter { $0.source == .systemAudio && $0.start >= offset && $0.end <= covered }
+        let aligned = AlignedEcho(available)
+        let system = echoGroups(available)
             .map { $0.flatMap(\.words) }
         let microphone = echoGroups(segments.filter { $0.source == .microphone && $0.start >= offset && $0.end <= covered })
         var drops: Set<String> = []
         for group in microphone {
+            let signals = group.map { analysis.classify(start: $0.start - offset, end: $0.end - offset) }
+            drops.formUnion(aligned.copies(in: group, signals: signals, analysis: analysis, offset: offset))
             let groupStart = group[0].start
             let groupEnd = group.reduce(group[0].end) { max($0, $1.end) }
             let groupSignal = analysis.classify(start: groupStart - offset, end: groupEnd - offset)
@@ -246,10 +250,9 @@ extension SegmentBuilder {
             let groupMatches = groupLag.map {
                 matchesEcho(groupWords, start: groupStart - $0, end: groupEnd - $0, references: system)
             } ?? false
-            for sentence in group {
+            for (sentence, signal) in zip(group, signals) {
                 let start = sentence.start - offset
                 let end = sentence.end - offset
-                let signal = analysis.classify(start: start, end: end)
                 if groupMatches, signal.reason == .lowCoupling ||
                     (signal.reason == .explainedBySystem && signal.localFrames == 0) {
                     drops.insert(sentence.id)
