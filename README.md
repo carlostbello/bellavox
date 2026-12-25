@@ -179,17 +179,15 @@ The following **Labs** are off by default. Turn them off to return to normal beh
 Scripts/check-deps.sh
 
 # Build (debug or release) with warnings treated as errors
-swift build -c debug -Xswiftc -warnings-as-errors
+Scripts/swift.sh build -Xswiftc -warnings-as-errors
 swift build -c release -Xswiftc -warnings-as-errors
 
 # Run the test suite (model-dependent cases skip without provisioned models)
-swift test --parallel
+Scripts/swift.sh test
+Scripts/swift.sh test --filter EchoSuppressionTests   # only the matching tests
 ```
 
-> **Command Line Tools only (without Xcode):** SwiftPM does not automatically locate the Swift Testing macro plugin when only CLT is installed. Pass the plugin path explicitly:
-> ```sh
-> swift test --parallel -Xswiftc -plugin-path -Xswiftc /Library/Developer/CommandLineTools/usr/lib/swift/host/plugins/testing
-> ```
+> **Use `Scripts/swift.sh` for debug builds and tests.** With only Command Line Tools installed, about half of all plain `swift build` / `swift test` runs recompile everything on unchanged code; the script avoids that and passes the Swift Testing plugin path. With Xcode selected it calls `swift` directly. Use the same `-Xswiftc` options from one run to the next: changing them causes a real rebuild.
 
 ### Run from a checkout
 
