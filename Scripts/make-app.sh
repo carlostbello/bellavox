@@ -65,8 +65,9 @@ if [ "$(uname -m)" != "arm64" ]; then
 fi
 
 if [ "$SKIP_BUILD" -eq 0 ]; then
-    swift build -c "$CONFIG" --arch arm64 --product BellaVox -Xswiftc -warnings-as-errors
-    swift build -c "$CONFIG" --arch arm64 --product lvtool -Xswiftc -warnings-as-errors
+    # One build for both executables: each extra `swift build` process can randomly recompile everything under
+    # Command Line Tools.
+    swift build -c "$CONFIG" --arch arm64 -Xswiftc -warnings-as-errors
 fi
 BIN_DIR="$(swift build -c "$CONFIG" --arch arm64 --show-bin-path)"
 BINARY="$BIN_DIR/BellaVox"
